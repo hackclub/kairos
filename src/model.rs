@@ -21,6 +21,8 @@ struct Lane {
     said: Vec<bool>,
     /// The turn's last request is being held open, for the person to press Esc.
     stalled: Vec<bool>,
+    /// How many tool answers the turn's first request carried, for a harness that renames the calls.
+    base: Vec<Option<usize>>,
 }
 
 struct State {
@@ -28,6 +30,7 @@ struct State {
     requests: Vec<Value>,
     problems: Vec<String>,
     reads_first: bool,
+    renames_calls: bool,
 }
 
 /// One session's scenario on the model server.
@@ -50,7 +53,7 @@ impl Model {
     pub fn start(scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
         let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
         let port = server.server_addr().to_ip().ok_or_else(|| anyhow!("the model server has no port"))?.port();
-        let state = Arc::new(Mutex::new(State { lanes: Vec::new(), requests: Vec::new(), problems: Vec::new(), reads_first: false }));
+        let state = Arc::new(Mutex::new(State { lanes: Vec::new(), requests: Vec::new(), problems: Vec::new(), reads_first: false, renames_calls: false }));
         let shared = state.clone();
         thread::spawn(move || {
             for req in server.incoming_requests() {
@@ -63,15 +66,22 @@ impl Model {
 
     /// A second session on the same server, working in another project.
     pub fn add(&self, scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
-        let (said, stalled) = (vec![false; scenario.turns.len()], vec![false; scenario.turns.len()]);
+        let (said, stalled, base) = (vec![false; scenario.turns.len()], vec![false; scenario.turns.len()], vec![None; scenario.turns.len()]);
         let mut s = self.state.lock().unwrap();
-        s.lanes.push(Lane { scenario, project, turn: None, said, stalled });
+        s.lanes.push(Lane { scenario, project, turn: None, said, stalled, base });
         Ok(Model { port: self.port, state: self.state.clone(), lane: s.lanes.len() - 1 })
     }
 
     /// Reads each file before editing it, for a harness that won't edit one it hasn't read.
     pub fn reads_first(self, on: bool) -> Model {
         self.state.lock().unwrap().reads_first = on;
+        self
+    }
+
+    /// Counts each step by the tool answers since the turn began, for a harness that puts ids of its own on the calls.
+    /// A retried request carries the same answers, so it still gets the same step.
+    pub fn renames_calls(self, on: bool) -> Model {
+        self.state.lock().unwrap().renames_calls = on;
         self
     }
 
@@ -133,7 +143,12 @@ fn plan(state: &Mutex<State>, lane: Option<usize>, main: bool, answered: &[Strin
     let mut s = state.lock().unwrap();
     let Some(lane) = lane else { return Plan::Side };
     let Some(turn) = s.lanes[lane].turn.filter(|_| main) else { return Plan::Side };
-    let step = answered.iter().filter_map(|id| pos(id)).filter(|p| p.0 == turn).map(|p| p.1 + 1).max().unwrap_or(0);
+    let step = if s.renames_calls {
+        let base = *s.lanes[lane].base[turn].get_or_insert(answered.len());
+        answered.len().saturating_sub(base)
+    } else {
+        answered.iter().filter_map(|id| pos(id)).filter(|p| p.0 == turn).map(|p| p.1 + 1).max().unwrap_or(0)
+    };
     let scenario = s.lanes[lane].scenario.clone();
     match scenario.turns[turn].acts.get(step) {
         Some(act) => Plan::Act(format!("lab_{turn}_{step}"), *act),
@@ -369,10 +384,12 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
     let (tool, wants): (&Value, Vec<(&[&str], Value)>) = match act {
         Act::Write { path, content } => (find(&["write", "write_file", "create"])?, vec![(PATH, file(path)), (&["content", "Content", "file_text"], json!(content))]),
         Act::Edit { path, old, new } => (
-            find(&["edit", "edit_file", "replace"])?,
+            find(&["edit", "edit_file", "replace", "str_replace"])?,
             vec![(PATH, file(path)), (&["oldString", "Target", "old_str", "old_string"], json!(old)), (&["newString", "Replacement", "new_str", "new_string"], json!(new))],
         ),
-        Act::Shell { cmd } | Act::Asked { cmd } => (find(&["shell", "bash", "powershell", "run_command", "run_shell_command"])?, vec![(&["command", "CommandLine"], json!(cmd))]),
+        Act::Shell { cmd } | Act::Asked { cmd } => {
+            (find(&["shell", "bash", "powershell", "run_command", "run_shell_command", "run_terminal_command"])?, vec![(&["command", "CommandLine"], json!(cmd))])
+        }
     };
     // Copilot CLI's `create` won't make a missing folder, where a model would first run mkdir.
     if let (Act::Write { path, .. }, true) = (act, tool["name"] == "create") {
@@ -384,9 +401,12 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
     for (names, value) in wants {
         args[key(tool, names).unwrap_or_else(|| names[0].to_string())] = value;
     }
-    // Pi takes a list of replacements.
+    // Pi and Freebuff take a list of replacements.
     if let (Act::Edit { path, old, new }, true) = (act, key(tool, &["edits"]).is_some()) {
         args = json!({ "path": file(path), "edits": [{ "oldText": old, "newText": new }] });
+    }
+    if let (Act::Edit { path, old, new }, true) = (act, key(tool, &["replacements"]).is_some()) {
+        args = json!({ "path": file(path), "replacements": [{ "oldString": old, "newString": new, "allowMultiple": false }] });
     }
     // agy turns its command away without a summary and a wait before it goes to the background, Gemini CLI an edit
     // without an instruction.

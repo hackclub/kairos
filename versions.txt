@@ -24,6 +24,7 @@ vscode latest
 pi latest
 qwen-code latest
 gemini-cli latest
+freebuff latest
 claude-code latest two
 codex latest two
 opencode 1.x two

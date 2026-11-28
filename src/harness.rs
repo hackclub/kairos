@@ -55,6 +55,8 @@ pub struct Harness {
     pub counts_writes: bool,
     /// It edits only a file it has read in this session, so each scripted edit takes a read too.
     pub reads_first: bool,
+    /// It gives each tool call an id of its own (Freebuff), so the model counts its steps by the answers it got.
+    pub renames_calls: bool,
     pub prepare: fn(home: &Path, project: &Path, model_url: &str, version: &str) -> Result<Launch>,
 }
 
@@ -90,6 +92,7 @@ pub const ALL: &[Harness] = &[
         writes_version: true,
         counts_writes: true,
         reads_first: false,
+        renames_calls: false,
         prepare: claude,
     },
     Harness {
@@ -107,6 +110,7 @@ pub const ALL: &[Harness] = &[
         writes_version: true,
         counts_writes: true,
         reads_first: false,
+        renames_calls: false,
         prepare: codex,
     },
     Harness {
@@ -124,6 +128,7 @@ pub const ALL: &[Harness] = &[
         writes_version: true,
         counts_writes: true,
         reads_first: false,
+        renames_calls: false,
         prepare: opencode,
     },
     Harness {
@@ -144,6 +149,7 @@ pub const ALL: &[Harness] = &[
         writes_version: true,
         counts_writes: true,
         reads_first: false,
+        renames_calls: false,
         prepare: antigravity,
     },
     Harness {
@@ -161,6 +167,7 @@ pub const ALL: &[Harness] = &[
         writes_version: true,
         counts_writes: true,
         reads_first: false,
+        renames_calls: false,
         prepare: copilot,
     },
     // VS Code's own chat, which runs on the Copilot CLI's runtime. Only the vscode app uses it.
@@ -178,6 +185,7 @@ pub const ALL: &[Harness] = &[
         writes_version: true,
         counts_writes: true,
         reads_first: false,
+        renames_calls: false,
         prepare: copilot,
     },
     Harness {
@@ -195,6 +203,7 @@ pub const ALL: &[Harness] = &[
         writes_version: false,
         counts_writes: false,
         reads_first: false,
+        renames_calls: false,
         prepare: pi,
     },
     Harness {
@@ -211,6 +220,7 @@ pub const ALL: &[Harness] = &[
         writes_version: false,
         counts_writes: true,
         reads_first: true,
+        renames_calls: false,
         prepare: qwen,
     },
     Harness {
@@ -227,7 +237,25 @@ pub const ALL: &[Harness] = &[
         writes_version: false,
         counts_writes: true,
         reads_first: false,
+        renames_calls: false,
         prepare: gemini,
+    },
+    Harness {
+        id: "freebuff",
+        source: Source::Npm("freebuff"),
+        bin: "freebuff",
+        stores: &[".config/manicode/projects"],
+        state: &[".config/manicode", ".config/freebuff"],
+        first_run: &[],
+        ready: &["Enter a coding task or / for commands"],
+        during: &[],
+        marks_since: None,
+        writes_esc: true,
+        writes_version: true,
+        counts_writes: true,
+        reads_first: false,
+        renames_calls: true,
+        prepare: freebuff,
     },
 ];
 
@@ -346,6 +374,24 @@ fn gemini(home: &Path, project: &Path, model_url: &str, _version: &str) -> Resul
     let args = vec!["--yolo".to_string()];
     let resume = args.iter().cloned().chain(["--resume".to_string(), "latest".to_string()]).collect();
     Ok(Launch { args, resume, env: vars(&env), after: Vec::new(), archive: false })
+}
+
+fn freebuff(home: &Path, _project: &Path, model_url: &str, _version: &str) -> Result<Launch> {
+    // With a connection of the person's own picked it asks for no sign-in, and the connection reads its key from a
+    // variable.
+    let (id, at) = ("3f6b8a52-9c1d-4e7a-b0f2-5d4c3b2a1e0f", "2026-11-28T00:00:00.000Z");
+    let connection = json!({
+        "id": id, "revision": 1, "name": "lab", "provider": "openai-compatible", "model": "test-model",
+        "baseUrl": format!("{model_url}/v1"), "credentialRef": "env:LAB_KEY", "createdAt": at, "updatedAt": at
+    });
+    let byok = home.join(".config").join("freebuff").join("byok");
+    fs::create_dir_all(&byok)?;
+    fs::write(byok.join("connections.json"), serde_json::to_string_pretty(&json!([connection]))?)?;
+    let dir = home.join(".config").join("manicode");
+    fs::create_dir_all(&dir)?;
+    let settings = json!({ "byokConnection": { "id": id, "revision": 1, "provider": "openai-compatible", "model": "test-model" } });
+    fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&settings)?)?;
+    Ok(Launch { args: Vec::new(), resume: vec!["--continue".to_string()], env: vars(&[("LAB_KEY", "lab")]), after: Vec::new(), archive: false })
 }
 
 fn antigravity(_home: &Path, _project: &Path, model_url: &str, _version: &str) -> Result<Launch> {

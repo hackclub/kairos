@@ -772,7 +772,7 @@ fn run() -> Result<bool> {
         scenario.name = "vscode";
     }
     let scenario = Arc::new(scenario);
-    let model = Model::start(scenario.clone(), project.clone())?.reads_first(h.reads_first);
+    let model = Model::start(scenario.clone(), project.clone())?.reads_first(h.reads_first).renames_calls(h.renames_calls);
     let url = format!("http://127.0.0.1:{}", model.port);
     eprintln!("lab: {} {version}, scenario {}, run folder {}", h.id, scenario.name, run.display());
 
