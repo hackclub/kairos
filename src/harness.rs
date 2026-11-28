@@ -391,7 +391,8 @@ fn freebuff(home: &Path, _project: &Path, model_url: &str, _version: &str) -> Re
     fs::create_dir_all(&dir)?;
     let settings = json!({ "byokConnection": { "id": id, "revision": 1, "provider": "openai-compatible", "model": "test-model" } });
     fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&settings)?)?;
-    Ok(Launch { args: Vec::new(), resume: vec!["--continue".to_string()], env: vars(&[("LAB_KEY", "lab")]), after: Vec::new(), archive: false })
+    // Freebuff blanks out the key wherever it shows up in a tool call, so it must be a word no script writes.
+    Ok(Launch { args: Vec::new(), resume: vec!["--continue".to_string()], env: vars(&[("LAB_KEY", "fb-key-7Qz3x")]), after: Vec::new(), archive: false })
 }
 
 fn antigravity(_home: &Path, _project: &Path, model_url: &str, _version: &str) -> Result<Launch> {
