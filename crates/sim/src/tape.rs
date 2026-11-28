@@ -48,7 +48,7 @@ impl Tape {
     }
 
     pub fn focus(&mut self, ts: f64, class: Class, project: Option<&str>) {
-        self.at(ts, project, Kind::Focus { class, app: None });
+        self.at(ts, project, Kind::Focus { class, app: None, testing: None });
     }
 
     pub fn touch(&mut self, a: f64, b: f64) {
@@ -62,7 +62,7 @@ impl Tape {
             ts: ms(ts),
             project: Some(project.into()),
             harness: Some(harness.into()),
-            kind: Kind::Prompt { words, pasted, model: Some("sim-model".into()), session: session.into(), shape: None, version: None, via: None, permissions: None },
+            kind: Kind::Prompt { words, pasted, model: Some("sim-model".into()), session: session.into(), shape: None, version: None, via: None, permissions: None, text_hash: None },
         });
     }
 

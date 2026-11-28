@@ -13,6 +13,7 @@ pub mod pairing;
 pub mod paths;
 pub mod pkce;
 pub mod project;
+pub mod secret;
 pub mod shape;
 pub mod sources;
 pub mod tokens;

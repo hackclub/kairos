@@ -9,6 +9,7 @@ use walkdir::WalkDir;
 use super::{string_words, uri_path, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind};
 use crate::parse::timestamp;
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 const IDE_REQUEST: &str = "## My request for Codex:";
@@ -151,6 +152,7 @@ impl Turn {
                 version: self.version.clone(),
                 via: (self.desktop && self.composer).then_some(App::CodexApp),
                 permissions: None,
+                text_hash: prompt_hash(&self.session, text),
             },
         });
     }

@@ -6,6 +6,7 @@ use serde_json::Value;
 use super::{work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::parse::timestamp;
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 const EDIT_TOOLS: [&str; 4] = ["write_file", "edit", "replace", "multi_edit"];
@@ -186,6 +187,7 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
                     version: None,
                     via: None,
                     permissions: None,
+                    text_hash: prompt_hash(&t.session, &prompt),
                 },
             });
         }

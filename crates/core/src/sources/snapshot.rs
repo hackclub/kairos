@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 
 use super::Found;
 use crate::event::Kind;
+use crate::secret::digest_hash;
 use crate::shape::Shape;
 
 // Turns older than this are never emitted, so per-session progress can be forgotten after it.
@@ -17,6 +18,8 @@ pub(crate) struct Turn {
     pub words: usize,
     pub pasted: bool,
     pub shape: Option<Shape>,
+    /// For the prompt's hash, made once the session is known.
+    pub digest: Option<[u8; 32]>,
     pub model: Option<String>,
     pub version: Option<String>,
     pub started: Option<f64>,
@@ -106,6 +109,7 @@ impl Snapshots {
                         version: t.version.clone(),
                         via: None,
                         permissions: None,
+                        text_hash: t.digest.as_ref().and_then(|d| digest_hash(session, d)),
                     },
                 ));
             }

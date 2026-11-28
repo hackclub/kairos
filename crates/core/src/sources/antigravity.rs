@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::{uri_path, work, words, Found, Source, Tail};
 use crate::event::Kind;
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 const TRANSCRIPT: &str = ".system_generated/logs/transcript.jsonl";
@@ -390,7 +391,7 @@ fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
         out.push(Found {
             ts,
             cwd: c.cwd.clone(),
-            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None },
+            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, request(content)) },
         });
         return;
     }

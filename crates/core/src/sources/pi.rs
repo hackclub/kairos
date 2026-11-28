@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::{snapshot, uri_path, work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::parse::timestamp;
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 const SHELL_TOOLS: [&str; 2] = ["bash", "powershell"];
@@ -190,6 +191,7 @@ fn prompt(t: &mut Turn, m: &Value, ts: f64, out: &mut Vec<Found>) {
             version: None,
             via: None,
             permissions: None,
+            text_hash: prompt_hash(&t.session, &text),
         },
     });
 }

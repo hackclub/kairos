@@ -102,7 +102,7 @@ fn row<'a>(rows: &'a [Stored], c: char) -> &'a Stored {
 }
 
 fn start(chain: &mut Chain) -> Vec<Value> {
-    chain.push(D + H, None, Kind::Focus { class: Class::Editor, app: None });
+    chain.push(D + H, None, Kind::Focus { class: Class::Editor, app: None, testing: None });
     chain.take()
 }
 
@@ -391,7 +391,7 @@ async fn the_review_page_shows_what_agent_edits_wrote_into_each_commit() {
     let t = D + 10.0 * H;
 
     let mut chain = Chain::default();
-    chain.push(t - 900.0, Some("ada/site"), Kind::Focus { class: Class::Editor, app: None });
+    chain.push(t - 900.0, Some("ada/site"), Kind::Focus { class: Class::Editor, app: None, testing: None });
     edit(&mut chain, t - 600.0, "ada/site", "claude-code", "src/main.rs", 12, 3);
     edit(&mut chain, t - 500.0, "ada/site", "codex", "src/lib.rs", 4, 0);
     edit(&mut chain, t - 450.0, "ada/other", "codex", "src/main.rs", 50, 50);

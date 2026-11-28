@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::snapshot::{mtime, now, Snapshots, Turn};
 use super::{uri_path, words, Found, Source};
+use crate::secret::digest;
 use crate::{prompt_shape, prompt_stats};
 
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -150,7 +151,7 @@ fn turns(session: &Value, file_time: f64) -> Vec<Turn> {
         if words_typed == 0 {
             continue;
         }
-        let mut t = Turn { ts, words: words_typed, pasted, shape: Some(prompt_shape(text)), ..Turn::default() };
+        let mut t = Turn { ts, words: words_typed, pasted, shape: Some(prompt_shape(text)), digest: Some(digest(text)), ..Turn::default() };
         t.model = r.get("modelId").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_string);
         let mut files = BTreeSet::new();
         for item in r.get("response").and_then(Value::as_array).into_iter().flatten() {

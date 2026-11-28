@@ -3,14 +3,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
+use kairos_core::event::{Event, Kind};
 use kairos_core::exclude::{self, Exclusions};
 
 use crate::diag::diag;
+use crate::{now, Msg};
 
 const FILE: &str = "exclusions.json";
+const POLL: Duration = Duration::from_secs(10);
 
 struct State {
     list: Arc<Exclusions>,
@@ -51,6 +56,31 @@ impl Excluded {
     pub fn covers(&self, path: &Path) -> bool {
         self.current().covers(path)
     }
+}
+
+/// Sends how many folders are excluded when kairosd starts with some, and again whenever the list changes. Only the
+/// count leaves the computer.
+pub fn report(excluded: Arc<Excluded>, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let send = |list: &Exclusions| {
+            let count = u32::try_from(list.roots.len()).unwrap_or(u32::MAX);
+            tx.send(Msg::Event(Event::new(now(), None, Kind::Exclusions { count }))).is_ok()
+        };
+        let mut last = excluded.current();
+        if !last.roots.is_empty() && !send(&last) {
+            return;
+        }
+        loop {
+            thread::sleep(POLL);
+            let list = excluded.current();
+            if list.roots != last.roots {
+                if !send(&list) {
+                    return;
+                }
+                last = list;
+            }
+        }
+    });
 }
 
 fn reload(dir: &Path, state: &mut State) {

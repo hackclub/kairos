@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::snapshot::{mtime, now, Snapshots, Turn};
 use super::{work, words, Found, Health, Source};
 use crate::event::Kind;
+use crate::secret::{digest, prompt_hash};
 use crate::{prompt_shape, prompt_stats};
 
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -316,6 +317,7 @@ fn chat(msgs: &[Value], state: &Value, seen: f64, session: &str, cwd: &Path, ver
             words,
             pasted: pasted || !pastes.is_empty(),
             shape: Some(prompt_shape(&text)),
+            digest: Some(digest(&text)),
             version: version.map(str::to_string),
             model,
             started,
@@ -347,6 +349,7 @@ fn chat(msgs: &[Value], state: &Value, seen: f64, session: &str, cwd: &Path, ver
                 version: version.map(str::to_string),
                 via: None,
                 permissions: None,
+                text_hash: prompt_hash(session, &text),
             };
             out.steered.push((ts, Found { ts: at, cwd: Some(cwd.to_path_buf()), kind }));
         }

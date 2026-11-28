@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::{snapshot, uri_path, work, words, Found, Source, Tail};
 use crate::event::Kind;
+use crate::secret::prompt_hash;
 use crate::{exclude, paths, prompt_shape, prompt_stats};
 
 const PLUGIN: &str = include_str!("amp_plugin.ts");
@@ -122,6 +123,7 @@ fn facts(v: &Value) -> Vec<Found> {
                     version: text("version").map(str::to_string),
                     via: None,
                     permissions: None,
+                    text_hash: prompt_hash(session, prompt),
                 },
             });
         }

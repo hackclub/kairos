@@ -14,7 +14,7 @@ fn ev(ts: f64, project: Option<&str>, kind: Kind) -> Event {
 }
 
 fn focus(ts: f64, class: Class, project: Option<&str>) -> Event {
-    ev(ts, project, Kind::Focus { class, app: None })
+    ev(ts, project, Kind::Focus { class, app: None, testing: None })
 }
 
 fn present(ts: f64) -> Event {
@@ -22,7 +22,7 @@ fn present(ts: f64) -> Event {
 }
 
 fn prompt(ts: f64, words: usize, pasted: bool) -> Event {
-    ev(ts, Some("o/r"), Kind::Prompt { words, pasted, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None })
+    ev(ts, Some("o/r"), Kind::Prompt { words, pasted, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None })
 }
 
 fn reply(ts: f64, reply_words: usize) -> Event {
@@ -58,6 +58,7 @@ fn an_open_turn_runs_to_the_last_event_the_device_did_not_write_about_itself() {
     events.push(ev(400.0, None, Kind::Screen { locked: true }));
     events.push(ev(500.0, None, Kind::Machine { vm: Some("none".into()), remote: None }));
     events.push(ev(600.0, None, Kind::Blocked { folder: Guarded::Documents, blocked: true }));
+    events.push(ev(650.0, None, Kind::Exclusions { count: 2 }));
     assert_eq!(total_secs(&agent_runtime(&events)), 55.0);
 }
 
@@ -378,7 +379,7 @@ fn new_focus_classes_round_trip_and_old_logs_parse() {
     ] {
         let text = serde_json::to_string(&focus(1.0, class, None)).unwrap();
         assert!(text.contains(&format!("\"class\":\"{name}\"")), "{text}");
-        assert_eq!(serde_json::from_str::<Event>(&text).unwrap().kind, Kind::Focus { class, app: None });
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap().kind, Kind::Focus { class, app: None, testing: None });
     }
     let old = r#"{"v":1,"ts":1.0,"kind":"focus","class":"browser_unknown","prev":"","hash":""}"#;
     assert!(serde_json::from_str::<Event>(old).is_ok());
@@ -426,7 +427,7 @@ fn v4_docs_long_after_project_work_count_as_other() {
 fn v4_chats_outside_projects_count_as_other() {
     let mut events = vec![
         ev(0.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None }),
-        ev(200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None }),
+        ev(200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None }),
     ];
     events.extend(presents(60.0, 240.0));
     let c = credit_v4(&events);
@@ -493,7 +494,7 @@ fn v5_matches_v4_on_typing_reading_editing_and_terminal() {
         reply(700.0, 230),
         prompt(900.0, 40, false),
         ev(1000.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None }),
-        ev(1200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None }),
+        ev(1200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None }),
     ];
     events.extend(presents(60.0, 1300.0));
     let c = credit_v5(&events);
@@ -521,7 +522,7 @@ fn unknown_kinds_and_classes_still_parse() {
     let e: Event = serde_json::from_str(r#"{"v":1,"ts":5.0,"kind":"hologram","depth":3,"prev":"","hash":""}"#).unwrap();
     assert_eq!(e.kind, Kind::Unknown);
     let f: Event = serde_json::from_str(r#"{"v":1,"ts":5.0,"kind":"focus","class":"vr_headset","prev":"","hash":""}"#).unwrap();
-    assert_eq!(f.kind, Kind::Focus { class: Class::Unknown, app: None });
+    assert_eq!(f.kind, Kind::Focus { class: Class::Unknown, app: None, testing: None });
 }
 
 #[test]
@@ -532,7 +533,7 @@ fn v4_two_agents_in_two_projects_at_once_are_credited_once_each() {
         e
     };
     let prompt =
-        |session: &str| Kind::Prompt { words: 35, pasted: false, model: None, session: session.into(), shape: None, version: None, via: None, permissions: None };
+        |session: &str| Kind::Prompt { words: 35, pasted: false, model: None, session: session.into(), shape: None, version: None, via: None, permissions: None, text_hash: None };
     let start = |session: &str| Kind::AgentStart { session: session.into() };
     let done = |session: &str| Kind::ReplyDone {
         session: session.into(),
@@ -737,10 +738,10 @@ fn v9_is_the_live_rule() {
 // An agent app window in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a
 // 35 word prompt for o/r its log says was typed in the Codex app, and a 230 word reply 100 s later read in the window.
 fn in_the_codex_app(t0: f64, front: App, shows: Option<&str>, typing: u32) -> Vec<Event> {
-    let mut events = vec![ev(t0, shows, Kind::Focus { class: Class::AgentApp, app: Some(front) })];
+    let mut events = vec![ev(t0, shows, Kind::Focus { class: Class::AgentApp, app: Some(front), testing: None })];
     let inputs = active(t0, typing);
     events.extend((1..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
-    events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "app".into(), shape: None, version: None, via: Some(App::CodexApp), permissions: None }));
+    events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "app".into(), shape: None, version: None, via: Some(App::CodexApp), permissions: None, text_hash: None }));
     events.push(reply_of(t0 + 200.0, "app", Some("o/r"), 230));
     events
 }
@@ -1191,7 +1192,7 @@ fn v6_saves_during_turns_of_harnesses_without_agent_edits_are_not_evidence_but_h
             ev(
                 150.0,
                 Some("o/r"),
-                Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None },
+                Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None, text_hash: None },
             ),
             "cursor",
         ),
@@ -1290,7 +1291,7 @@ fn v8_while_an_agent_that_saves_through_the_editor_runs_its_saves_need_typed_lin
     }
     let mut elsewhere = editor_day(agent_turn("claude-code", 100.0, Some(500.0)));
     elsewhere.extend([
-        by(ev(100.0, Some("x/y"), Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None }), "cursor"),
+        by(ev(100.0, Some("x/y"), Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None, text_hash: None }), "cursor"),
         by(reply_of(500.0, "c", Some("x/y"), 10), "cursor"),
         editor_save(300.0, Some("src/a.rs"), Some(0), None),
     ]);
@@ -1369,7 +1370,7 @@ fn v7_a_turn_with_no_project_gates_only_editor_time_with_none() {
 fn v7_a_window_with_no_project_spends_no_projects_budget() {
     // eval/replay/repro/projectless-window: a reply in o/p and then the Claude app, which has no project, in front.
     let ask =
-        ev(-5.0, Some("o/p"), Kind::Prompt { words: 20, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None });
+        ev(-5.0, Some("o/p"), Kind::Prompt { words: 20, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None });
     let mut events = vec![ask, reply_of(0.0, "s1", Some("o/p"), 460), focus(1.0, Class::AgentApp, None)];
     events.extend(presents(60.0, 300.0));
     assert_eq!(secs_by(&credit_v6(&events), CreditClass::Reading, Some("o/p")), 240.0);

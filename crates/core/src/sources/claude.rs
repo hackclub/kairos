@@ -8,6 +8,7 @@ use super::t3code::T3Code;
 use super::{string_words, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind, Permissions};
 use crate::parse::{timestamp, unwrap_pastes, user_line, UserLine};
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 pub fn default_roots() -> Vec<PathBuf> {
@@ -344,6 +345,7 @@ fn feed(turn: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
             let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
             let (words, pasted) = prompt_stats(&text);
             let shape = Some(prompt_shape(&text));
+            let text_hash = prompt_hash(&session, &text);
             *turn = Turn {
                 session: session.clone(),
                 cwd: turn.cwd.take(),
@@ -361,7 +363,7 @@ fn feed(turn: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
             out.push(Found {
                 ts,
                 cwd: turn.start(),
-                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/origin/kind"), permissions: permissions(e) },
+                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/origin/kind"), permissions: permissions(e), text_hash },
             });
             return;
         }
@@ -376,10 +378,11 @@ fn feed(turn: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
             let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
             let (words, pasted) = prompt_stats(&text);
             let shape = Some(prompt_shape(&text));
+            let text_hash = prompt_hash(&session, &text);
             out.push(Found {
                 ts,
                 cwd: turn.start(),
-                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/attachment/origin/kind"), permissions: permissions(e) },
+                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/attachment/origin/kind"), permissions: permissions(e), text_hash },
             });
         }
         return;

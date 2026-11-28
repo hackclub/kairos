@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::{work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::parse::timestamp;
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 const EDIT_TOOLS: [&str; 5] = ["edit", "create", "write", "str_replace_editor", "apply_patch"];
@@ -211,6 +212,7 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
                     version: s.version.clone(),
                     via: None,
                     permissions: None,
+                    text_hash: prompt_hash(&s.session, text),
                 },
             });
         }

@@ -756,6 +756,44 @@ fn facts_about_projects_and_commits_do_not_change_credit() {
 }
 
 #[test]
+fn testing_labels_and_exclusion_counts_do_not_change_credit() {
+    use kairos_core::event::Testing;
+    for (rule, p) in RULES.into_iter().flat_map(|r| [FULL, HOSTILE].map(|p| (r, p))) {
+        let run = |ev: &[Event]| run(ev, rule);
+        let r = run_cases(&format!("labels ({})", rule.name()), 400, 400, p, |ev, seed| {
+            let mut rng = Rng::new(seed);
+            let mut sorted = ev.to_vec();
+            sorted.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            let base = run(&sorted)?;
+            let (lo, hi) = (sorted.first().map_or(0.0, |e| e.ts), sorted.last().map_or(0.0, |e| e.ts));
+            let mut more = sorted.clone();
+            for e in &mut more {
+                if let Kind::Focus { class: Class::Testing, testing, .. } = &mut e.kind {
+                    *testing = Some(Testing::Folder);
+                }
+            }
+            // kairosd sends the testing window again when only its label changes.
+            for _ in 0..rng.below(10) + 1 {
+                let ts = rng.range(lo, hi);
+                let shown = sorted.iter().take_while(|e| e.ts <= ts).filter(|e| matches!(e.kind, Kind::Focus { .. })).last();
+                if let Some(Event { project, kind: Kind::Focus { class: Class::Testing, app, .. }, .. }) = shown {
+                    more.push(Event::new(ts, project.clone(), Kind::Focus { class: Class::Testing, app: *app, testing: Some(Testing::Runtime) }));
+                }
+                more.push(Event::new(rng.range(lo, hi), None, Kind::Exclusions { count: rng.below(4) as u32 }));
+            }
+            more.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            if base != run(&more)? {
+                return Err(format!("testing labels or exclusion counts changed the credit:\n{}", describe(&more)));
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}
+
+#[test]
 fn the_generator_reaches_every_credit_path() {
     for rule in RULES {
         coverage(rule);

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use kairos_core::event::{App, Class};
+use kairos_core::event::{App, Class, Testing};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{own_folder, project_of, Project};
 use kairos_core::sources::{opencode, t3code};
@@ -36,6 +36,11 @@ const AGENT_APPS: &[&str] = &[
     "opencode", "ai.opencode",
     // On a Mac the Antigravity IDE's program is `Electron`, so only its bundle id `com.google.antigravity-ide` names it.
     "com.google.antigravity",
+];
+// Languages and engines that run a project's code from its folder, so a testing window they show is the project running.
+const RUNTIMES: &[&str] = &[
+    "node", "nodejs", "deno", "bun", "python", "python3", "pythonw", "py", "pypy", "pypy3", "java", "javaw", "dotnet",
+    "ruby", "php", "perl", "lua", "luajit", "love", "dart", "julia", "rscript", "electron",
 ];
 const AGENT_CLIS: &[&str] = &["claude", "codex", "opencode", "agy", "gemini", "qwen", "kilo", "copilot", "pi", "hermes", "amp", "freebuff"];
 const EDITORS: &[&str] = &[
@@ -277,6 +282,7 @@ fn is_agent_cli<P: Procs>(p: &P, pid: u32) -> bool {
 struct Guard<'a> {
     ex: &'a Exclusions,
     hit: Cell<bool>,
+    tested: Cell<Option<Testing>>,
 }
 
 impl Guard<'_> {
@@ -381,9 +387,27 @@ fn title_names(title: &str) -> Vec<String> {
 }
 
 fn process_project<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<Project> {
-    p.cwd(pid)
-        .and_then(|c| g.project(&c))
-        .or_else(|| p.exe(pid).and_then(|e| e.parent().and_then(|d| g.project(d))).filter(|proj| own_folder(&proj.root)))
+    let exe = p.exe(pid);
+    if let Some(proj) = p.cwd(pid).and_then(|c| g.project(&c)) {
+        g.tested.set(Some(if is_runtime(p, pid, exe.as_deref()) {
+            Testing::Runtime
+        } else if exe.as_deref().and_then(Path::parent).and_then(project_of).is_some_and(|e| e.id == proj.id) {
+            Testing::Program
+        } else {
+            Testing::Folder
+        }));
+        return Some(proj);
+    }
+    let proj = exe.and_then(|e| e.parent().and_then(|d| g.project(d))).filter(|proj| own_folder(&proj.root))?;
+    g.tested.set(Some(Testing::Program));
+    Some(proj)
+}
+
+// `go run` builds the program into a go-build folder in the temp folder and runs it from there.
+fn is_runtime<P: Procs>(p: &P, pid: u32, exe: Option<&Path>) -> bool {
+    is_one_of(RUNTIMES, &p.name(pid))
+        || is_one_of(RUNTIMES, &p.comm(pid))
+        || exe.is_some_and(|e| e.components().any(|c| c.as_os_str().to_string_lossy().starts_with("go-build")))
 }
 
 // A console window is drawn by conhost, a child of the console's first client, and Windows names
@@ -433,16 +457,18 @@ pub struct Classified {
     pub class: Class,
     pub project: Option<Project>,
     pub app: String,
+    pub testing: Option<Testing>,
 }
 
 pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &Exclusions) -> Classified {
     let app = p.name(pid);
-    let g = Guard { ex, hit: Cell::new(false) };
+    let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None) };
     let (class, project) = classify_parts(p, pid, &app, wclass, title, &g);
     if g.hit.get() {
-        return Classified { class: Class::Other, project: None, app };
+        return Classified { class: Class::Other, project: None, app, testing: None };
     }
-    Classified { class, project, app }
+    let testing = if class == Class::Testing { g.tested.get() } else { None };
+    Classified { class, project, app, testing }
 }
 
 fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, g: &Guard) -> (Class, Option<Project>) {
@@ -717,7 +743,7 @@ mod tests {
         let dir = repo("console");
         let f = Fake::new(&[(20, 1, "cmd.exe"), (21, 20, "conhost.exe")]).cwd(20, &dir);
         for owner in [20, 21] {
-            let Classified { class, project, app } = classify_with(&f, owner, CONSOLE_WINDOW, "C:\\Windows\\system32\\cmd.exe");
+            let Classified { class, project, app, .. } = classify_with(&f, owner, CONSOLE_WINDOW, "C:\\Windows\\system32\\cmd.exe");
             assert_eq!(class, Class::Terminal, "{app}");
             assert_eq!(project.unwrap().root, dir);
         }
@@ -854,6 +880,21 @@ mod tests {
         let dir = repo("testing");
         let f = Fake::new(&[(1, 0, "game.exe")]).cwd(1, &dir);
         assert_eq!(class_of(&f, 1, ""), Class::Testing);
+    }
+
+    #[test]
+    fn testing_says_how_the_program_belongs_to_the_project() {
+        let dir = repo("tested");
+        let elsewhere = dir.parent().unwrap().join("bin");
+        let testing = |name: &'static str, exe: &Path| classify_with(&Fake::new(&[(1, 0, name)]).cwd(1, &dir).exe(1, exe), 1, "", "").testing;
+        assert_eq!(testing("game.exe", &dir.join("target/debug/game.exe")), Some(Testing::Program));
+        assert_eq!(testing("python.exe", &dir.join(".venv/Scripts/python.exe")), Some(Testing::Runtime));
+        assert_eq!(testing("node", &elsewhere.join("node")), Some(Testing::Runtime));
+        assert_eq!(testing("python3.12", &elsewhere.join("python3.12")), Some(Testing::Runtime));
+        assert_eq!(testing("main", &elsewhere.join("go-build1234/b001/exe/main")), Some(Testing::Runtime));
+        assert_eq!(testing("notepad.exe", &elsewhere.join("notepad.exe")), Some(Testing::Folder));
+        let editor = Fake::new(&[(1, 0, "Code.exe")]).args(1, &["Code.exe", dir.to_str().unwrap()]).cwd(1, &dir);
+        assert_eq!(classify_with(&editor, 1, "", "").testing, None);
     }
 
     #[test]

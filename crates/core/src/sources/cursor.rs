@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::snapshot::{mtime, now, Snapshots, Turn};
 use super::{uri_path, work, Found, Source};
+use crate::secret::digest;
 use crate::{prompt_shape, prompt_stats, Shape};
 
 const BATCH: i64 = 2000;
@@ -154,6 +155,7 @@ struct Bubble {
     words: usize,
     pasted: bool,
     shape: Option<Shape>,
+    digest: Option<[u8; 32]>,
     tool: bool,
     running: bool,
     file: Vec<String>,
@@ -226,6 +228,7 @@ impl Composer {
                     words: b.words,
                     pasted: b.pasted,
                     shape: b.shape.clone(),
+                    digest: b.digest,
                     model: b.model.clone().or_else(|| self.model.clone()),
                     ..Turn::default()
                 });
@@ -431,6 +434,7 @@ impl Cursor {
                 b.words = words;
                 b.pasted = pasted;
                 b.shape = Some(prompt_shape(&text));
+                b.digest = Some(digest(&text));
             }
             Some(2) => {
                 b.words = super::words(&text);

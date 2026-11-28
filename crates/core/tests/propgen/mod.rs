@@ -180,7 +180,7 @@ impl Gen<'_> {
 
     fn focus(&mut self, class: Class, project: Option<&str>) {
         let ts = self.whole();
-        self.push(ts, project, None, Kind::Focus { class, app: None });
+        self.push(ts, project, None, Kind::Focus { class, app: None, testing: None });
     }
 
     fn random_focus(&mut self) {
@@ -219,7 +219,7 @@ impl Gen<'_> {
         let (id, project, harness) = (self.sessions[i].id.clone(), self.sessions[i].project, self.sessions[i].harness);
         let project = if self.rng.chance(0.05) { None } else { project };
         let ts = self.whole();
-        self.push(ts, project, harness, Kind::Prompt { words, pasted, model: None, session: id.clone(), shape: None, version: None, via: None, permissions: None });
+        self.push(ts, project, harness, Kind::Prompt { words, pasted, model: None, session: id.clone(), shape: None, version: None, via: None, permissions: None, text_hash: None });
         let dur = if self.p.long_turns && self.rng.chance(0.15) {
             self.rng.range(3700.0, 8.0 * 3600.0)
         } else if self.rng.chance(0.3) {

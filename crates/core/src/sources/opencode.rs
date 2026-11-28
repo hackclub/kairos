@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::{work, words, Found, Source};
 use crate::event::{App, Kind};
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 const EDIT_TOOLS: [&str; 4] = ["edit", "write", "multiedit", "patch"];
@@ -513,6 +514,7 @@ impl OpenCode {
                         version: version.clone(),
                         via: (u.app && self.harness == "opencode").then_some(App::OpencodeDesktop),
                         permissions: None,
+                        text_hash: prompt_hash(sid, &u.text),
                     },
                 });
             }

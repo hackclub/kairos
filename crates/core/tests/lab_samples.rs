@@ -55,7 +55,7 @@ fn recorded(sample: &Path) -> Vec<(i64, Value)> {
             continue;
         }
         let ts = fields.remove("ts").and_then(|t| t.as_f64()).unwrap();
-        for added in ["project", "v", "prev", "hash", "seq"] {
+        for added in ["project", "v", "prev", "hash", "seq", "text_hash"] {
             fields.remove(added);
         }
         events.push((ms(ts), e));

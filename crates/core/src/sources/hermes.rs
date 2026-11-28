@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::{snapshot, string_words, work, words, Found, Source};
 use crate::event::{Ask, Kind};
+use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 // Sessions a person drives from this computer (Hermes's own attended set). Messaging platforms, cron jobs, one-shot
@@ -224,6 +225,7 @@ fn prompt(t: &mut Turn, r: &Row, out: &mut Vec<Found>) {
             version: None,
             via: None,
             permissions: None,
+            text_hash: prompt_hash(&r.session, &text),
         },
     });
 }

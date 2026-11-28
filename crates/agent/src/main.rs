@@ -98,6 +98,9 @@ fn run(replace: Option<u32>) -> Result<()> {
         let _ = std::env::set_current_dir(&dir);
     }
     update::begin(&dir);
+    if let Err(e) = kairos_core::secret::load(&dir) {
+        diag!("kairosd: warning: prompts go without a hash: {e:#}");
+    }
     let status = status::shared();
     if let Some(acct) = account::load(&dir) {
         status::set(&status, |s| {
@@ -126,6 +129,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     logs::spawn(tx.clone(), wtx.clone(), dir.join("sources.json"), excluded.clone(), sessions.clone(), shadow.clone(), status.clone());
     upload::spawn(dir.clone(), status.clone(), tx.clone());
     machine::spawn(tx.clone());
+    exclusions::report(excluded.clone(), tx.clone());
     tokens::spawn(dir.clone(), excluded.clone());
     update::spawn(dir.clone(), status.clone());
     let relay = Arc::new(relay::spawn(dir.clone()));

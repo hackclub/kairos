@@ -112,6 +112,22 @@ pub enum Guarded {
     Unknown,
 }
 
+/// How kairosd knew the window in front was the person's own program running. Only these names leave the computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Testing {
+    /// A browser tab on a local port a program in the project listens on.
+    Localhost,
+    /// A program whose file is inside the project.
+    Program,
+    /// A known runtime (node, python, java...) started in the project's folder.
+    Runtime,
+    /// Another program started in the project's folder.
+    Folder,
+    #[serde(other)]
+    Unknown,
+}
+
 /// What the agent was waiting on when it asked the person something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +166,9 @@ pub enum Kind {
         via: Option<App>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permissions: Option<Permissions>,
+        /// A keyed hash of the prompt's text that only this device can make. See `secret`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_hash: Option<String>,
     },
     AgentStart {
         session: String,
@@ -177,6 +196,8 @@ pub enum Kind {
         class: Class,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<App>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        testing: Option<Testing>,
     },
     /// `input` is 15 hex digits of a u64 whose bit i is set when there was input in the second [ts - 60 + i, ts - 59 + i).
     /// `keys` is the same for key presses on a keyboard, and `injected` for input a program made (X11's XTEST devices).
@@ -330,6 +351,10 @@ pub enum Kind {
         folder: Guarded,
         blocked: bool,
     },
+    /// How many folders `kairos exclude` keeps out, sent at start when there are some and whenever the list changes.
+    Exclusions {
+        count: u32,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -379,6 +404,7 @@ impl Kind {
             Kind::Uploads { .. } => "uploads",
             Kind::Reader { .. } => "reader",
             Kind::Blocked { .. } => "blocked",
+            Kind::Exclusions { .. } => "exclusions",
             Kind::Unknown => "unknown",
         }
     }

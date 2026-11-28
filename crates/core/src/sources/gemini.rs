@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::snapshot::{now, Snapshots, Turn};
 use super::{work, words, Found, Source};
+use crate::secret::digest;
 use crate::{prompt_shape, prompt_stats};
 
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -87,7 +88,7 @@ fn turns(doc: &Value) -> Vec<Turn> {
                 }
                 files.clear();
                 last = ts;
-                out.push(Turn { ts, words: w, pasted, shape: Some(prompt_shape(&prompt)), ..Turn::default() });
+                out.push(Turn { ts, words: w, pasted, shape: Some(prompt_shape(&prompt)), digest: Some(digest(&prompt)), ..Turn::default() });
             }
             Some(ty @ ("gemini" | "error")) => {
                 let Some(t) = out.last_mut().filter(|t| t.done.is_none()) else { continue };
