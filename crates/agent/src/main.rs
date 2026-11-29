@@ -22,6 +22,7 @@ mod relay;
 mod sessions;
 mod shadow;
 mod status;
+mod stop;
 mod tokens;
 mod tray;
 mod update;
@@ -67,6 +68,8 @@ pub enum Msg {
     Pause(f64),
     Resume,
     Backends(Backends),
+    /// kairosd is about to stop: write what the minute so far holds, then answer.
+    Stop(mpsc::Sender<()>),
 }
 
 pub fn now() -> f64 {
@@ -112,6 +115,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     let excluded = Arc::new(Excluded::new(dir.clone()));
     let (tx, rx) = mpsc::channel::<Msg>();
     blocked::init(tx.clone());
+    stop::init(tx.clone());
     #[cfg(unix)]
     {
         ingest::listen(paths::socket_path(), tx.clone())?;

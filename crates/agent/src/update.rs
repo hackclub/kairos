@@ -131,6 +131,7 @@ fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     );
     if let Some(name) = supervisor {
         diag!("kairosd: {why}, exiting so {name} starts it");
+        crate::stop::flush();
         std::process::exit(RESTART);
     }
     if let Some(previous) = update::previous_daemon(install_dir, target) {
@@ -139,6 +140,7 @@ fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     match start(dir, &install_dir.join(&names[1]), &["--replace".to_string(), std::process::id().to_string()]) {
         Ok(()) => {
             diag!("kairosd: {why}, handing over to that kairosd");
+            crate::stop::flush();
             std::process::exit(0);
         }
         Err(e) => diag!("kairosd: {why} but could not start it ({e}), it runs from the next start"),

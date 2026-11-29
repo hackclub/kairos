@@ -23,6 +23,9 @@ pub struct Recorder {
     hooks: bool,
     active: bool,
     next_present: Option<Instant>,
+    /// The minute running now began at a `present`. A `present` stands for the whole minute before it, so one written
+    /// early is only right when the start of that minute is already vouched for.
+    after_present: bool,
     input: Seen,
     keys: Seen,
     injected: Seen,
@@ -141,6 +144,7 @@ impl Recorder {
             hooks,
             active: false,
             next_present: None,
+            after_present: false,
             input: Seen::default(),
             keys: Seen::default(),
             injected: Seen::default(),
@@ -185,6 +189,13 @@ impl Recorder {
 
     fn start_presence(&mut self) {
         self.next_present = (self.active && !self.paused()).then(|| Instant::now() + PRESENT_EVERY);
+        self.after_present = false;
+    }
+
+    fn stop(&mut self) {
+        if self.after_present && self.next_present.take().is_some() {
+            self.write_present(now());
+        }
     }
 
     fn pause(&mut self, until: f64) {
@@ -259,6 +270,10 @@ impl Recorder {
             Msg::Pause(until) => self.pause(until),
             Msg::Resume => self.resume(true),
             Msg::Backends(b) => self.set_backends(&b),
+            Msg::Stop(done) => {
+                self.stop();
+                let _ = done.send(());
+            }
         }
     }
 
@@ -281,6 +296,7 @@ impl Recorder {
             if Instant::now() >= t {
                 self.write_present(now());
                 self.next_present = Some((t + PRESENT_EVERY).max(Instant::now()));
+                self.after_present = true;
             }
         }
         if Instant::now() >= self.next_status {
@@ -397,6 +413,48 @@ mod tests {
             Kind::Present { input, .. } => input.clone(),
             other => panic!("not a present: {other:?}"),
         }
+    }
+
+    #[test]
+    fn stopping_writes_the_minute_so_far_only_when_its_start_is_vouched_for() {
+        let presents = |rec: &Recorder| rec.today.events.iter().filter(|e| matches!(e.kind, Kind::Present { .. })).count();
+        let stop = |rec: &mut Recorder| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rec.handle(Msg::Stop(tx));
+            assert!(rx.try_recv().is_ok(), "it answers");
+        };
+        let minute = |rec: &mut Recorder| {
+            rec.next_present = Some(Instant::now());
+            rec.tick();
+        };
+
+        let (mut rec, _dir) = recorder("stop-first");
+        rec.handle(Msg::PresenceReady);
+        stop(&mut rec);
+        assert_eq!(presents(&rec), 0, "nothing vouches for the start of the first minute");
+
+        let (mut rec, _dir) = recorder("stop");
+        rec.handle(Msg::PresenceReady);
+        minute(&mut rec);
+        stop(&mut rec);
+        assert_eq!(presents(&rec), 2, "the seconds since the last present");
+        stop(&mut rec);
+        assert_eq!(presents(&rec), 2, "only once");
+
+        let (mut rec, _dir) = recorder("stop-idle");
+        rec.handle(Msg::PresenceReady);
+        minute(&mut rec);
+        rec.handle(Msg::Idled);
+        stop(&mut rec);
+        assert_eq!(presents(&rec), 1, "nobody was there");
+
+        let (mut rec, _dir) = recorder("stop-back");
+        rec.handle(Msg::PresenceReady);
+        minute(&mut rec);
+        rec.handle(Msg::Idled);
+        rec.handle(Msg::Resumed);
+        stop(&mut rec);
+        assert_eq!(presents(&rec), 1, "back from a break: the minute began at the return");
     }
 
     #[test]
