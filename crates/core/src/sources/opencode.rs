@@ -462,6 +462,10 @@ fn tool_work(ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, state: &Value, 
     }
 }
 
+fn written_twice(first: &Msg, second: &Msg) -> bool {
+    first.text == second.text && second.created - first.created <= 1000
+}
+
 #[derive(Default)]
 struct Progress {
     u: i64,
@@ -492,7 +496,12 @@ impl OpenCode {
 
     fn replay(&mut self, sid: &str, cwd: Option<PathBuf>, version: Option<String>, msgs: &[Msg], since: i64, out: &mut Vec<Found>) {
         let st = self.progress.entry(sid.to_string()).or_default();
-        let users: Vec<usize> = (0..msgs.len()).filter(|&i| msgs[i].user).collect();
+        let all: Vec<usize> = (0..msgs.len()).filter(|&i| msgs[i].user).collect();
+        // opencode 2.4 has written one prompt as two messages a millisecond apart, so the second is the same prompt.
+        let users: Vec<usize> = (0..all.len())
+            .filter(|&n| n == 0 || !written_twice(&msgs[all[n - 1]], &msgs[all[n]]))
+            .map(|n| all[n])
+            .collect();
         for (n, &i) in users.iter().enumerate() {
             let next = users.get(n + 1).copied();
             let (u, unit) = (&msgs[i], &msgs[i + 1..next.unwrap_or(msgs.len())]);
@@ -912,6 +921,26 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(via, [Some(App::OpencodeDesktop), None]);
+    }
+
+    #[test]
+    fn one_prompt_written_twice_a_millisecond_apart_counts_once() {
+        for v2 in [false, true] {
+            let db = Db::new(&format!("twice-{v2}"), v2);
+            history(&db);
+            let mut src = OpenCode::new(db.path.clone());
+            src.poll();
+            db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+            db.user("s1", "m4", 2_000_001, "please fix the failing parser test now");
+            assert_eq!(names(&src.poll()), ["prompt"]);
+            assert!(src.poll().is_empty());
+
+            db.user("s1", "m5", 3_000_000, "now add a test for the parser");
+            db.user("s1", "m6", 3_005_000, "now add a test for the parser");
+            let out = src.poll();
+            let prompts: Vec<f64> = out.iter().filter(|f| f.kind.name() == "prompt").map(|f| f.ts).collect();
+            assert_eq!(prompts, [3000.0, 3005.0]);
+        }
     }
 
     #[test]
