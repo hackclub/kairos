@@ -71,6 +71,11 @@ impl Source for Wsl {
     }
 
     fn poll(&mut self) -> Vec<Found> {
+        // A distro that stopped since kairosd last checked shows no files, which a reader takes as every file deleted and
+        // then reads a resumed session again from its start.
+        if !self.root.is_dir() {
+            return Vec::new();
+        }
         let found = self.inner.poll();
         found.into_iter().map(|f| self.map(f)).collect()
     }
@@ -236,11 +241,17 @@ mod tests {
             Found { ts: 1.0, cwd: Some(PathBuf::from("/home/ada/app")), kind: edit("/home/ada/app/src/a.rs") },
             Found { ts: 2.0, cwd: Some(PathBuf::from("/home/ada/app")), kind: edit("src/b.rs") },
         ];
-        let mut w = Wsl::new("Ubuntu", "/home/ada", Box::new(One(found)));
+        let w = Wsl::new("Ubuntu", "/home/ada", Box::new(One(found)));
         assert_eq!((w.name(), w.harness()), ("claude_code@wsl:Ubuntu:/home/ada", "claude-code"));
+
+        let mut stopped = Wsl { root: PathBuf::from("/no/such/distro"), ..w };
+        assert!(stopped.poll().is_empty(), "a stopped distro isn't read");
+        let root = std::env::temp_dir();
+        let win = |p: &str| windows_path(&root, p).unwrap();
+        let mut w = Wsl { root: root.clone(), ..stopped };
         let got = w.poll();
-        assert_eq!(got[0].cwd, Some(PathBuf::from(r"\\wsl$\Ubuntu\home\ada\app")));
-        assert_eq!(got[0].kind, edit(r"\\wsl$\Ubuntu\home\ada\app\src\a.rs"));
+        assert_eq!(got[0].cwd, Some(win("/home/ada/app")));
+        assert_eq!(got[0].kind, edit(&win("/home/ada/app/src/a.rs").to_string_lossy()));
         assert_eq!(got[1].kind, edit("src/b.rs"), "a path from the session's folder is joined to its Windows path later");
     }
 
