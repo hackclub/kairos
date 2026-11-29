@@ -195,15 +195,19 @@ pub fn spawn(
                 s.restore(v);
             }
         }
+        let mut wsl = crate::wsl::Readers::new(state_path.with_file_name("wsl"));
         let mut projects = Lookups::new();
         let mut saved_text = String::new();
         let mut saved_at = Instant::now() - SAVE_EVERY;
         let mut sessions_saved = Instant::now();
         let (mut health, mut health_at) = (BTreeMap::<&'static str, Health>::new(), Instant::now());
         loop {
-            let mut state = Map::new();
+            wsl.refresh(&saved);
+            // A reader for a distro that hasn't run since kairosd started keeps where it was.
+            let mut state: Map<String, Value> =
+                saved.as_object().into_iter().flatten().filter(|(k, _)| k.contains("@wsl:")).map(|(k, v)| (k.clone(), v.clone())).collect();
             let mut reported = false;
-            for s in &mut srcs {
+            for s in srcs.iter_mut().chain(wsl.running()) {
                 let found = s.poll();
                 reported |= !found.is_empty();
                 // Read after the poll: anything it found was written before this, so a folder
@@ -233,6 +237,9 @@ pub fn spawn(
                     add(health.entry(harness).or_default());
                     status::set(&status, |st| add(st.readers.entry(harness).or_default()));
                 }
+            }
+            for s in wsl.all() {
+                state.insert(s.name().to_string(), s.state());
             }
             if health_at.elapsed() >= HEALTH_EVERY {
                 for (harness, h) in std::mem::take(&mut health) {

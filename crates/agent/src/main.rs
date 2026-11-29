@@ -28,6 +28,7 @@ mod update;
 mod upload;
 mod wakatime;
 mod watch;
+mod wsl;
 
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;

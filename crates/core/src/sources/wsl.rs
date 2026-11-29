@@ -1,0 +1,292 @@
+//! Agents run inside WSL keep their logs in the distro's own home, which Windows reaches at `\\wsl$\<distro>`. What they
+//! write names Linux paths, so before a project is looked up each one becomes the Windows path to the same folder.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+use super::{Found, Health, Source};
+use crate::event::Kind;
+
+/// `\\wsl$` and not `\\wsl.localhost`: a path under it only works while the distro runs, the other can start the distro.
+pub fn distro_root(distro: &str) -> PathBuf {
+    PathBuf::from(format!(r"\\wsl$\{distro}"))
+}
+
+/// The Windows path for the absolute Linux path `linux` in the distro at `root`. A drive WSL mounts at /mnt/<letter> is
+/// that drive itself.
+pub fn windows_path(root: &Path, linux: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = linux.strip_prefix('/')?.split('/').filter(|p| !p.is_empty()).collect();
+    if let ["mnt", letter, rest @ ..] = parts.as_slice() {
+        if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic() {
+            return Some(PathBuf::from(format!(r"{}:\{}", letter.to_ascii_uppercase(), rest.join(r"\"))));
+        }
+    }
+    let root = root.to_string_lossy();
+    Some(PathBuf::from(std::iter::once(root.trim_end_matches('\\')).chain(parts).collect::<Vec<_>>().join(r"\")))
+}
+
+/// A reader of one home inside one distro. Its findings carry Windows paths, so they file under the same projects as
+/// the agent's own work on Windows would.
+pub struct Wsl {
+    name: &'static str,
+    root: PathBuf,
+    inner: Box<dyn Source>,
+}
+
+impl Wsl {
+    /// `home` is the Linux home the reader's folders are in, for the name its progress is saved under.
+    pub fn new(distro: &str, home: &str, inner: Box<dyn Source>) -> Wsl {
+        let name: &'static str = Box::leak(format!("{}@wsl:{distro}:{home}", inner.name()).into_boxed_str());
+        Wsl { name, root: distro_root(distro), inner }
+    }
+
+    fn map(&self, mut f: Found) -> Found {
+        let linux = |p: &str| p.starts_with('/').then(|| windows_path(&self.root, p)).flatten();
+        if let Some(cwd) = f.cwd.as_ref().and_then(|c| c.to_str()).and_then(linux) {
+            f.cwd = Some(cwd);
+        }
+        if let Kind::AgentEdit { path, .. } = &mut f.kind {
+            if let Some(p) = linux(path) {
+                *path = p.to_string_lossy().into_owned();
+            }
+        }
+        f
+    }
+}
+
+impl Source for Wsl {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn harness(&self) -> &'static str {
+        self.inner.harness()
+    }
+
+    fn harness_of(&self, found: &Found) -> &'static str {
+        self.inner.harness_of(found)
+    }
+
+    fn poll(&mut self) -> Vec<Found> {
+        let found = self.inner.poll();
+        found.into_iter().map(|f| self.map(f)).collect()
+    }
+
+    fn health(&mut self) -> Health {
+        self.inner.health()
+    }
+
+    fn state(&self) -> Value {
+        self.inner.state()
+    }
+
+    fn restore(&mut self, state: &Value) {
+        self.inner.restore(state);
+    }
+}
+
+/// A database in write-ahead mode can't be read across `\\wsl$`: SQLite's log needs memory both sides share, which a
+/// network folder doesn't have. So the reader reads a copy, made again whenever the database or its log changes.
+pub struct Copied {
+    from: PathBuf,
+    to: PathBuf,
+    copied: Option<Stamp>,
+    settling: File,
+    inner: Box<dyn Source>,
+}
+
+type File = Option<(u64, SystemTime)>;
+type Stamp = [File; 2];
+
+fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
+    let mut s = db.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn stamp(db: &Path) -> Option<Stamp> {
+    let of = |p: &Path| fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let stamp = [of(db), of(&with_suffix(db, "-wal"))];
+    stamp[0].is_some().then_some(stamp)
+}
+
+impl Copied {
+    /// `inner` reads the database at `to`.
+    pub fn new(from: PathBuf, to: PathBuf, inner: Box<dyn Source>) -> Copied {
+        Copied { from, to, copied: None, settling: None, inner }
+    }
+
+    /// False while there is no copy yet. A copy made while the database changed is thrown away, since the
+    /// database and its log have to be from the same moment, and the last good one stays.
+    fn refresh(&mut self) -> bool {
+        let Some(now) = stamp(&self.from) else { return self.copied.is_some() };
+        if self.copied == Some(now) {
+            return true;
+        }
+        let whole = self.copied.is_none_or(|c| c[0] != now[0]);
+        // A checkpoint writes the database in place. Copying only once it sat still from one poll to the next keeps a copy
+        // from catching one halfway, which the file's time alone can't show when a write lands in the same clock tick.
+        if whole && std::mem::replace(&mut self.settling, now[0]) != now[0] {
+            return self.copied.is_some();
+        }
+        let (wal_from, wal_to) = (with_suffix(&self.from, "-wal"), with_suffix(&self.to, "-wal"));
+        let (db_tmp, wal_tmp) = (with_suffix(&self.to, ".part"), with_suffix(&wal_to, ".part"));
+        let copy = || -> std::io::Result<()> {
+            if let Some(dir) = self.to.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            if whole {
+                fs::copy(&self.from, &db_tmp)?;
+            }
+            if now[1].is_some() {
+                fs::copy(&wal_from, &wal_tmp)?;
+            }
+            Ok(())
+        };
+        if copy().is_err() || stamp(&self.from) != Some(now) {
+            let _ = fs::remove_file(&db_tmp);
+            let _ = fs::remove_file(&wal_tmp);
+            return self.copied.is_some();
+        }
+        let _ = fs::remove_file(with_suffix(&self.to, "-shm"));
+        let placed = (!whole || fs::rename(&db_tmp, &self.to).is_ok())
+            && if now[1].is_some() { fs::rename(&wal_tmp, &wal_to).is_ok() } else { fs::remove_file(&wal_to).is_ok() || !wal_to.exists() };
+        self.copied = placed.then_some(now);
+        placed
+    }
+}
+
+impl Source for Copied {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn harness(&self) -> &'static str {
+        self.inner.harness()
+    }
+
+    fn harness_of(&self, found: &Found) -> &'static str {
+        self.inner.harness_of(found)
+    }
+
+    fn poll(&mut self) -> Vec<Found> {
+        if !self.refresh() {
+            return Vec::new();
+        }
+        self.inner.poll()
+    }
+
+    fn health(&mut self) -> Health {
+        self.inner.health()
+    }
+
+    fn state(&self) -> Value {
+        self.inner.state()
+    }
+
+    fn restore(&mut self, state: &Value) {
+        self.inner.restore(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(p: &str) -> String {
+        windows_path(&distro_root("Ubuntu"), p).unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn linux_paths_become_the_windows_path_to_the_same_folder() {
+        assert_eq!(win("/home/ada/app"), r"\\wsl$\Ubuntu\home\ada\app");
+        assert_eq!(win("/home/ada/app/"), r"\\wsl$\Ubuntu\home\ada\app");
+        assert_eq!(win("/"), r"\\wsl$\Ubuntu");
+        assert_eq!(win("/mnt/c/Users/ada/app"), r"C:\Users\ada\app");
+        assert_eq!(win("/mnt/d"), r"D:\");
+        assert_eq!(win("/mnt/wsl/shared"), r"\\wsl$\Ubuntu\mnt\wsl\shared");
+        assert_eq!(windows_path(&distro_root("Ubuntu"), "app"), None);
+    }
+
+    struct One(Vec<Found>);
+
+    impl Source for One {
+        fn name(&self) -> &'static str {
+            "claude_code"
+        }
+        fn harness(&self) -> &'static str {
+            "claude-code"
+        }
+        fn poll(&mut self) -> Vec<Found> {
+            std::mem::take(&mut self.0)
+        }
+        fn state(&self) -> Value {
+            Value::Null
+        }
+        fn restore(&mut self, _: &Value) {}
+    }
+
+    #[test]
+    fn findings_carry_windows_paths_and_keep_their_harness() {
+        let edit = |path: &str| Kind::AgentEdit { session: "s".into(), path: path.into(), added: 1, removed: 0 };
+        let found = vec![
+            Found { ts: 1.0, cwd: Some(PathBuf::from("/home/ada/app")), kind: edit("/home/ada/app/src/a.rs") },
+            Found { ts: 2.0, cwd: Some(PathBuf::from("/home/ada/app")), kind: edit("src/b.rs") },
+        ];
+        let mut w = Wsl::new("Ubuntu", "/home/ada", Box::new(One(found)));
+        assert_eq!((w.name(), w.harness()), ("claude_code@wsl:Ubuntu:/home/ada", "claude-code"));
+        let got = w.poll();
+        assert_eq!(got[0].cwd, Some(PathBuf::from(r"\\wsl$\Ubuntu\home\ada\app")));
+        assert_eq!(got[0].kind, edit(r"\\wsl$\Ubuntu\home\ada\app\src\a.rs"));
+        assert_eq!(got[1].kind, edit("src/b.rs"), "a path from the session's folder is joined to its Windows path later");
+    }
+
+    struct Rows(PathBuf);
+
+    impl Source for Rows {
+        fn name(&self) -> &'static str {
+            "opencode"
+        }
+        fn poll(&mut self) -> Vec<Found> {
+            let Some(c) = crate::sources::opencode::open(&self.0) else { return Vec::new() };
+            let n: i64 = c.query_row("select count(*) from m", [], |r| r.get(0)).unwrap();
+            vec![Found { ts: n as f64, cwd: None, kind: Kind::Idle {} }]
+        }
+        fn state(&self) -> Value {
+            Value::Null
+        }
+        fn restore(&mut self, _: &Value) {}
+    }
+
+    #[test]
+    fn a_database_in_write_ahead_mode_is_read_from_a_copy_of_it_and_its_log() {
+        let dir = std::env::temp_dir().join(format!("kairos-wsl-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("opencode.db"), dir.join("copy").join("opencode.db"));
+        let mut c = Copied::new(from.clone(), to.clone(), Box::new(Rows(to.clone())));
+        assert!(c.poll().is_empty(), "no database yet");
+
+        let w = rusqlite::Connection::open(&from).unwrap();
+        w.execute_batch("pragma journal_mode=wal; pragma wal_autocheckpoint=0; create table m(x);").unwrap();
+        let add = |n: i64| (0..n).for_each(|i| {
+            w.execute("insert into m values (?1)", [i]).unwrap();
+        });
+        add(3);
+        let rows = |c: &mut Copied| c.poll().first().map(|f| f.ts as i64);
+        assert_eq!(rows(&mut c), None, "the first look only notes the database");
+        assert_eq!(rows(&mut c), Some(3), "rows still only in the log");
+        add(2);
+        assert_eq!(rows(&mut c), Some(5), "a grown log is copied on its own");
+
+        w.execute_batch("pragma wal_checkpoint(truncate);").unwrap();
+        assert_eq!(rows(&mut c), Some(5), "the last copy is read while the database settles");
+        add(1);
+        assert_eq!(rows(&mut c), Some(6));
+        drop(w);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

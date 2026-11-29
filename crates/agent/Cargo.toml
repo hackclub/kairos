@@ -31,6 +31,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

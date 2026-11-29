@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use kairos_core::event::{App, Class, Testing};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{own_folder, project_of, Project};
+use kairos_core::sources::wsl::{distro_root, windows_path};
 use kairos_core::sources::{opencode, t3code};
+
+use crate::wsl::{self, Distros};
 
 const TERMINALS: &[&str] = &[
     "kitty", "alacritty", "foot", "footclient", "wezterm", "wezterm-gui", "gnome-terminal",
@@ -422,7 +425,53 @@ fn terminal_tree<P: Procs>(p: &P, pid: u32, console: bool) -> Vec<(u32, usize)> 
     all
 }
 
-fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, titled_agent: bool, g: &Guard) -> (Class, Option<Project>) {
+/// The folder `ada@host: ~/app` names, the title bash and zsh give the window at each prompt in most distros.
+fn prompt_folder(title: &str) -> Option<(&str, String)> {
+    let (user, rest) = title.trim().split_once('@')?;
+    let (host, path) = rest.split_once(':')?;
+    let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-$".contains(&b));
+    if !name(user) || !name(host) {
+        return None;
+    }
+    let home = if user == "root" { "/root".to_string() } else { format!("/home/{user}") };
+    let path = path.strip_prefix(' ').unwrap_or(path);
+    let folder = match path.strip_prefix('~') {
+        Some("") => home,
+        Some(rest) if rest.starts_with('/') => format!("{home}{rest}"),
+        Some(_) => return None,
+        None if path.starts_with('/') => path.to_string(),
+        None => return None,
+    };
+    Some((host, folder))
+}
+
+/// The distro, host and Linux folder of a WSL shell in this terminal. Kairos can't see the processes inside WSL, so the
+/// folder comes from the title the shell sets.
+fn wsl_shell<'a, P: Procs>(p: &P, desc: &[(u32, usize)], title: &'a str, distros: &Distros) -> Option<(String, &'a str, String)> {
+    let arg = |pid: u32, flags: &[&str]| p.cmdline(pid).windows(2).find(|w| flags.contains(&w[0].as_str())).map(|w| w[1].clone());
+    let of = |name: &'static str| desc.iter().filter(move |&&(c, _)| p.name(c) == name).map(|&(c, _)| c);
+    let distro = of("wslhost")
+        .find_map(|c| arg(c, &["--distro-id"]).and_then(|id| distros.by_id(&id)))
+        .or_else(|| {
+            of("wsl").find_map(|c| {
+                arg(c, &["-d", "--distribution"])
+                    .and_then(|n| distros.by_name(&n))
+                    .or_else(|| arg(c, &["--distribution-id"]).and_then(|id| distros.by_id(&id)))
+            })
+        })
+        .or_else(|| distros.default_name())?;
+    let (host, folder) = prompt_folder(title)?;
+    Some((distro.to_string(), host, folder))
+}
+
+fn wsl_folder<P: Procs>(p: &P, desc: &[(u32, usize)], title: &str) -> Option<PathBuf> {
+    let (distro, host, folder) = wsl_shell(p, desc, title, &wsl::installed())?;
+    let root = distro_root(&distro);
+    wsl::own_host(&root, host).then(|| windows_path(&root, &folder)).flatten().filter(|f| f.is_dir())
+}
+
+fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &Guard) -> (Class, Option<Project>) {
+    let titled_agent = P::TITLE_HINTS && is_agent_title(title);
     let mut desc = terminal_tree(p, pid, console);
     desc.retain(|(c, _)| !is_console_host(&p.name(*c)));
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
@@ -432,6 +481,12 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, titled_agent: boo
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
         return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.project(&c)));
+    }
+    if desc.iter().any(|&(c, _)| matches!(p.name(c).as_str(), "wsl" | "wslhost")) {
+        return match wsl_folder(p, &desc, title).and_then(|f| g.project(&f)) {
+            Some(proj) => (Class::Terminal, Some(proj)),
+            None => (Class::Other, None),
+        };
     }
     let Some(deep) = deepest else {
         return (Class::Other, None);
@@ -475,7 +530,7 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
     let console = wclass == CONSOLE_WINDOW;
     let wclass = wclass.to_lowercase();
     if console || is_terminal(name, &wclass) {
-        return classify_terminal(p, pid, console, P::TITLE_HINTS && is_agent_title(title), g);
+        return classify_terminal(p, pid, console, title, g);
     }
     if is_browser(name, &wclass) {
         return (Class::BrowserUnknown, None);
@@ -761,6 +816,39 @@ mod tests {
         assert_eq!(classify_with(&f, 40, CONSOLE_WINDOW, "claude").class, Class::AgentTerminal);
         let f = Fake::new(&[(50, 1, "cmd.exe"), (51, 50, "conhost.exe")]);
         assert_eq!(classify_with(&f, 50, CONSOLE_WINDOW, "cmd").class, Class::Other);
+    }
+
+    #[test]
+    fn a_wsl_prompt_title_names_its_folder() {
+        let at = |t: &str| prompt_folder(t).map(|(h, f)| (h.to_string(), f));
+        let want = |h: &str, f: &str| Some((h.to_string(), f.to_string()));
+        assert_eq!(at("ada@desk: ~/app"), want("desk", "/home/ada/app"));
+        assert_eq!(at("ada@desk:~"), want("desk", "/home/ada"));
+        assert_eq!(at("root@desk: ~/x"), want("desk", "/root/x"));
+        assert_eq!(at("ada@desk: /srv/app"), want("desk", "/srv/app"));
+        assert_eq!(at("ada@desk: ~bob/app"), None);
+        assert_eq!(at("vim app.rs"), None);
+        assert_eq!(at("C:\\Users\\ada"), None);
+        assert_eq!(at("Ubuntu-24.04"), None);
+        assert_eq!(at("ada on desk: ~/app"), None);
+    }
+
+    #[test]
+    fn a_wsl_tab_names_its_distro() {
+        let d = Distros {
+            all: vec![("{0A1B}".into(), "Ubuntu-24.04".into()), ("{FFEE}".into(), "Debian".into())],
+            default: Some("{FFEE}".into()),
+        };
+        let tab = || Fake::new(&[(2, 1, "wsl.exe"), (3, 2, "wslhost.exe")]);
+        let shell = |f: Fake, title: &str| wsl_shell(&f, &[(2, 1), (3, 2)], title, &d).map(|(d, h, f)| (d, h.to_string(), f));
+        let want = |distro: &str| Some((distro.to_string(), "desk".to_string(), "/home/ada/app".to_string()));
+        let title = "ada@desk: ~/app";
+        assert_eq!(shell(tab(), title), want("Debian"), "the default distro");
+        assert_eq!(shell(tab().args(2, &["wsl.exe", "-d", "ubuntu-24.04", "--cd", "/x"]), title), want("Ubuntu-24.04"));
+        assert_eq!(shell(tab().args(2, &["wsl.exe", "--distribution-id", "{0a1b}"]), title), want("Ubuntu-24.04"));
+        let both = tab().args(2, &["wsl.exe", "-d", "Debian"]).args(3, &["wslhost.exe", "--distro-id", "{0A1B}", "--vm-id", "{9}"]);
+        assert_eq!(shell(both, title), want("Ubuntu-24.04"), "the distro that runs the shell");
+        assert_eq!(shell(tab(), "nano notes.txt"), None);
     }
 
     #[cfg(windows)]

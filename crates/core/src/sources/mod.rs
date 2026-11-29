@@ -17,6 +17,7 @@ pub mod t3code;
 mod snapshot;
 mod tail;
 mod work;
+pub mod wsl;
 
 use std::path::PathBuf;
 

@@ -178,6 +178,11 @@ impl Claude {
         Claude::with_t3(roots, T3Code::new(super::t3code::default_dbs()))
     }
 
+    /// Claude Code inside WSL: T3 Code on Windows starts its sessions on Windows.
+    pub fn without_t3(roots: Vec<PathBuf>) -> Claude {
+        Claude::with_t3(roots, T3Code::new(Vec::new()))
+    }
+
     fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Claude {
         Claude { history: History::new(&roots), tail: Tail::new(roots, "jsonl", skip), turns: HashMap::new(), t3, seen: Seen::default() }
     }

@@ -7,7 +7,7 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -160,6 +160,65 @@ jobs:
           $leaks = @(Get-ChildItem -LiteralPath $data -File -Recurse | Where-Object { [IO.File]::ReadAllText($_.FullName).Contains('secret') })
           if ($leaks) { throw "a commit message reached $($leaks.Name -join ', ')" }
           if (Test-Mentions "$data\kairosd.log" 'running without a tray') { throw 'the tray did not start' }
+      - uses: Vampire/setup-wsl@v5
+        if: ${{ !cancelled() }}
+        with:
+          distribution: Ubuntu-24.04
+      - name: kairosd reads agents and terminals inside WSL
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $PWD 'target\debug'
+          $data = Join-Path $env:RUNNER_TEMP 'kairos-wsl'
+          $env:KAIROS_DIR = $data
+          $distro = 'Ubuntu-24.04'
+          function Read-Events {
+            foreach ($line in (Get-Content -Path "$data\events-*.jsonl" -ErrorAction SilentlyContinue)) {
+              try { $line | ConvertFrom-Json } catch { }
+            }
+          }
+          function Wait-Kairos([string]$what, [scriptblock]$match, [int]$secs) {
+            $deadline = (Get-Date).AddSeconds($secs)
+            while ((Get-Date) -lt $deadline) {
+              $hit = @(Read-Events | Where-Object $match)
+              if ($hit.Count -gt 0) {
+                Write-Host "kairosd wrote $what"
+                return $hit[0]
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            throw "kairosd wrote no $what within $secs s"
+          }
+
+          wsl -d $distro -u root -- useradd -m -s /bin/bash ada
+          wsl -d $distro -u ada -- mkdir -p /home/ada/app/.git /home/ada/.claude/projects/-home-ada-app
+          $adahome = "\\wsl$\$distro\home\ada"
+          [IO.File]::WriteAllText("$adahome\app\.git\config", "[remote `"origin`"]`n`turl = https://github.com/ada/app.git`n")
+          $daemon = Start-Process -FilePath "$bin\kairosd.exe" -PassThru
+          $shell = $null
+          try {
+            # kairosd skips what the logs held when it started, so the turn is written after.
+            Start-Sleep -Seconds 10
+            $at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $line = '{"type":"user","sessionId":"w1","cwd":"/home/ada/app","version":"2.1.330","timestamp":"' + $at + '","message":{"role":"user","content":"please fix the failing parser test now"}}'
+            [IO.File]::WriteAllText("$adahome\.claude\projects\-home-ada-app\w1.jsonl", "$line`n")
+            Wait-Kairos 'a prompt from Claude Code inside WSL' { $_.kind -eq 'prompt' -and $_.harness -eq 'claude-code' -and $_.project -eq 'ada/app' } 20 | Out-Null
+
+            $shell = Start-Process -FilePath wsl.exe -ArgumentList '-d', $distro, '-u', 'ada', '--cd', '/home/ada/app' -PassThru
+            Wait-Kairos 'a terminal focus in the WSL project' { $_.kind -eq 'focus' -and $_.class -eq 'terminal' -and $_.project -eq 'ada/app' } 30 | Out-Null
+          } finally {
+            Stop-Process -Id $daemon.Id -ErrorAction SilentlyContinue
+            if ($shell) { Stop-Process -Id $shell.Id -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 1
+            Write-Host '--- events'
+            Get-Content -Path "$data\events-*.jsonl" -ErrorAction SilentlyContinue
+            Write-Host '--- sources.json'
+            Get-Content -Path "$data\sources.json" -ErrorAction SilentlyContinue
+            Write-Host '--- kairosd.log'
+            Get-Content -Path "$data\kairosd.log" -ErrorAction SilentlyContinue
+          }
       # Last, since it changes the runner's default terminal for the rest of the job.
       - name: backends against real apps, classic console host
         if: ${{ !cancelled() }}
