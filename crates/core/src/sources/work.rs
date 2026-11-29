@@ -136,10 +136,13 @@ pub(crate) fn commits(ts: f64, cwd: Option<&Path>, session: &str, command: &str,
     if runs.is_empty() {
         return;
     }
-    let at = |dir: &Option<String>| match (cwd, dir) {
-        (Some(c), Some(d)) => Some(c.join(d)),
-        (None, Some(d)) if Path::new(d).is_absolute() => Some(PathBuf::from(d)),
-        (c, _) => c.map(Path::to_path_buf),
+    let at = |dir: &Option<String>| {
+        let dir = dir.as_ref().map(|d| if cfg!(windows) { drive_path(d).unwrap_or_else(|| d.clone()) } else { d.clone() });
+        match (cwd, dir) {
+            (Some(c), Some(d)) => Some(c.join(d)),
+            (None, Some(d)) if Path::new(&d).is_absolute() => Some(PathBuf::from(d)),
+            (c, _) => c.map(Path::to_path_buf),
+        }
     };
     let commit = |dir: &Option<String>, sha: Option<String>| Found {
         ts,
@@ -250,6 +253,14 @@ fn scan(script: &str, depth: usize, dir: &mut Option<String>, runs: &mut Vec<Opt
 fn program(w: &str) -> &str {
     let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
     base.strip_suffix(".exe").unwrap_or(base)
+}
+
+/// Git Bash, which Claude Code runs commands in on Windows, writes `C:\work` as `/c/work`.
+fn drive_path(dir: &str) -> Option<String> {
+    let b = dir.as_bytes();
+    let drive = *b.get(1)?;
+    (b[0] == b'/' && drive.is_ascii_alphabetic() && matches!(b.get(2), None | Some(b'/')))
+        .then(|| format!("{}:/{}", drive.to_ascii_uppercase() as char, dir.get(3..).unwrap_or("")))
 }
 
 fn join(base: Option<&str>, d: &str) -> String {
@@ -384,6 +395,23 @@ mod tests {
             [("b.rs".to_string(), 2, 1), ("c.rs".to_string(), 2, 0), ("e.rs".to_string(), 0, 1)]
         );
         assert!(envelope_counts("no patch here\n+x\n").is_empty());
+    }
+
+    #[test]
+    fn git_bash_drive_paths_become_windows_paths() {
+        assert_eq!(drive_path("/c/Users/ada/app").as_deref(), Some("C:/Users/ada/app"));
+        assert_eq!(drive_path("/d").as_deref(), Some("D:/"));
+        assert_eq!(drive_path("/d/").as_deref(), Some("D:/"));
+        for not in ["/home/ada", "/cd/x", "c/x", "/", "", "/1/x"] {
+            assert_eq!(drive_path(not), None, "{not}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_commit_after_a_git_bash_cd_is_in_that_windows_folder() {
+        let printed = "[main abc1234] x\n";
+        assert_eq!(shas("cd /c/Users/ada/app && git commit -m x", printed), [(Some("abc1234".into()), Some("C:/Users/ada/app".into()))]);
     }
 
     fn shas(command: &str, output: &str) -> Vec<(Option<String>, Option<String>)> {
