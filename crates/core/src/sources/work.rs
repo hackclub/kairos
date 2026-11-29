@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::Found;
 use crate::event::Kind;
@@ -136,8 +136,9 @@ pub(crate) fn commits(ts: f64, cwd: Option<&Path>, session: &str, command: &str,
     if runs.is_empty() {
         return;
     }
+    let on_windows = cwd.is_some_and(|c| matches!(c.components().next(), Some(Component::Prefix(_))));
     let at = |dir: &Option<String>| {
-        let dir = dir.as_ref().map(|d| if cfg!(windows) { drive_path(d).unwrap_or_else(|| d.clone()) } else { d.clone() });
+        let dir = dir.as_ref().map(|d| if on_windows { drive_path(d).unwrap_or_else(|| d.clone()) } else { d.clone() });
         match (cwd, dir) {
             (Some(c), Some(d)) => Some(c.join(d)),
             (None, Some(d)) if Path::new(&d).is_absolute() => Some(PathBuf::from(d)),
@@ -255,7 +256,8 @@ fn program(w: &str) -> &str {
     base.strip_suffix(".exe").unwrap_or(base)
 }
 
-/// Git Bash, which Claude Code runs commands in on Windows, writes `C:\work` as `/c/work`.
+/// Git Bash, which Claude Code runs commands in on Windows, writes `C:\work` as `/c/work`. Only read so for a session in a
+/// Windows folder, since in WSL or on Linux `/c/work` is a folder of its own.
 fn drive_path(dir: &str) -> Option<String> {
     let b = dir.as_bytes();
     let drive = *b.get(1)?;
@@ -410,8 +412,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_commit_after_a_git_bash_cd_is_in_that_windows_folder() {
-        let printed = "[main abc1234] x\n";
-        assert_eq!(shas("cd /c/Users/ada/app && git commit -m x", printed), [(Some("abc1234".into()), Some("C:/Users/ada/app".into()))]);
+        let mut out = Vec::new();
+        commits(1.0, Some(Path::new(r"C:\w\p")), "s", "cd /c/Users/ada/app && git commit -m x", "[main abc1234] x\n", &mut out);
+        assert_eq!(out[0].cwd, Some(PathBuf::from("C:/Users/ada/app")));
+        assert_eq!(shas("cd /w/q && git commit -m x", "[main abc1234] x\n")[0].1.as_deref(), Some("/w/q"), "not from a Windows folder");
     }
 
     fn shas(command: &str, output: &str) -> Vec<(Option<String>, Option<String>)> {
