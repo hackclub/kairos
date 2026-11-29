@@ -14,13 +14,15 @@ const MARKERS: &[&str] = &[
 const CODE_DIRS: &[&str] = &["Projects", "projects", "code", "src", "dev", "repos", "magicbox", "active"];
 
 pub fn project_of(path: &Path) -> Option<Project> {
+    project_in(path, dirs::home_dir().as_deref())
+}
+
+fn project_in(path: &Path, home: Option<&Path>) -> Option<Project> {
     let start = if path.is_file() { path.parent()? } else { path };
-    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()) else {
-        return folder_project(start);
+    // A home folder kept in git (dotfiles) is no project, and the folders in it are as if it weren't.
+    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()).filter(|&r| home != Some(r)) else {
+        return folder_project(start, home?);
     };
-    if dirs::home_dir().as_deref() == Some(root) {
-        return None;
-    }
     let id = git_config(root)
         .and_then(|c| fs::read_to_string(c).ok())
         .and_then(|c| origin_url(&c))
@@ -53,13 +55,12 @@ pub fn git_config(root: &Path) -> Option<PathBuf> {
 }
 
 // No git: the topmost folder under home with a project marker file, else the direct child of a code folder like ~/Projects.
-fn folder_project(start: &Path) -> Option<Project> {
-    let home = dirs::home_dir()?;
-    let rel = start.strip_prefix(&home).ok()?;
+fn folder_project(start: &Path, home: &Path) -> Option<Project> {
+    let rel = start.strip_prefix(home).ok()?;
     if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return None;
     }
-    let mut cur = home.clone();
+    let mut cur = home.to_path_buf();
     let mut fallback = None;
     let mut parent_is_code_dir = false;
     for comp in rel.components() {
@@ -126,5 +127,20 @@ mod tests {
         assert!(!in_home(Path::new("/home/ada/.local/share/tool"), home));
         assert!(!in_home(Path::new("/opt/homebrew"), home));
         assert!(!in_home(Path::new("/home/adam/game"), home));
+    }
+
+    #[test]
+    fn a_home_kept_in_git_is_no_project_and_its_folders_are_plain_folders() {
+        let home = std::env::temp_dir().join(format!("kairos-home-repo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        for dir in [".git", "Projects/game/src", "notes", "site/.git"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let at = |p: &str| project_in(&home.join(p), Some(&home)).map(|p| (p.id, p.root));
+        assert_eq!(at("Projects/game/src"), Some(("game".into(), home.join("Projects/game"))));
+        assert_eq!(at("site"), Some(("site".into(), home.join("site"))), "a repo of its own is still its own project");
+        assert_eq!(at("notes"), None);
+        assert_eq!(at(""), None);
+        let _ = fs::remove_dir_all(&home);
     }
 }
