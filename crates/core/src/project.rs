@@ -39,6 +39,42 @@ fn in_home(root: &Path, home: &Path) -> bool {
     root.strip_prefix(home).is_ok_and(|rel| !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
 }
 
+/// Where a tool keeps its own files: a hidden folder in home (plugins, version managers), the temp folders a runner like bunx
+/// downloads into, the OS's install folders. A program that runs from there sits in a git checkout it never asked to be a project.
+/// Real projects also live outside home (D:\code, /Volumes/USB, /mnt/data), so being outside home is not enough to call it a tool folder.
+pub fn tool_folder(root: &Path) -> bool {
+    let mut homes = Vec::new();
+    let temp = std::env::temp_dir();
+    let mut roots: Vec<PathBuf> = temp.canonicalize().into_iter().collect();
+    roots.push(temp);
+    if let Some(home) = dirs::home_dir() {
+        homes.extend(home.canonicalize());
+        homes.push(home);
+    }
+    #[cfg(windows)]
+    {
+        roots.extend(homes.iter().map(|h| h.join("AppData")));
+        roots.extend(["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|v| std::env::var_os(v)).map(PathBuf::from));
+    }
+    #[cfg(unix)]
+    roots.extend(
+        ["/tmp", "/var/tmp", "/private/tmp", "/private/var/folders", "/opt", "/usr", "/Library", "/System", "/nix", "/snap"].map(PathBuf::from),
+    );
+    tool_folder_in(root, &homes, &roots)
+}
+
+fn tool_folder_in(root: &Path, homes: &[PathBuf], roots: &[PathBuf]) -> bool {
+    homes.iter().any(|h| root.starts_with(h) && !in_home(root, h)) || roots.iter().any(|b| under(root, b))
+}
+
+fn under(root: &Path, base: &Path) -> bool {
+    if cfg!(windows) {
+        Path::new(&root.to_string_lossy().to_lowercase()).starts_with(base.to_string_lossy().to_lowercase())
+    } else {
+        root.starts_with(base)
+    }
+}
+
 pub fn git_config(root: &Path) -> Option<PathBuf> {
     let dot = root.join(".git");
     if dot.is_dir() {
@@ -126,5 +162,38 @@ mod tests {
         assert!(!in_home(Path::new("/home/ada/.local/share/tool"), home));
         assert!(!in_home(Path::new("/opt/homebrew"), home));
         assert!(!in_home(Path::new("/home/adam/game"), home));
+    }
+
+    #[test]
+    fn tool_folders_are_hidden_temp_and_install_folders() {
+        let homes = [PathBuf::from("/home/ada")];
+        let roots = ["/tmp", "/var/folders/xy", "/opt", "/usr", "/home/ada/AppData"].map(PathBuf::from);
+        let tool = |p: &str| tool_folder_in(Path::new(p), &homes, &roots);
+        assert!(tool("/home/ada/.vim/plugged/vim-wakatime"));
+        assert!(tool("/home/ada/Projects/.cache/x"));
+        assert!(tool("/tmp/bunx-1000-shadcn/node_modules/shadcn"));
+        assert!(tool("/var/folders/xy/T/download"));
+        assert!(tool("/opt/homebrew"));
+        assert!(tool("/usr/local/Homebrew"));
+        assert!(tool("/home/ada/AppData/Local/tool"));
+        assert!(!tool("/home/ada/Projects/game"));
+        assert!(!tool("/home/ada/game"));
+        assert!(!tool("/Volumes/USB/app"));
+        assert!(!tool("/mnt/data/app"));
+        assert!(!tool("/home/adam/.hidden"));
+        assert!(!tool("/tmpfiles/app"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tool_folders_ignore_case() {
+        let homes = [PathBuf::from("C:\\Users\\Ada")];
+        let roots = [PathBuf::from("C:\\Users\\Ada\\AppData"), PathBuf::from("C:\\Program Files")];
+        let tool = |p: &str| tool_folder_in(Path::new(p), &homes, &roots);
+        assert!(tool("c:\\users\\ada\\appdata\\local\\tool"));
+        assert!(tool("C:\\PROGRAM FILES\\Tool"));
+        assert!(tool("C:\\Users\\Ada\\.cargo\\registry"));
+        assert!(!tool("D:\\code\\app"));
+        assert!(!tool("C:\\Users\\Ada\\Projects\\game"));
     }
 }

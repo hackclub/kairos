@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use kairos_core::event::{App, Class, Testing};
 use kairos_core::exclude::Exclusions;
-use kairos_core::project::{own_folder, project_of, Project};
+use kairos_core::project::{own_folder, project_of, tool_folder, Project};
 use kairos_core::sources::{opencode, t3code};
 
 const TERMINALS: &[&str] = &[
@@ -388,7 +388,7 @@ fn title_names(title: &str) -> Vec<String> {
 
 fn process_project<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<Project> {
     let exe = p.exe(pid);
-    if let Some(proj) = p.cwd(pid).and_then(|c| g.project(&c)) {
+    if let Some(proj) = p.cwd(pid).and_then(|c| g.project(&c)).filter(|proj| !tool_folder(&proj.root)) {
         g.tested.set(Some(if is_runtime(p, pid, exe.as_deref()) {
             Testing::Runtime
         } else if exe.as_deref().and_then(Path::parent).and_then(project_of).is_some_and(|e| e.id == proj.id) {
@@ -568,8 +568,13 @@ mod tests {
         classify_with(f, pid, "", title).class
     }
 
+    // The temp folder is where tools keep their files, so a test project there would not be a project.
+    fn scratch() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target")
+    }
+
     fn repo(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kairos-classify-{tag}-{}", std::process::id())).join("proj");
+        let dir = scratch().join(format!("kairos-classify-{tag}-{}", std::process::id())).join("proj");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         dir
     }
@@ -919,8 +924,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn a_program_in_a_tool_folder_is_not_testing() {
+        let base = std::env::temp_dir().join(format!("kairos-classify-tmp-tool-{}", std::process::id()));
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        let f = Fake::new(&[(1, 0, "shadcn")]).cwd(1, &base);
+        let c = classify_with(&f, 1, "", "");
+        assert_eq!((c.class, c.project), (Class::Other, None));
+        let term = Fake::new(&[(10, 1, "kitty"), (11, 10, "bash"), (12, 11, "shadcn")]).cwd(11, &base).cwd(12, &base);
+        let c = classify_with(&term, 10, "", "");
+        assert_eq!((c.class, c.project), (Class::Other, None));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let dir = repo("not-tool");
+        let f = Fake::new(&[(1, 0, "game")]).cwd(1, &dir);
+        let c = classify_with(&f, 1, "", "");
+        assert_eq!((c.class, c.project.map(|p| p.root)), (Class::Testing, Some(dir)));
+    }
+
     fn siblings(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("kairos-classify-{tag}-{}", std::process::id()));
+        let base = scratch().join(format!("kairos-classify-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         for name in ["a", "ab"] {
             std::fs::create_dir_all(base.join(name).join("secret")).unwrap();
