@@ -483,10 +483,9 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.project(&c)));
     }
     if desc.iter().any(|&(c, _)| matches!(p.name(c).as_str(), "wsl" | "wslhost")) {
-        return match wsl_folder(p, &desc, title).and_then(|f| g.project(&f)) {
-            Some(proj) => (Class::Terminal, Some(proj)),
-            None => (Class::Other, None),
-        };
+        if let Some(proj) = wsl_folder(p, &desc, title).and_then(|f| g.project(&f)) {
+            return (Class::Terminal, Some(proj));
+        }
     }
     let Some(deep) = deepest else {
         return (Class::Other, None);
