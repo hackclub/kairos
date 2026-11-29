@@ -70,16 +70,16 @@ impl Today {
     fn push(&mut self, e: Event) {
         let date = Local::now().date_naive();
         if date != self.date {
-            *self = Today { date, events: Vec::new() };
+            // The window in front at midnight is still in front, and only the day before says which it is.
+            let since = midnight(self.date);
+            self.events.retain(|e| e.ts >= since);
+            self.date = date;
         }
         self.events.push(e);
     }
 
     fn credited_secs(&self) -> f64 {
-        let start = Local
-            .from_local_datetime(&self.date.and_hms_opt(0, 0, 0).unwrap_or_default())
-            .earliest()
-            .map_or(0.0, |t| t.timestamp() as f64);
+        let start = midnight(self.date);
         let credits: Vec<_> = Rule::CURRENT
             .apply(&self.events)
             .into_iter()
@@ -91,6 +91,10 @@ impl Today {
             .collect();
         total_credit_secs(&credits)
     }
+}
+
+fn midnight(date: NaiveDate) -> f64 {
+    Local.from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap_or_default()).earliest().map_or(0.0, |t| t.timestamp() as f64)
 }
 
 /// A pause that was still on when kairosd last stopped. It holds across a restart: the server leaves out everything
@@ -383,6 +387,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn today_goes_on_counting_after_midnight_without_a_window_switch() {
+        let today = Local::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let m = midnight(today);
+        let present = |ts: f64| Event::new(ts, None, Kind::Present { input: Some(input_bits(ts, &[ts - 30.0])), keys: None, injected: None });
+        let terminal = Kind::Focus { class: kairos_core::event::Class::Terminal, app: None, testing: None };
+        let mut day = Today {
+            date: yesterday,
+            events: vec![present(midnight(yesterday) - 60.0), Event::new(m - 120.0, Some("o/r".into()), terminal), present(m - 60.0), present(m)],
+        };
+        day.push(present(m + 60.0));
+        day.push(present(m + 120.0));
+        assert_eq!(day.date, today);
+        assert_eq!(day.credited_secs(), 120.0, "the terminal in front since before midnight");
+        assert_eq!(day.events.len(), 5, "the day before yesterday is let go");
     }
 
     fn recorder(name: &str) -> (Recorder, TestDir) {
