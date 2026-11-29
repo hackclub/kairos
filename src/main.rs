@@ -16,6 +16,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use kairos_core::secret::{digest, hash_with, session_key};
 use portable_pty::CommandBuilder;
 use serde_json::{json, Value};
 
@@ -275,6 +276,28 @@ fn differ(problems: &mut Vec<String>, turn: usize, what: &str, got: &Value, want
     if *got != want {
         problems.push(format!("turn {turn}: {what} is {got}, the script says {want}"));
     }
+}
+
+/// The first kairosd that hashes prompts.
+const HASHES_FROM: &str = "0.1.32";
+
+/// A prompt's text_hash is what kairosd's own key makes of the prompt's text, so a reveal can check the text later. A
+/// pasted prompt only has to carry one, since a harness can keep a paste apart from what was typed.
+fn hashes(kd: &Path, kairosd: &str, mine: &[Value], scenario: &Scenario) -> Vec<String> {
+    let Some(secret) = fs::read(kd.join("prompts.key")).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+        return if older(kairosd, HASHES_FROM) { Vec::new() } else { vec!["kairosd made no prompts.key".into()] };
+    };
+    let mut problems = Vec::new();
+    for (i, (e, turn)) in mine.iter().filter(|e| e["kind"] == "prompt").zip(&scenario.turns).enumerate() {
+        let got = &e["text_hash"];
+        let key = session_key(&secret, e["session"].as_str().unwrap_or_default());
+        if turn.paste.is_empty() {
+            differ(&mut problems, i + 1, "prompt.text_hash", got, json!(hash_with(&key, &digest(turn.prompt))));
+        } else if !got.as_str().is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            problems.push(format!("turn {}: prompt.text_hash is {got}", i + 1));
+        }
+    }
+    problems
 }
 
 /// Compares what Kairos recorded with what the script did, and the script with what is on disk.
@@ -881,6 +904,7 @@ fn run() -> Result<bool> {
     let mine: Vec<Value> = all.iter().filter(|e| e["harness"] == h.id).cloned().collect();
     let mut problems = model.problems();
     problems.extend(check(h, h.writes_version.then_some(version.as_str()), &scenario, &done.esc, &all, project)?);
+    problems.extend(hashes(kd, &kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {
         problems.extend(front(&all, h.id, window, &done.closed));

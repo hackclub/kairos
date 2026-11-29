@@ -490,7 +490,7 @@ dependencies = [
 [[package]]
 name = "kairos-core"
 version = "0.1.21"
-source = "git+https://github.com/hackclub/kairos?branch=main#088920197f5b08ea687ee98a5dc3925ca2a14b36"
+source = "git+https://github.com/hackclub/kairos?rev=9d57ca30189eb9b2896fb181c81978cb184dab5e#9d57ca30189eb9b2896fb181c81978cb184dab5e"
 dependencies = [
  "anyhow",
  "base64",

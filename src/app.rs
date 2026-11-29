@@ -1411,6 +1411,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mine: Vec<Value> = all.iter().filter(|e| e["harness"] == h.id).cloned().collect();
     let mut problems = model.problems();
     problems.extend(crate::check(h, None, &scenario, &[], &all, &p.project)?);
+    problems.extend(crate::hashes(&p.kd, &crate::kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {
         let window = if matches!(app.drive, Drive::Chat) { "editor" } else { "agent_app" };
