@@ -192,9 +192,11 @@ impl Recorder {
         self.after_present = false;
     }
 
+    /// Presents go on from here, for when the process is asked to stop and then isn't ended.
     fn stop(&mut self) {
-        if self.after_present && self.next_present.take().is_some() {
+        if self.after_present && self.next_present.is_some() {
             self.write_present(now());
+            self.next_present = Some(Instant::now() + PRESENT_EVERY);
         }
     }
 
@@ -438,8 +440,7 @@ mod tests {
         minute(&mut rec);
         stop(&mut rec);
         assert_eq!(presents(&rec), 2, "the seconds since the last present");
-        stop(&mut rec);
-        assert_eq!(presents(&rec), 2, "only once");
+        assert!(rec.next_present.is_some(), "and the minutes after, when kairosd wasn't ended");
 
         let (mut rec, _dir) = recorder("stop-idle");
         rec.handle(Msg::PresenceReady);

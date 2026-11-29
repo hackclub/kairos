@@ -6,7 +6,6 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::diag::diag;
 use crate::Msg;
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -29,12 +28,25 @@ pub fn flush() {
     }
 }
 
-/// SIGTERM, SIGINT and SIGHUP still end kairosd the way they did, by the same signal, once the minute is written.
+/// SIGTERM, SIGINT and SIGHUP still end kairosd the way they did, by the same signal, once the minute is written. A
+/// signal kairosd was started ignoring (nohup ignores SIGHUP) stays ignored.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn on_quit() {
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    use crate::diag::diag;
+
+    let ignored = |s: libc::c_int| {
+        // SAFETY: all zeroes is a valid sigaction, and a null action only reads the current one into old.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(s, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+        }
+    };
+    let signals: Vec<libc::c_int> = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP].into_iter().filter(|&s| !ignored(s)).collect();
+    if signals.is_empty() {
+        return;
+    }
     static WAKE: AtomicI32 = AtomicI32::new(-1);
     extern "C" fn caught(sig: libc::c_int) {
         let b = sig as u8;
@@ -53,6 +65,7 @@ fn on_quit() {
     }
     WAKE.store(fds[1], Ordering::Relaxed);
     let reader = fds[0];
+    let caught_here = signals.clone();
     let started = thread::Builder::new().name("stop".into()).spawn(move || {
         let mut b = 0u8;
         let sig = loop {
@@ -67,7 +80,7 @@ fn on_quit() {
             diag!("kairosd: signal {sig}, stopping");
             flush();
         }
-        for s in SIGNALS {
+        for &s in &caught_here {
             // SAFETY: puts back the default action.
             unsafe { libc::signal(s, libc::SIG_DFL) };
         }
@@ -77,7 +90,7 @@ fn on_quit() {
         }
     });
     if started.is_ok() {
-        for s in SIGNALS {
+        for s in signals {
             // SAFETY: caught only writes one byte to the pipe.
             unsafe { libc::signal(s, caught as extern "C" fn(libc::c_int) as libc::sighandler_t) };
         }
