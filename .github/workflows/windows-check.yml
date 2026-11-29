@@ -193,9 +193,13 @@ jobs:
           }
 
           wsl -d $distro -u root -- useradd -m -s /bin/bash ada
-          wsl -d $distro -u ada -- mkdir -p /home/ada/app/.git /home/ada/.claude/projects/-home-ada-app
+          wsl -d $distro -u ada -- mkdir -p /home/ada/app/.git /home/ada/app2/.git /home/ada/.claude/projects/-home-ada-app
           $adahome = "\\wsl$\$distro\home\ada"
-          [IO.File]::WriteAllText("$adahome\app\.git\config", "[remote `"origin`"]`n`turl = https://github.com/ada/app.git`n")
+          foreach ($app in 'app', 'app2') {
+            [IO.File]::WriteAllText("$adahome\$app\.git\config", "[remote `"origin`"]`n`turl = https://github.com/ada/$app.git`n")
+          }
+          # What bash's prompt does to the title after a cd, once kairosd has seen the window.
+          [IO.File]::WriteAllText("$adahome\cd.sh", "sleep 8`nprintf '\033]0;ada@%s: ~/app2\007' `"`${HOSTNAME%%.*}`"`nsleep 300`n")
           $daemon = Start-Process -FilePath "$bin\kairosd.exe" -PassThru
           $shell = $null
           try {
@@ -208,6 +212,10 @@ jobs:
 
             $shell = Start-Process -FilePath wsl.exe -ArgumentList '-d', $distro, '-u', 'ada', '--cd', '/home/ada/app' -PassThru
             Wait-Kairos 'a terminal focus in the WSL project' { $_.kind -eq 'focus' -and $_.class -eq 'terminal' -and $_.project -eq 'ada/app' } 30 | Out-Null
+            Stop-Process -Id $shell.Id
+
+            $shell = Start-Process -FilePath wsl.exe -ArgumentList '-d', $distro, '-u', 'ada', '--cd', '/home/ada/app', '--', 'bash', '/home/ada/cd.sh' -PassThru
+            Wait-Kairos 'a terminal focus in the folder the WSL tab moved to' { $_.kind -eq 'focus' -and $_.class -eq 'terminal' -and $_.project -eq 'ada/app2' } 40 | Out-Null
           } finally {
             Stop-Process -Id $daemon.Id -ErrorAction SilentlyContinue
             if ($shell) { Stop-Process -Id $shell.Id -ErrorAction SilentlyContinue }

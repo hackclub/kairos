@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, GW_OWNER,
 };
 
-use crate::classify::{classify_with, is_agent_title, is_console_host, normalize, Classified, Procs, Tree, CONSOLE_WINDOW};
+use crate::classify::{classify_with, is_agent_title, is_console_host, normalize, prompt_folder, Classified, Procs, Tree, CONSOLE_WINDOW};
 use crate::diag::diag;
 use crate::platform::tabs::{ActiveTabs, Tab};
 use crate::platform::{Backends, Foreground, InputWatch, Sinks};
@@ -419,7 +419,11 @@ fn focus(out: Sender<Option<Foreground>>) {
         let consoles = pseudo_consoles();
         sessions.poll(&consoles);
         let fg = foreground(&mut buf, &sessions, &consoles);
-        let key = fg.as_ref().map(|(hwnd, f)| (*hwnd, f.pid, is_agent_title(&f.title), f.sessions.clone()));
+        // A WSL shell's folder is only in its title, so a cd there changes nothing else.
+        let key = fg.as_ref().map(|(hwnd, f)| {
+            let folder = prompt_folder(&f.title).map(|(host, path)| (host.to_owned(), path));
+            (*hwnd, f.pid, is_agent_title(&f.title), folder, f.sessions.clone())
+        });
         if key != seen {
             seen = key;
             if out.send(fg.map(|(_, f)| f)).is_err() {

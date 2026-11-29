@@ -426,7 +426,7 @@ fn terminal_tree<P: Procs>(p: &P, pid: u32, console: bool) -> Vec<(u32, usize)> 
 }
 
 /// The folder `ada@host: ~/app` names, the title bash and zsh give the window at each prompt in most distros.
-fn prompt_folder(title: &str) -> Option<(&str, String)> {
+pub fn prompt_folder(title: &str) -> Option<(&str, String)> {
     let (user, rest) = title.trim().split_once('@')?;
     let (host, path) = rest.split_once(':')?;
     let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-$".contains(&b));

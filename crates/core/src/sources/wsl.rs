@@ -2,6 +2,7 @@
 //! write names Linux paths, so before a project is looked up each one becomes the Windows path to the same folder.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -112,6 +113,13 @@ fn with_suffix(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// A log's header changes when SQLite starts it over or empties it, never when it only grows.
+fn header(wal: &Path) -> Option<[u8; 32]> {
+    let mut h = [0; 32];
+    fs::File::open(wal).ok()?.read_exact(&mut h).ok()?;
+    Some(h)
+}
+
 fn stamp(db: &Path) -> Option<Stamp> {
     let of = |p: &Path| fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
     let stamp = [of(db), of(&with_suffix(db, "-wal"))];
@@ -124,8 +132,9 @@ impl Copied {
         Copied { from, to, copied: None, settling: None, inner }
     }
 
-    /// False while there is no copy yet. A copy made while the database changed is thrown away, since the
-    /// database and its log have to be from the same moment, and the last good one stays.
+    /// False while there is no copy yet. A copy made while a checkpoint wrote the database or the log started over is
+    /// thrown away, and the last good one stays. A log that only grew while it was copied is fine: SQLite reads it up to
+    /// its last whole commit.
     fn refresh(&mut self) -> bool {
         let Some(now) = stamp(&self.from) else { return self.copied.is_some() };
         if self.copied == Some(now) {
@@ -151,7 +160,8 @@ impl Copied {
             }
             Ok(())
         };
-        if copy().is_err() || stamp(&self.from) != Some(now) {
+        let spoiled = || stamp(&self.from).map(|s| s[0]) != Some(now[0]) || (now[1].is_some() && header(&wal_from) != header(&wal_tmp));
+        if copy().is_err() || spoiled() {
             let _ = fs::remove_file(&db_tmp);
             let _ = fs::remove_file(&wal_tmp);
             return self.copied.is_some();
@@ -297,6 +307,39 @@ mod tests {
         assert_eq!(rows(&mut c), Some(5), "the last copy is read while the database settles");
         add(1);
         assert_eq!(rows(&mut c), Some(6));
+        drop(w);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_written_to_while_it_is_copied_is_still_read() {
+        let dir = std::env::temp_dir().join(format!("kairos-wsl-busy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("opencode.db"), dir.join("copy").join("opencode.db"));
+        let w = rusqlite::Connection::open(&from).unwrap();
+        w.execute_batch("pragma journal_mode=wal; pragma wal_autocheckpoint=0; create table m(x); insert into m values (0);").unwrap();
+        let mut c = Copied::new(from.clone(), to.clone(), Box::new(Rows(to.clone())));
+        let rows = |c: &mut Copied| c.poll().first().map(|f| f.ts as i64);
+        rows(&mut c);
+        assert_eq!(rows(&mut c), Some(1));
+
+        const ALL: i64 = 3000;
+        let writer = std::thread::spawn(move || {
+            for i in 1..ALL {
+                w.execute("insert into m values (?1)", [i]).unwrap();
+            }
+            w
+        });
+        let mut seen = vec![1];
+        while !writer.is_finished() {
+            seen.extend(rows(&mut c));
+        }
+        let w = writer.join().unwrap();
+        seen.extend(rows(&mut c));
+        assert!(seen.windows(2).all(|p| p[0] <= p[1]), "never goes back");
+        assert_eq!(seen.last(), Some(&ALL));
+        assert!(seen.iter().any(|&n| n > 1 && n < ALL), "copies are read while the agent writes, not only once it stops");
         drop(w);
         let _ = fs::remove_dir_all(&dir);
     }
