@@ -556,11 +556,22 @@ impl Client {
         &self.server
     }
 
-    fn get(&self, path: &str) -> Result<reqwest::blocking::Response> {
+    /// Asks for gzip, about half the bytes. Size and checksum are checked on what comes out.
+    fn get(&self, path: &str) -> Result<Box<dyn Read>> {
         let url = format!("{}/download/{path}", self.server);
-        let res = self.http.get(&url).send().with_context(|| format!("could not reach {}", self.server))?;
+        let res = self
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .with_context(|| format!("could not reach {}", self.server))?;
         ensure!(res.status().is_success(), "{url} answered {}", res.status());
-        Ok(res)
+        let encoding = res.headers().get(reqwest::header::CONTENT_ENCODING).map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_ascii_lowercase());
+        Ok(match encoding.as_deref() {
+            None | Some("identity") => Box::new(res),
+            Some("gzip" | "x-gzip") => Box::new(flate2::read::GzDecoder::new(res)),
+            Some(other) => bail!("{url} came back in an unknown encoding ({other})"),
+        })
     }
 
     fn small(&self, path: &str, max: u64) -> Result<Vec<u8>> {
@@ -577,7 +588,7 @@ impl Client {
     }
 
     pub fn install(&self, release: &Release, target: &str, install_dir: &Path) -> Result<()> {
-        install(release, target, install_dir, &mut |path| Ok(Box::new(self.get(path)?) as Box<dyn Read>))
+        install(release, target, install_dir, &mut |path| self.get(path))
     }
 }
 
@@ -937,18 +948,29 @@ mod tests {
         let sig = sign(&body, &key(1));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (zipped, was_zipped) = std::sync::mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming().take(4) {
                 let mut stream = stream.unwrap();
-                let mut line = String::new();
-                io::BufReader::new(&stream).read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                let (status, bytes) = match path.as_str() {
+                let mut reader = io::BufReader::new(&stream);
+                let mut head = String::new();
+                while reader.read_line(&mut head).unwrap() > 2 {}
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, mut bytes) = match path.as_str() {
                     "/download/latest/manifest.json" => ("200 OK", body.clone()),
                     "/download/latest/manifest.json.sig" => ("200 OK", sig.clone().into_bytes()),
                     _ => ("404 Not Found", Vec::new()),
                 };
-                let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", bytes.len());
+                // Like the CDN: the manifest comes gzipped to a client that asks, the signature as it is.
+                let mut extra = "";
+                if path.ends_with(".json") && head.to_ascii_lowercase().contains("accept-encoding: gzip") {
+                    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    e.write_all(&bytes).unwrap();
+                    bytes = e.finish().unwrap();
+                    extra = "content-encoding: gzip\r\n";
+                    let _ = zipped.send(());
+                }
+                let head = format!("HTTP/1.1 {status}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n", bytes.len());
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&bytes);
             }
@@ -956,6 +978,7 @@ mod tests {
         let server = format!("http://{addr}/");
         let r = Client::with_keys(&server, vec![key(1).verifying_key()]).unwrap().latest().unwrap();
         assert_eq!(r.version.to_string(), "3.0.0");
+        assert!(was_zipped.try_recv().is_ok());
         let e = Client::with_keys(&server, vec![key(2).verifying_key()]).unwrap().latest().unwrap_err();
         assert!(e.to_string().contains("not signed"));
     }
