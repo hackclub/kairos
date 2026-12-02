@@ -27,12 +27,20 @@ try {
     if (-not $files) { throw "Kairos $version has no download for $target." }
 
     Write-Host "Downloading Kairos $version for $target..."
+    # curl.exe (part of Windows since 2018) takes the compressed download, less than half the size.
+    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     foreach ($name in 'kairos.exe', 'kairosd.exe') {
         $info = $files.$name
         if (-not $info) { throw "Kairos $version has no $name for $target." }
         $file = Join-Path $tmp $name
+        $url = "$server/download/$version/$target/$name"
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri "$server/download/$version/$target/$name" -OutFile $file
+            $got = $false
+            if ($curl) {
+                & $curl.Source -fsL --compressed -o $file $url
+                $got = $LASTEXITCODE -eq 0
+            }
+            if (-not $got) { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file }
         } catch {
             throw "$name could not be downloaded. Try again in a few minutes."
         }

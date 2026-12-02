@@ -24,7 +24,10 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 if command -v curl >/dev/null 2>&1; then
-    fetch() { curl -fsSL "$1" -o "$2"; }
+    # Compressed is less than half the download. A curl built without zlib refuses the flag.
+    zip=""
+    curl -V 2>/dev/null | grep -q libz && zip="--compressed"
+    fetch() { curl -fsSL $zip "$1" -o "$2"; }
 elif command -v wget >/dev/null 2>&1; then
     fetch() { wget -qO "$2" "$1"; }
 else
