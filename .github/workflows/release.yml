@@ -70,9 +70,9 @@ jobs:
           for pair in x86_64:linux-x86_64 aarch64:linux-aarch64; do
             triple="${pair%%:*}-unknown-linux-musl"
             target="${pair#*:}"
-            cargo zigbuild --release --locked --target "$triple" -p kairos-cli -p kairos-agent
+            cargo zigbuild --profile dist --locked --target "$triple" -p kairos-cli -p kairos-agent
             mkdir -p "dist/$target"
-            cp "target/$triple/release/kairos" "target/$triple/release/kairosd" "dist/$target/"
+            cp "target/$triple/dist/kairos" "target/$triple/dist/kairosd" "dist/$target/"
             file "dist/$target/kairosd" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
           done
           test "$(dist/linux-x86_64/kairosd --version)" = "kairosd ${{ needs.version.outputs.version }}"
@@ -95,9 +95,9 @@ jobs:
         shell: bash
         run: |
           set -eu
-          cargo build --release --locked --target x86_64-pc-windows-msvc -p kairos-cli -p kairos-agent
+          cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p kairos-cli -p kairos-agent
           mkdir -p dist/windows-x86_64
-          cp target/x86_64-pc-windows-msvc/release/kairos.exe target/x86_64-pc-windows-msvc/release/kairosd.exe dist/windows-x86_64/
+          cp target/x86_64-pc-windows-msvc/dist/kairos.exe target/x86_64-pc-windows-msvc/dist/kairosd.exe dist/windows-x86_64/
           test "$(dist/windows-x86_64/kairosd.exe --version | tr -d '\r')" = "kairosd ${{ needs.version.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
@@ -124,9 +124,9 @@ jobs:
           for pair in aarch64:macos-aarch64 x86_64:macos-x86_64; do
             triple="${pair%%:*}-apple-darwin"
             target="${pair#*:}"
-            cargo build --release --locked --target "$triple" -p kairos-cli -p kairos-agent
+            cargo build --profile dist --locked --target "$triple" -p kairos-cli -p kairos-agent
             mkdir -p "dist/$target"
-            cp "target/$triple/release/kairos" "target/$triple/release/kairosd" "dist/$target/"
+            cp "target/$triple/dist/kairos" "target/$triple/dist/kairosd" "dist/$target/"
             otool -l "dist/$target/kairosd" | grep -A4 LC_BUILD_VERSION | grep -q 'minos 12.0'
           done
           test "$(dist/macos-aarch64/kairosd --version)" = "kairosd ${{ needs.version.outputs.version }}"

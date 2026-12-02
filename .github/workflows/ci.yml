@@ -59,10 +59,11 @@ jobs:
           set -eu
           ext=""
           if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
+          cargo build --profile dist --locked -p kairos-cli -p kairos-agent
           mkdir -p "dist/${{ matrix.target }}"
-          cp "target/release/kairos$ext" "target/release/kairosd$ext" "dist/${{ matrix.target }}/"
+          cp "target/dist/kairos$ext" "target/dist/kairosd$ext" "dist/${{ matrix.target }}/"
           if [ "$RUNNER_OS" = macOS ]; then sh packaging/macos-sign.sh "dist/${{ matrix.target }}"; fi
-          version=$("target/release/kairosd$ext" --version | tr -d '\r' | cut -d ' ' -f 2)
+          version=$("target/dist/kairosd$ext" --version | tr -d '\r' | cut -d ' ' -f 2)
           KAIROS_SIGNING_KEY=$(openssl rand -base64 32)
           export KAIROS_SIGNING_KEY
           release="target/release/kairos-release$ext"
@@ -85,7 +86,7 @@ jobs:
           function OnUserPath { @((UserPath) -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir }).Count }
           $pathBefore = UserPath
 
-          target/release/kairos.exe install --no-login
+          target/dist/kairos.exe install --no-login
           if ($LASTEXITCODE -ne 0) { Fail 'install failed' }
           if ((OnUserPath) -ne 1) { Fail "the install folder is on the user PATH $(OnUserPath) times: $(UserPath)" }
           Start-Sleep -Seconds 3
@@ -103,7 +104,7 @@ jobs:
           & "$dir\kairos.exe" doctor
           if ($LASTEXITCODE -ne 0) { Fail 'doctor failed' }
 
-          target/release/kairos.exe install --no-login
+          target/dist/kairos.exe install --no-login
           if ($LASTEXITCODE -ne 0) { Fail 'second install failed' }
           Start-Sleep -Seconds 3
           if (@(Get-Process kairosd -ErrorAction SilentlyContinue).Count -ne 1) { Fail 'kairosd is not running once after upgrade' }
