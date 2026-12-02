@@ -35,6 +35,14 @@ fn list(root: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+fn wants(root: &Path, p: &Path) -> bool {
+    match p.strip_prefix(root).map(|rest| rest.components().count()) {
+        Ok(1) => p.extension().is_some_and(|x| x == "jsonl"),
+        Ok(2) => p.file_name().is_some_and(|n| n == "events.jsonl"),
+        _ => false,
+    }
+}
+
 fn session_of(path: &Path) -> String {
     let p = if path.file_name().is_some_and(|n| n == "events.jsonl") { path.parent() } else { Some(path) };
     p.and_then(Path::file_stem).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
@@ -285,7 +293,7 @@ pub struct CopilotCli {
 
 impl CopilotCli {
     pub fn new(roots: Vec<PathBuf>) -> CopilotCli {
-        CopilotCli { tail: Tail::with(roots, list), sessions: HashMap::new() }
+        CopilotCli { tail: Tail::with(roots, list, wants), sessions: HashMap::new() }
     }
 }
 

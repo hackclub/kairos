@@ -51,7 +51,7 @@ pub fn all() -> Vec<Box<dyn Reader>> {
 
 // A Tail that starts at the beginning of every file written since `since`, which a fresh one would skip.
 pub(crate) fn tail_since(tail: Tail, since: f64) -> Tail {
-    let mut tail = tail;
+    let mut tail = tail.unwatched();
     tail.restore(&serde_json::json!({ "since": since }));
     tail
 }

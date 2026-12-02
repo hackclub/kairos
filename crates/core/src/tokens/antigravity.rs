@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{keep, tail_since, Counts, Reader, Use};
-use crate::sources::antigravity::{list, selected_model, ts, workspace};
+use crate::sources::antigravity::{list, selected_model, ts, wants, workspace};
 use crate::sources::Tail;
 
 #[derive(Default)]
@@ -67,7 +67,7 @@ fn step(conv: &mut Conv, log: &Path, e: &Value, since: f64) -> Option<Use> {
 impl Reader for Antigravity {
     fn read(&mut self, since: f64) -> Vec<Use> {
         let roots = &self.roots;
-        let tail = self.tail.get_or_insert_with(|| tail_since(Tail::with(roots.clone(), list), since));
+        let tail = self.tail.get_or_insert_with(|| tail_since(Tail::with(roots.clone(), list, wants), since));
         let convs = &mut self.convs;
         convs.values_mut().filter(|c| c.cwd.is_none()).for_each(|c| c.looked = false);
         let mut out = Vec::new();

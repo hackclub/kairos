@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::event::Kind;
 
-pub use tail::Tail;
+pub use tail::{watch_changes, Tail};
 
 /// What a reader went through since it was last asked: lines (messages for a database) and the ones it couldn't read
 /// (for a database, reads that failed).

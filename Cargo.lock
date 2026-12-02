@@ -1355,6 +1355,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
+ "notify",
  "reqwest",
  "rusqlite",
  "semver",

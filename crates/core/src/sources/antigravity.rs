@@ -37,6 +37,11 @@ pub(crate) fn list(root: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+// brain/<conversation>/.system_generated/logs/transcript.jsonl
+pub(crate) fn wants(root: &Path, p: &Path) -> bool {
+    p.strip_prefix(root.join("brain")).is_ok_and(|rest| rest.components().count() == 4 && rest.ends_with(TRANSCRIPT))
+}
+
 pub(crate) fn ts(e: &Value) -> Option<f64> {
     let s = e.get("created_at")?.as_str()?;
     let d = chrono::DateTime::parse_from_rfc3339(s).ok()?;
@@ -452,7 +457,7 @@ pub struct Antigravity {
 
 impl Antigravity {
     pub fn new(roots: Vec<PathBuf>) -> Antigravity {
-        Antigravity { tail: Tail::with(roots, list), convs: HashMap::new(), models: HashMap::new(), watching: false }
+        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false }
     }
 }
 
@@ -502,8 +507,10 @@ impl Source for Antigravity {
                 self.models.insert(path.clone(), m.clone());
             }
         }
-        self.convs.retain(|p, _| p.exists());
-        self.models.retain(|p, _| p.exists());
+        if self.tail.walked() {
+            self.convs.retain(|p, _| p.exists());
+            self.models.retain(|p, _| p.exists());
+        }
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
     }

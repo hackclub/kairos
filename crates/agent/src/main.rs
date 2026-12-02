@@ -126,6 +126,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     let sessions = Arc::new(Sessions::load(dir.join("sessions.json")));
     let shadow = Arc::new(Shadow::new()?);
     let bound = Arc::new(AtomicBool::new(false));
+    kairos_core::sources::watch_changes();
     logs::spawn(tx.clone(), wtx.clone(), dir.join("sources.json"), excluded.clone(), sessions.clone(), shadow.clone(), status.clone());
     upload::spawn(dir.clone(), status.clone(), tx.clone());
     machine::spawn(tx.clone());
