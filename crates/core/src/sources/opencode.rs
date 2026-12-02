@@ -15,6 +15,9 @@ const PATCH_MARKERS: [&str; 4] = ["*** Update File: ", "*** Add File: ", "*** De
 // opencode 2.2 renamed apply_patch to patch and bash to shell.
 const WORK_TOOLS: [&str; 6] = ["edit", "write", "apply_patch", "patch", "bash", "shell"];
 const SHELL_TOOLS: [&str; 2] = ["bash", "shell"];
+// Read at least this often (seconds) even when the files look unchanged: SQLite rewrites its log in place, and Windows can
+// leave a file's time as it was while OpenCode holds it open.
+const READ_ANYWAY: f64 = 15.0;
 
 fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
@@ -479,6 +482,21 @@ pub struct OpenCode {
     cursor: i64,
     progress: HashMap<String, Progress>,
     health: super::Health,
+    // The database files when they were last read through, and when that was.
+    read: Option<(Stamp, f64)>,
+}
+
+type Stamp = [(u64, f64); 2];
+
+fn stamp(db: &Path) -> Stamp {
+    let one = |p: &Path| {
+        std::fs::metadata(p).map_or((0, 0.0), |m| {
+            (m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64()))
+        })
+    };
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    [one(db), one(Path::new(&wal))]
 }
 
 impl OpenCode {
@@ -487,7 +505,7 @@ impl OpenCode {
     }
 
     pub fn named(name: &'static str, harness: &'static str, db: PathBuf) -> OpenCode {
-        OpenCode { name, harness, db, since: None, cursor: 0, progress: HashMap::new(), health: super::Health::default() }
+        OpenCode { name, harness, db, since: None, cursor: 0, progress: HashMap::new(), health: super::Health::default(), read: None }
     }
 
     fn replay(&mut self, sid: &str, cwd: Option<PathBuf>, version: Option<String>, msgs: &[Msg], since: i64, out: &mut Vec<Found>) {
@@ -607,6 +625,11 @@ impl Source for OpenCode {
 
     fn poll(&mut self) -> Vec<Found> {
         let mut out = Vec::new();
+        let (files, at) = (stamp(&self.db), now_ms() as f64 / 1000.0);
+        // Files that haven't changed hold nothing new. One written in the last 2 s can change again without its time moving.
+        if self.read.is_some_and(|(seen, then)| seen == files && at - then < READ_ANYWAY && files.iter().all(|f| f.1 < then - 2.0)) {
+            return out;
+        }
         let Some(c) = open(&self.db) else { return out };
         let Some(schema) = Schema::detect(&c) else { return out };
         let Some(since) = self.since else {
@@ -620,6 +643,8 @@ impl Source for OpenCode {
         if self.scan(&c, schema, since, &mut out).is_err() {
             self.health.unreadable += 1;
             out.clear();
+        } else {
+            self.read = Some((files, at));
         }
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
@@ -930,6 +955,20 @@ mod tests {
             _ => None,
         });
         assert_eq!(files, Some(1));
+    }
+
+    #[test]
+    fn an_unchanged_database_is_not_read_again_and_a_changed_one_is() {
+        let db = Db::new("unchanged", false);
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        src.poll();
+        src.poll();
+        // As if the files were last written long before that read.
+        src.read = src.read.map(|(files, at)| (files, at + 60.0));
+        assert!(src.poll().is_empty());
+        db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+        assert!(names(&src.poll()).contains(&"prompt"));
     }
 
     #[test]
