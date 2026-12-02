@@ -1130,11 +1130,21 @@ fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce
 
 /// The link opens the project in a new tab, on a slow Mac well after the window shows, and what is typed before that
 /// is lost. The app saves the open tab a moment after its message box is up, and Kairos reads the window's project there.
-fn opencode_tab(kd: &Path) -> Result<()> {
-    let until = Instant::now() + Duration::from_secs(60);
+/// From 2.4.3 a folder opened by a link first asks "Open as a project?" with Cancel in focus, so a project that isn't open
+/// after a while gets Tab (to Open project) and Enter, once.
+fn opencode_tab(kd: &Path, person: &Person) -> Result<()> {
+    let started = Instant::now();
+    let until = started + Duration::from_secs(60);
+    let mut confirmed = false;
     while !crate::events(kd)?.iter().any(|e| e["kind"] == "focus" && e["class"] == "agent_app" && e["project"] == "proj") {
         if Instant::now() > until {
             bail!("Kairos never saw OpenCode desktop's window in the project");
+        }
+        if !confirmed && started.elapsed() > Duration::from_secs(15) {
+            person.tab()?;
+            sleep(Duration::from_millis(300));
+            person.enter()?;
+            confirmed = true;
         }
         sleep(Duration::from_millis(500));
     }
@@ -1332,7 +1342,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
             "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
-            "opencode-desktop" => opencode_tab(&p.kd),
+            "opencode-desktop" => opencode_tab(&p.kd, &person),
             _ => Ok(()),
         }),
     };
