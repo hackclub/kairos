@@ -201,7 +201,6 @@ pub fn spawn(
         let mut sessions_saved = Instant::now();
         let (mut health, mut health_at) = (BTreeMap::<&'static str, Health>::new(), Instant::now());
         loop {
-            let mut state = Map::new();
             let mut reported = false;
             for s in &mut srcs {
                 let found = s.poll();
@@ -222,7 +221,6 @@ pub fn spawn(
                         shadow.nudge(claude);
                     }
                 }
-                state.insert(s.name().to_string(), s.state());
                 let h = s.health();
                 if h != Health::default() {
                     let harness = s.harness();
@@ -242,11 +240,14 @@ pub fn spawn(
                 }
                 health_at = Instant::now();
             }
-            let text = Value::Object(state).to_string();
             // What was just reported is saved as read right away, or a restart within the minute would report it again.
-            if text != saved_text && (reported || saved_at.elapsed() >= SAVE_EVERY) {
-                save(&state_path, &text);
-                saved_text = text;
+            if reported || saved_at.elapsed() >= SAVE_EVERY {
+                let state: Map<String, Value> = srcs.iter().map(|s| (s.name().to_string(), s.state())).collect();
+                let text = Value::Object(state).to_string();
+                if text != saved_text {
+                    save(&state_path, &text);
+                    saved_text = text;
+                }
                 saved_at = Instant::now();
             }
             if sessions_saved.elapsed() >= SAVE_EVERY {
