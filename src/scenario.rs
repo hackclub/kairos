@@ -270,6 +270,18 @@ pub fn two() -> (Scenario, Scenario) {
 }
 
 /// For an app: the first five turns, typed into its own window, with the kairosd restart.
+/// basic in a folder with no git and no project file (Documents/proj), the way OpenCode's desktop app starts people off.
+/// The turns that only commit, tag or make a repo go, and so do the commits in the others.
+pub fn plain() -> Scenario {
+    let git = |a: &Act| matches!(a, Act::Shell { cmd } | Act::Asked { cmd } if cmd.starts_with("git ") || cmd.starts_with("cd "));
+    let mut turns = basic().turns;
+    turns.retain(|t| t.acts.is_empty() || !t.acts.iter().all(git));
+    for t in &mut turns {
+        t.acts.retain(|a| !git(a));
+    }
+    Scenario { name: "plain", turns }
+}
+
 pub fn app() -> Scenario {
     let mut s = basic();
     s.turns.truncate(5);

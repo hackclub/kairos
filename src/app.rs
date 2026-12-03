@@ -1425,7 +1425,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut summary = None;
     if args.window {
         let window = if matches!(app.drive, Drive::Chat) { "editor" } else { "agent_app" };
-        problems.extend(crate::front(&all, h.id, window, &[]));
+        problems.extend(crate::front(&all, h.id, window, Some("proj"), &[]));
         problems.extend(typed_in(&all, h.id));
         let (wrong, said) = credit::check(&p.kd, h.id, "proj", &person, &[])?;
         problems.extend(wrong);

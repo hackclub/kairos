@@ -1,0 +1,2 @@
+opencode 2.x plain
+claude-code latest plain

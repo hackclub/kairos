@@ -27,7 +27,7 @@ use scenario::Scenario;
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|two|tmux|screen] [--work DIR] [--save DIR] [--real-home] [--window]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|two|tmux|screen] [--work DIR] [--save DIR] [--real-home] [--window]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -304,13 +304,13 @@ fn hashes(kd: &Path, kairosd: &str, mine: &[Value], scenario: &Scenario) -> Vec<
 /// A person watching the terminal the whole session: from the first prompt to the last reply the window in front is an
 /// agent in a terminal, in the project.
 /// While the harness is closed the terminal really is a plain terminal, and kairosd looks at the window every few seconds.
-fn front(all: &[Value], harness: &str, class: &str, closed: &[(f64, f64)]) -> Vec<String> {
+fn front(all: &[Value], harness: &str, class: &str, project: Option<&str>, closed: &[(f64, f64)]) -> Vec<String> {
     const LOOKS: f64 = 5.0;
     let of = |kind: &str| -> Vec<f64> { all.iter().filter(|e| e["harness"] == harness && e["kind"] == kind).filter_map(|e| e["ts"].as_f64()).collect() };
     let (Some(&from), Some(&to)) = (of("prompt").first(), of("reply_done").last()) else {
         return Vec::new();
     };
-    let want = (json!(class), json!("proj"));
+    let want = (json!(class), json!(project));
     let mut problems = Vec::new();
     let mut before = None;
     let focus: Vec<(f64, (Value, Value))> =
@@ -375,7 +375,7 @@ fn check_session(
             problems.push(format!("{path} on disk is not what the script wrote, so {} did not follow it", h.id));
         }
     }
-    let log = git(project, &["log", "--format=%H"])?;
+    let log = if shown(scenario).is_some() { git(project, &["log", "--format=%H"])? } else { "init".to_string() };
     if log.lines().count() != 1 + scenario.commits() {
         problems.push(format!("the project has {} commits, the script makes {}", log.lines().count() - 1, scenario.commits()));
     }
@@ -407,7 +407,8 @@ fn check_session(
             differ(&mut problems, n, "prompt.version", &prompt["version"], json!(v));
         }
         for e in got {
-            differ(&mut problems, n, &format!("{}.project", e["kind"].as_str().unwrap_or("?")), &e["project"], json!(name));
+            let want = if e["kind"] == "agent_edit" { Some(name) } else { shown(scenario).map(|_| name) };
+            differ(&mut problems, n, &format!("{}.project", e["kind"].as_str().unwrap_or("?")), &e["project"], json!(want));
         }
         problems.dedup();
         differ(&mut problems, n, "agent_start count", &json!(of("agent_start").len()), json!(want.starts));
@@ -501,11 +502,19 @@ fn place(args: &Args, name: &str, version: &str, state: &[&str]) -> Result<Place
     } else {
         run.join("home")
     };
-    let (project, kd) = (run.join("proj"), run.join("kd"));
+    let plain = args.scenario == "plain";
+    let (project, kd) = (if plain { home.join("Documents").join("proj") } else { run.join("proj") }, run.join("kd"));
     for d in [&home, &kd] {
         fs::create_dir_all(d)?;
     }
-    repo(&project)?;
+    if plain {
+        if project.exists() {
+            fs::remove_dir_all(&project)?;
+        }
+        fs::create_dir_all(&project)?;
+    } else {
+        repo(&project)?;
+    }
     Ok(Place { run, home, project, kd })
 }
 
@@ -519,6 +528,12 @@ fn running() -> String {
         Ok(o) => format!("\nrunning:\n{}", String::from_utf8_lossy(&o.stdout)),
         Err(_) => String::new(),
     }
+}
+
+/// The project Kairos names the agent's window and prompts after: none in a folder that is no project, where only the
+/// agent's edits name one.
+fn shown(scenario: &Scenario) -> Option<&'static str> {
+    (scenario.name != "plain").then_some("proj")
 }
 
 /// A git repo with one commit, for the agent to work in.
@@ -724,12 +739,12 @@ fn command(bin: &Path, args: &[String], project: &Path, home: &Path, env: &[(Str
 /// A person starts on the agent once it's up in their terminal. Kairos sees the new program a moment later (up to 15 s
 /// when the window stays in front), and keys pressed before that count for whatever ran there first, the lab itself
 /// here. Gives when Kairos saw it, or nothing after 30 s: the checks say what Kairos saw.
-fn wait_focus(kd: &Path, class: &str, project: &str, since: f64) -> Result<Option<f64>> {
+fn wait_focus(kd: &Path, class: &str, project: Option<&str>, since: f64) -> Result<Option<f64>> {
     let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until {
         let seen = events(kd)?.iter().find_map(|e| {
             let ts = e["ts"].as_f64().filter(|&t| t >= since)?;
-            (e["kind"] == "focus" && e["class"] == class && e["project"] == project).then_some(ts)
+            (e["kind"] == "focus" && e["class"] == class && e["project"] == json!(project)).then_some(ts)
         });
         if seen.is_some() {
             return Ok(seen);
@@ -771,8 +786,8 @@ fn run() -> Result<bool> {
     let mux = ["tmux", "screen"].into_iter().find(|m| args.scenario == *m);
     // Runs it in VS Code's own terminal, in VS Code's window.
     let in_editor = args.scenario == "vscode";
-    if args.scenario != "basic" && mux.is_none() && !in_editor {
-        bail!("no scenario {:?}, the lab knows basic, two, tmux, screen and vscode", args.scenario);
+    if !["basic", "plain"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
+        bail!("no scenario {:?}, the lab knows basic, plain, two, tmux, screen and vscode", args.scenario);
     }
     if in_editor && !args.window {
         bail!("the vscode scenario runs the agent in VS Code's window, so it needs --window");
@@ -788,7 +803,7 @@ fn run() -> Result<bool> {
     let p = place(&args, h.id, &version, h.state)?;
     let Place { run, home, project, kd } = &p;
 
-    let mut scenario = scenario::basic();
+    let mut scenario = if args.scenario == "plain" { scenario::plain() } else { scenario::basic() };
     if let Some(m) = mux {
         scenario.name = m;
     }
@@ -844,7 +859,7 @@ fn run() -> Result<bool> {
     let window = if in_editor { "editor" } else { "agent_terminal" };
     let mut term = open(&launch.args, "pty.raw")?;
     if args.window {
-        wait_focus(kd, window, "proj", 0.0)?;
+        wait_focus(kd, window, shown(&scenario), 0.0)?;
     }
     let mut reopen = || {
         if launch.archive {
@@ -907,7 +922,7 @@ fn run() -> Result<bool> {
     problems.extend(hashes(kd, &kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {
-        problems.extend(front(&all, h.id, window, &done.closed));
+        problems.extend(front(&all, h.id, window, shown(&scenario), &done.closed));
         let (wrong, said) = credit::check(kd, h.id, "proj", &person, &done.closed)?;
         problems.extend(wrong);
         summary = Some(said);
