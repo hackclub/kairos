@@ -42,3 +42,5 @@ opencode 2.x vscode
 codex latest vscode
 antigravity latest vscode
 copilot-cli latest vscode
+opencode 2.x plain
+claude-code latest plain
