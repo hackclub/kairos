@@ -375,7 +375,7 @@ fn check_session(
             problems.push(format!("{path} on disk is not what the script wrote, so {} did not follow it", h.id));
         }
     }
-    let log = if shown(scenario).is_some() { git(project, &["log", "--format=%H"])? } else { "init".to_string() };
+    let log = if plain(scenario) { "init".to_string() } else { git(project, &["log", "--format=%H"])? };
     if log.lines().count() != 1 + scenario.commits() {
         problems.push(format!("the project has {} commits, the script makes {}", log.lines().count() - 1, scenario.commits()));
     }
@@ -502,7 +502,7 @@ fn place(args: &Args, name: &str, version: &str, state: &[&str]) -> Result<Place
     } else {
         run.join("home")
     };
-    let plain = args.scenario == "plain";
+    let plain = args.scenario.ends_with("plain");
     let (project, kd) = (if plain { home.join("Documents").join("proj") } else { run.join("proj") }, run.join("kd"));
     for d in [&home, &kd] {
         fs::create_dir_all(d)?;
@@ -512,6 +512,10 @@ fn place(args: &Args, name: &str, version: &str, state: &[&str]) -> Result<Place
             fs::remove_dir_all(&project)?;
         }
         fs::create_dir_all(&project)?;
+        // Open in VS Code, so its WakaTime plugin sends a heartbeat naming the folder.
+        if args.scenario == "vscode-plain" {
+            fs::write(project.join("notes.md"), "# notes\n")?;
+        }
     } else {
         repo(&project)?;
     }
@@ -531,9 +535,14 @@ fn running() -> String {
 }
 
 /// The project Kairos names the agent's window and prompts after: none in a folder that is no project, where only the
-/// agent's edits name one.
+/// agent's edits name one, unless VS Code has the folder open and its WakaTime plugin named it (0.1.39).
 fn shown(scenario: &Scenario) -> Option<&'static str> {
     (scenario.name != "plain").then_some("proj")
+}
+
+/// Run in a folder with no git and no project file.
+fn plain(scenario: &Scenario) -> bool {
+    scenario.name.ends_with("plain")
 }
 
 /// A git repo with one commit, for the agent to work in.
@@ -785,9 +794,9 @@ fn run() -> Result<bool> {
     // Runs the agent in a pane of tmux or screen, whose server runs it away from the window.
     let mux = ["tmux", "screen"].into_iter().find(|m| args.scenario == *m);
     // Runs it in VS Code's own terminal, in VS Code's window.
-    let in_editor = args.scenario == "vscode";
+    let in_editor = ["vscode", "vscode-plain"].contains(&args.scenario.as_str());
     if !["basic", "plain"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
-        bail!("no scenario {:?}, the lab knows basic, plain, two, tmux, screen and vscode", args.scenario);
+        bail!("no scenario {:?}, the lab knows basic, plain, two, tmux, screen, vscode and vscode-plain", args.scenario);
     }
     if in_editor && !args.window {
         bail!("the vscode scenario runs the agent in VS Code's window, so it needs --window");
@@ -803,12 +812,12 @@ fn run() -> Result<bool> {
     let p = place(&args, h.id, &version, h.state)?;
     let Place { run, home, project, kd } = &p;
 
-    let mut scenario = if args.scenario == "plain" { scenario::plain() } else { scenario::basic() };
+    let mut scenario = if args.scenario.ends_with("plain") { scenario::plain() } else { scenario::basic() };
     if let Some(m) = mux {
         scenario.name = m;
     }
     if in_editor {
-        scenario.name = "vscode";
+        scenario.name = if args.scenario == "vscode" { "vscode" } else { "vscode-plain" };
     }
     let scenario = Arc::new(scenario);
     let model = Model::start(scenario.clone(), project.clone())?.reads_first(h.reads_first).renames_calls(h.renames_calls);
@@ -859,7 +868,14 @@ fn run() -> Result<bool> {
     let window = if in_editor { "editor" } else { "agent_terminal" };
     let mut term = open(&launch.args, "pty.raw")?;
     if args.window {
-        wait_focus(kd, window, shown(&scenario), 0.0)?;
+        // In a plain folder the window has a project only once the WakaTime plugin, which first fetches wakatime-cli, has
+        // sent a heartbeat.
+        let tries = if plain(&scenario) && in_editor { 4 } else { 1 };
+        for _ in 0..tries {
+            if wait_focus(kd, window, shown(&scenario), 0.0)?.is_some() {
+                break;
+            }
+        }
     }
     let mut reopen = || {
         if launch.archive {

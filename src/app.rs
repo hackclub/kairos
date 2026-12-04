@@ -457,6 +457,10 @@ impl Editor {
             cmd.arg(format!("--user-data-dir={}", data.display()));
         }
         cmd.arg(format!("--remote-debugging-port={PORT}")).args(["--disable-workspace-trust", "--password-store=basic"]).arg(&p.project);
+        let notes = p.project.join("notes.md");
+        if notes.exists() {
+            cmd.arg(notes);
+        }
         if OS == "linux" {
             cmd.args(["--no-sandbox", "--disable-gpu"]);
         }
