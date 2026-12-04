@@ -626,6 +626,8 @@ const KNOWN: &[Known] = &[
     Known { bug: 55, harness: "gemini-cli", fixed: "", text: "turn " },
     Known { bug: 56, harness: "codex", fixed: "0.1.26", text: "Kairos saw 16 prompts, the lab typed 11" },
     Known { bug: 63, harness: "freebuff", fixed: "0.1.30", text: "Kairos saw" },
+    Known { bug: 86, harness: "claude-vscode", fixed: "0.1.39", text: "s of credit came while nobody had touched anything" },
+    Known { bug: 86, harness: "codex-vscode", fixed: "0.1.39", text: "s of credit came while nobody had touched anything" },
 ];
 
 fn kairosd_version(kairosd: &Path) -> Result<String> {
