@@ -84,19 +84,25 @@ pub struct Ext {
     open: &'static str,
     /// Sets the agent up for a person who brings their own model, after the harness's own setup: the settings it
     /// takes in VS Code, from the harness's environment.
-    setup: fn(home: &Path, env: &[(String, String)]) -> Result<Value>,
+    setup: fn(home: &Path, project: &Path, env: &[(String, String)]) -> Result<Value>,
 }
 
 /// Claude Code's extension runs the Claude Code it comes with, on the same ~/.claude, and skips its sign-in when told a
-/// provider is set up. Claude Code's own settings carry the gateway, the way its docs say to share it with the CLI.
+/// provider is set up. Claude Code's own settings carry the gateway, the way its docs say to share it with the CLI. It asks
+/// whether to trust the folder in a dialog of the system's, which the lab can't click, so the folder is trusted up front
+/// the way the CLI saves it.
 const CLAUDE_EXT: Ext = Ext {
     id: "anthropic.claude-code",
     open: "Claude Code: Open in Side Bar",
-    setup: |home, env| {
+    setup: |home, project, env| {
         let file = home.join(".claude").join("settings.json");
         let mut settings: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
         settings["env"] = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>().into();
         fs::write(&file, serde_json::to_string_pretty(&settings)?)?;
+        let folder = project.to_string_lossy();
+        let trusted = json!({ "hasTrustDialogAccepted": true });
+        let projects: serde_json::Map<String, Value> = [folder.to_string(), folder.replace('\\', "/")].into_iter().map(|k| (k, trusted.clone())).collect();
+        fs::write(home.join(".claude.json"), serde_json::to_string_pretty(&json!({ "projects": projects }))?)?;
         Ok(json!({
             "claudeCode.disableLoginPrompt": true,
             "claudeCode.initialPermissionMode": "acceptEdits",
@@ -110,7 +116,7 @@ const CLAUDE_EXT: Ext = Ext {
 const CODEX_EXT: Ext = Ext {
     id: "openai.chatgpt",
     open: "Codex: Open Codex Sidebar",
-    setup: |home, _| {
+    setup: |home, _, _| {
         fs::write(home.join(".codex").join("auth.json"), json!({ "OPENAI_API_KEY": "lab" }).to_string())?;
         Ok(json!({}))
     },
@@ -1245,7 +1251,10 @@ fn message_box(view: &mut Page) -> Result<Option<(f64, f64, String)>> {
 }
 
 fn view_text(view: &mut Page) -> String {
-    view.eval(&format!("(() => {{ const {{ d }} = {VIEW}; return d.body ? d.body.innerText : ''; }})()")).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    match view.eval(&format!("(() => {{ const {{ d }} = {VIEW}; return d.body ? d.body.innerText : ''; }})()")) {
+        Ok(v) => v.as_str().map_or_else(|| format!("(no text: {v})"), str::to_string),
+        Err(e) => format!("(the panel's page didn't answer: {e:#})"),
+    }
 }
 
 /// What the debugging port lists, for a run that never found the panel.
@@ -1436,7 +1445,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
                 let launch = (h.prepare)(&p.home, &p.project, &url, "latest")?;
                 let file = data.join("User").join("settings.json");
                 let mut settings: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
-                for (k, v) in (e.setup)(&p.home, &launch.env)?.as_object().into_iter().flatten() {
+                for (k, v) in (e.setup)(&p.home, &p.project, &launch.env)?.as_object().into_iter().flatten() {
                     settings[k] = v.clone();
                 }
                 fs::write(&file, serde_json::to_string_pretty(&settings)?)?;
