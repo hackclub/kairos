@@ -85,7 +85,7 @@ pub struct Ext {
     /// Sets the agent up for a person who brings their own model, after the harness's own setup: the settings it
     /// takes in VS Code, from the harness's environment.
     setup: fn(home: &Path, project: &Path, env: &[(String, String)]) -> Result<Value>,
-    /// The panel's permissions menu is set to full access before the first prompt.
+    /// On Windows the panel's permissions menu is set to full access before the first prompt.
     full_access: bool,
 }
 
@@ -1343,7 +1343,7 @@ fn drive_panel(page: &mut Page, ext: &Ext, scenario: &Scenario, turns: &mut Turn
            && f.getBoundingClientRect().width > 0); if (!f) return null; const r = f.getBoundingClientRect(); return [r.x, r.y]; }})()"
     );
     sleep(Duration::from_secs(2));
-    if ext.full_access {
+    if ext.full_access && OS == "windows" {
         full_access(page, &mut view, &frame)?;
     }
     let (page, view) = (std::cell::RefCell::new(page), std::cell::RefCell::new(view));
