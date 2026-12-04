@@ -21,6 +21,8 @@ claude-desktop latest
 copilot-cli 1.0.108-0
 copilot-cli latest
 vscode latest
+claude-vscode latest
+codex-vscode latest
 pi latest
 qwen-code latest
 gemini-cli latest

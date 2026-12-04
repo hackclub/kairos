@@ -72,7 +72,49 @@ enum Drive {
     Keys(fn(&Path) -> String),
     /// Over the debugging port, in VS Code's own chat beside the editor.
     Chat,
+    /// Over the debugging port, in an extension's panel in VS Code.
+    Extension(&'static Ext),
 }
+
+/// An agent's extension for VS Code. Its panel is a webview, a page of its own framed in the editor's window.
+pub struct Ext {
+    /// Its id on the marketplace.
+    id: &'static str,
+    /// The command that opens its panel, as the palette names it.
+    open: &'static str,
+    /// Sets the agent up for a person who brings their own model, after the harness's own setup: the settings it
+    /// takes in VS Code, from the harness's environment.
+    setup: fn(home: &Path, env: &[(String, String)]) -> Result<Value>,
+}
+
+/// Claude Code's extension runs the Claude Code it comes with, on the same ~/.claude, and skips its sign-in when told a
+/// provider is set up. Claude Code's own settings carry the gateway, the way its docs say to share it with the CLI.
+const CLAUDE_EXT: Ext = Ext {
+    id: "anthropic.claude-code",
+    open: "Claude Code: Open in Side Bar",
+    setup: |home, env| {
+        let file = home.join(".claude").join("settings.json");
+        let mut settings: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+        settings["env"] = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>().into();
+        fs::write(&file, serde_json::to_string_pretty(&settings)?)?;
+        Ok(json!({
+            "claudeCode.disableLoginPrompt": true,
+            "claudeCode.initialPermissionMode": "acceptEdits",
+            "claudeCode.hideOnboarding": true,
+        }))
+    },
+};
+
+/// The Codex extension runs the codex it comes with, on the same ~/.codex, and wants a sign-in first: an API key, which
+/// here is the lab's.
+const CODEX_EXT: Ext = Ext {
+    id: "openai.chatgpt",
+    open: "Codex: Open Codex Sidebar",
+    setup: |home, _| {
+        fs::write(home.join(".codex").join("auth.json"), json!({ "OPENAI_API_KEY": "lab" }).to_string())?;
+        Ok(json!({}))
+    },
+};
 
 fn t3_asset(v: &str) -> String {
     match (OS, ARCH) {
@@ -185,6 +227,28 @@ pub const ALL: &[App] = &[
         stores: &[".copilot/session-state", ".config/Code/User/workspaceStorage", ".config/Code/agentSessionData"],
         exe: |name| name == "code" || name == "Code.exe",
         drive: Drive::Chat,
+        pick: None,
+    },
+    // Claude Code's panel in VS Code, with a file of the project open beside it.
+    App {
+        id: "claude-vscode",
+        source: Source::VsCode,
+        harness: "claude-code",
+        state: &[".claude", ".claude.json", ".vscode", ".config/Code"],
+        stores: &[".claude/projects", ".claude/history.jsonl"],
+        exe: |name| name == "code" || name == "Code.exe",
+        drive: Drive::Extension(&CLAUDE_EXT),
+        pick: None,
+    },
+    // Codex's panel in VS Code, with a file of the project open beside it.
+    App {
+        id: "codex-vscode",
+        source: Source::VsCode,
+        harness: "codex",
+        state: &[".codex", ".vscode", ".config/Code"],
+        stores: &[".codex/sessions", ".codex/log"],
+        exe: |name| name == "code" || name == "Code.exe",
+        drive: Drive::Extension(&CODEX_EXT),
         pick: None,
     },
 ];
@@ -349,16 +413,36 @@ fn hackatime(exe: &Path, kairosd: &Path, p: &crate::Place) -> Result<()> {
     let mut on = Command::new(kairosd.with_file_name(if cfg!(windows) { "kairos.exe" } else { "kairos" }));
     home(on.args(["wakatime", "on"]));
     output(&mut on)?;
-    let dir = exe.parent().context("VS Code has no folder")?;
-    let cli = match OS {
-        "macos" => dir.parent().context("VS Code is in no bundle")?.join("Resources").join("app").join("bin").join("code"),
-        "windows" => dir.join("bin").join("code.cmd"),
-        _ => dir.join("bin").join("code"),
-    };
-    let mut add = Command::new(cli);
+    let mut add = Command::new(code_cli(exe)?);
     home(add.args(["--install-extension", "WakaTime.vscode-wakatime"]));
     output(&mut add)?;
     Ok(())
+}
+
+/// VS Code's own command line.
+fn code_cli(exe: &Path) -> Result<PathBuf> {
+    let dir = exe.parent().context("VS Code has no folder")?;
+    Ok(match OS {
+        "macos" => dir.parent().context("VS Code is in no bundle")?.join("Resources").join("app").join("bin").join("code"),
+        "windows" => dir.join("bin").join("code.cmd"),
+        _ => dir.join("bin").join("code"),
+    })
+}
+
+/// The newest build of an extension from the marketplace, installed the way a person does it, and its version.
+fn extension(exe: &Path, p: &crate::Place, id: &str) -> Result<String> {
+    let code = |args: &[&str]| -> Result<String> {
+        let mut cmd = Command::new(code_cli(exe)?);
+        cmd.args(args).current_dir(&p.home).env("HOME", &p.home).env("USERPROFILE", &p.home);
+        for k in crate::STRAY_ENV {
+            cmd.env_remove(k);
+        }
+        output(&mut cmd)
+    };
+    code(&["--install-extension", id])?;
+    let list = code(&["--list-extensions", "--show-versions"])?;
+    let at = format!("{}@", id.to_lowercase());
+    list.lines().find_map(|l| l.trim().to_lowercase().strip_prefix(&at).map(str::to_string)).with_context(|| format!("installed {id} but VS Code doesn't list it:\n{list}"))
 }
 
 /// A person who brings their own model adds it in the Language Models editor, which writes chatLanguageModels.json,
@@ -386,13 +470,19 @@ fn vscode_setup(data: &Path, model_url: &str) -> Result<()> {
     Ok(())
 }
 
-/// VS Code's first run: its welcome asks for a sign-in, then a theme, and the chat beside the editor picks up the model.
-fn vscode_start(port: u16) -> Result<Page> {
+/// VS Code's first run: its welcome asks for a sign-in, then a theme.
+fn vscode_welcome(port: u16) -> Result<Page> {
     let mut page = Page::open(port, Duration::from_secs(90))?;
     // The chat beside the editor draws before the welcome does.
     page.wait_for(&["Continue without Signing In"], Duration::from_secs(90))?;
     page.press("Continue without Signing In", "Get Started")?;
     page.click("Get Started")?;
+    Ok(page)
+}
+
+/// VS Code's first run, and the chat beside the editor picks up the model.
+fn vscode_start(port: u16) -> Result<Page> {
+    let mut page = vscode_welcome(port)?;
     let picked = |page: &mut Page| -> Result<bool> { Ok(page.ax()?.iter().any(|(_, n, _)| n == "Models, Lab Model")) };
     let until = Instant::now() + Duration::from_secs(60);
     let mut looked = false;
@@ -862,6 +952,11 @@ impl Page {
     fn click_at(&mut self, find: &str, what: &str) -> Result<()> {
         let at = self.eval(&format!("(() => {{ const e = {find}; if (!e) return null; e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"))?;
         let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else { bail!("nothing to click for {what:?}. Page:\n{}", self.text()?) };
+        self.click_xy(x, y)
+    }
+
+    /// A left click at a point of the window.
+    fn click_xy(&mut self, x: f64, y: f64) -> Result<()> {
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
         self.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }))?;
         sleep(Duration::from_millis(60));
@@ -1109,6 +1204,99 @@ fn drive(page: &mut Page, composer: &str, scenario: &Scenario, turns: &mut Turns
     Ok(())
 }
 
+/// Runs a command from VS Code's palette, typed the way a person types it.
+fn palette(page: &mut Page, command: &str) -> Result<()> {
+    // What the palette holds while it is open and has the keys.
+    let field = "(() => { const i = document.querySelector('.quick-input-widget .quick-input-box input'); \
+                 return i && i.offsetParent !== null && document.activeElement === i ? i.value : null; })()";
+    for _ in 0..3 {
+        sleep(Duration::from_secs(2));
+        page.key("F1")?;
+        let until = Instant::now() + Duration::from_secs(5);
+        while page.eval(field)?.is_null() && Instant::now() < until {
+            sleep(Duration::from_millis(200));
+        }
+        page.type_text(command)?;
+        sleep(Duration::from_millis(800));
+        let held = page.eval(field)?;
+        if held.as_str().is_some_and(|v| v.trim_start_matches('>').trim() == command) {
+            return page.key("Enter");
+        }
+        page.key("Escape")?;
+        eprintln!("lab: the palette held {held}, not {command:?}, trying again");
+    }
+    bail!("VS Code's palette never took {command:?}. It shows:\n{}", page.text()?)
+}
+
+/// The page inside a webview's frame, which VS Code puts in a frame of its own there.
+const VIEW: &str = "(() => { const f = document.getElementById('active-frame'); \
+                    return f && f.contentDocument ? { d: f.contentDocument, o: f.getBoundingClientRect() } : { d: document, o: { x: 0, y: 0 } }; })()";
+
+/// The panel's message box: its middle in the webview's frame, and what it holds.
+fn message_box(view: &mut Page) -> Result<Option<(f64, f64, String)>> {
+    let at = view.eval(&format!(
+        "(() => {{ const {{ d, o }} = {VIEW}; \
+           const shown = q => [...d.querySelectorAll(q)].find(e => {{ const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }}); \
+           const e = shown('[contenteditable]:not([contenteditable=false])') ?? shown('textarea'); \
+           if (!e) return null; const r = e.getBoundingClientRect(); \
+           return [o.x + r.x + r.width / 2, o.y + r.y + r.height / 2, ((e.value ?? e.innerText) || '').trim()]; }})()"
+    ))?;
+    Ok(at[0].as_f64().zip(at[1].as_f64()).map(|(x, y)| (x, y, at[2].as_str().unwrap_or_default().to_string())))
+}
+
+fn view_text(view: &mut Page) -> String {
+    view.eval(&format!("(() => {{ const {{ d }} = {VIEW}; return d.body ? d.body.innerText : ''; }})()")).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// What the debugging port lists, for a run that never found the panel.
+fn targets(port: u16) -> String {
+    let list = Command::new("curl").args(["-fsS", "-m", "5", &format!("http://127.0.0.1:{port}/json")]).output();
+    let list: Value = list.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+    list.as_array().into_iter().flatten().map(|t| format!("{} {}\n", t["type"].as_str().unwrap_or("?"), t["url"].as_str().unwrap_or("?"))).collect()
+}
+
+/// The extension's panel opened from the palette, and each prompt typed into its message box: a click on it in the
+/// window, then the keys, which go where the click put the focus.
+fn drive_panel(page: &mut Page, ext: &Ext, scenario: &Scenario, turns: &mut Turns) -> Result<()> {
+    palette(page, ext.open)?;
+    let id = ext.id.to_lowercase();
+    let fits = |t: &Value| t["url"].as_str().is_some_and(|u| u.to_lowercase().contains(&format!("extensionid={id}")));
+    let mut view = Page::open_where(PORT, Duration::from_secs(60), fits).map_err(|e| anyhow::anyhow!("{e}: no panel of {}. The port lists:\n{}", ext.id, targets(PORT)))?;
+    let until = Instant::now() + Duration::from_secs(90);
+    while message_box(&mut view)?.is_none() {
+        if Instant::now() > until {
+            bail!("{}'s panel never showed a message box. Panel:\n{}\nThe port lists:\n{}", ext.id, view_text(&mut view), targets(PORT));
+        }
+        sleep(Duration::from_millis(500));
+    }
+    // Where the webview's frame is in the window.
+    let frame = format!(
+        "(() => {{ const f = [...document.querySelectorAll('iframe')].find(f => (f.getAttribute('src') || '').toLowerCase().includes('extensionid={id}') \
+           && f.getBoundingClientRect().width > 0); if (!f) return null; const r = f.getBoundingClientRect(); return [r.x, r.y]; }})()"
+    );
+    sleep(Duration::from_secs(2));
+    let (page, view) = (std::cell::RefCell::new(page), std::cell::RefCell::new(view));
+    for (i, turn) in scenario.turns.iter().enumerate() {
+        let send = |prompt: &str| -> Result<()> {
+            let (mut page, mut view) = (page.borrow_mut(), view.borrow_mut());
+            let Some((x, y, _)) = message_box(&mut view)? else { bail!("the panel has no message box. Panel:\n{}", view_text(&mut view)) };
+            let at = page.eval(&frame)?;
+            let (Some(fx), Some(fy)) = (at[0].as_f64(), at[1].as_f64()) else { bail!("no frame of {} in the window. The port lists:\n{}", ext.id, targets(PORT)) };
+            page.click_xy(fx + x, fy + y)?;
+            sleep(Duration::from_millis(300));
+            page.type_text(prompt)?;
+            sleep(Duration::from_millis(400));
+            let held = message_box(&mut view)?.map(|b| b.2).unwrap_or_default();
+            if !held.contains(prompt.trim()) {
+                bail!("typed {prompt:?} into the panel but its message box holds {held:?}. Panel:\n{}", view_text(&mut view));
+            }
+            page.key("Enter")
+        };
+        turns.take(i, turn, send, || view_text(&mut view.borrow_mut()))?;
+    }
+    Ok(())
+}
+
 /// The app is in front once Kairos says so, and after `start` the project the link opened has its message box in focus.
 fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce() -> Result<()>) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(90);
@@ -1227,14 +1415,38 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut daemon = crate::daemon(args, &p)?;
     sleep(Duration::from_secs(2));
     let mut cmd = Command::new(&exe);
+    let ext = match app.drive {
+        Drive::Extension(e) => Some(e),
+        _ => None,
+    };
+    let mut ext_version = None;
     let launch = if matches!(app.source, Source::VsCode) {
         let (data, named) = vscode_data(&p.home)?;
+        if ext.is_some() && !named && args.real_home && OS == "windows" {
+            // The runner's own, left by the run before: VS Code's welcome comes only on a first start.
+            let _ = fs::remove_dir_all(&data);
+        }
         vscode_setup(&data, &url)?;
         hackatime(&exe, &args.kairosd, &p)?;
         if named {
             cmd.arg(format!("--user-data-dir={}", data.display()));
         }
-        harness::Launch::default()
+        match ext {
+            Some(e) => {
+                let launch = (h.prepare)(&p.home, &p.project, &url, "latest")?;
+                let file = data.join("User").join("settings.json");
+                let mut settings: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+                for (k, v) in (e.setup)(&p.home, &launch.env)?.as_object().into_iter().flatten() {
+                    settings[k] = v.clone();
+                }
+                fs::write(&file, serde_json::to_string_pretty(&settings)?)?;
+                let v = extension(&exe, &p, e.id)?;
+                eprintln!("lab: {} {v} in VS Code {version}", e.id);
+                ext_version = Some(v);
+                launch
+            }
+            None => harness::Launch::default(),
+        }
     } else {
         (h.prepare)(&p.home, &p.project, &url, "latest")?
     };
@@ -1245,6 +1457,12 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         Drive::Page => cmd.arg(format!("--remote-debugging-port={PORT}")),
         // The project the way `antigravity-ide .` opens it. Basic keeps Linux from asking which keyring to use.
         Drive::Panel | Drive::Chat => cmd.arg(format!("--remote-debugging-port={PORT}")).args(["--disable-workspace-trust", "--password-store=basic"]).arg(&p.project),
+        // With a file of the project open, the way a person works.
+        Drive::Extension(_) => cmd
+            .arg(format!("--remote-debugging-port={PORT}"))
+            .args(["--disable-workspace-trust", "--password-store=basic"])
+            .arg(&p.project)
+            .arg(p.project.join("README.md")),
         Drive::Keys(link) => cmd.arg(link(&p.project)),
     };
     if app.id == "antigravity-ide" {
@@ -1344,6 +1562,13 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             }
             r
         }),
+        Drive::Extension(ext) => vscode_welcome(PORT).and_then(|mut page| {
+            let r = drive_panel(&mut page, ext, &scenario, &mut turns);
+            if r.is_err() {
+                let _ = fs::write(p.run.join("page.txt"), page.text().unwrap_or_default());
+            }
+            r
+        }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
             "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
             "opencode-desktop" => opencode_tab(&p.kd, &person),
@@ -1389,7 +1614,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         // the real home's on Windows, and the next run there can't clear it.
         let harness = cli.ancestors().find(|a| a.parent() == Some(tools.as_path())).unwrap_or(&bin_dir);
         let package = format!("{}\\WindowsApps\\OpenAI.Codex_", std::env::var("ProgramFiles").unwrap_or_default());
-        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), package]);
+        // And the agent an extension brought along.
+        let extensions = format!("{}\\", p.home.join(".vscode").join("extensions").display());
+        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), package, extensions]);
     } else {
         let _ = Command::new("pkill").arg("-f").arg(folder).status();
         // The agent's server the app started from the harness's own folder, or agy from the run's home.
@@ -1397,6 +1624,8 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         let _ = Command::new("pkill").arg("-f").arg(p.home.join(".gemini").join("bin")).status();
         // The Claude Code Claude desktop downloaded for itself.
         let _ = Command::new("pkill").arg("-f").arg("Claude-3p/claude-code").status();
+        // The agent an extension brought along.
+        let _ = Command::new("pkill").arg("-f").arg(p.home.join(".vscode").join("extensions")).status();
     }
     if app.id == "claude-desktop" {
         claude_policy_off();
@@ -1428,14 +1657,14 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     problems.extend(crate::hashes(&p.kd, &crate::kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {
-        let window = if matches!(app.drive, Drive::Chat) { "editor" } else { "agent_app" };
+        let window = if matches!(app.drive, Drive::Chat | Drive::Extension(_)) { "editor" } else { "agent_app" };
         problems.extend(crate::front(&all, h.id, window, Some("proj"), &[]));
         problems.extend(typed_in(&all, h.id));
         let (wrong, said) = credit::check(&p.kd, h.id, "proj", &person, &[])?;
         problems.extend(wrong);
         summary = Some(said);
     }
-    let passed = crate::report(app.id, &version, &scenario, &crate::kairosd_version(&args.kairosd)?, &mine, &problems);
+    let passed = crate::report(app.id, ext_version.as_deref().unwrap_or(&version), &scenario, &crate::kairosd_version(&args.kairosd)?, &mine, &problems);
     if let Some(said) = summary {
         println!("  {said}");
     }
