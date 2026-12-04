@@ -85,6 +85,8 @@ pub struct Ext {
     /// Sets the agent up for a person who brings their own model, after the harness's own setup: the settings it
     /// takes in VS Code, from the harness's environment.
     setup: fn(home: &Path, project: &Path, env: &[(String, String)]) -> Result<Value>,
+    /// The panel's permissions menu is set to full access before the first prompt.
+    full_access: bool,
 }
 
 /// Claude Code's extension runs the Claude Code it comes with, on the same ~/.claude, and skips its sign-in when told a
@@ -99,9 +101,15 @@ const CLAUDE_EXT: Ext = Ext {
         let mut settings: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
         settings["env"] = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>().into();
         fs::write(&file, serde_json::to_string_pretty(&settings)?)?;
-        let folder = project.to_string_lossy();
+        let folder = project.to_string_lossy().to_string();
+        let mut names = vec![folder.clone()];
+        // VS Code names the folder with a small drive letter on Windows, and the extension looks it up that way.
+        if folder.as_bytes().get(1) == Some(&b':') {
+            names.push(folder[..1].to_lowercase() + &folder[1..]);
+        }
         let trusted = json!({ "hasTrustDialogAccepted": true });
-        let projects: serde_json::Map<String, Value> = [folder.to_string(), folder.replace('\\', "/")].into_iter().map(|k| (k, trusted.clone())).collect();
+        let projects: serde_json::Map<String, Value> =
+            names.iter().flat_map(|n| [n.clone(), n.replace('\\', "/")]).map(|k| (k, trusted.clone())).collect();
         fs::write(home.join(".claude.json"), serde_json::to_string_pretty(&json!({ "projects": projects }))?)?;
         Ok(json!({
             "claudeCode.disableLoginPrompt": true,
@@ -109,10 +117,11 @@ const CLAUDE_EXT: Ext = Ext {
             "claudeCode.hideOnboarding": true,
         }))
     },
+    full_access: false,
 };
 
 /// The Codex extension runs the codex it comes with, on the same ~/.codex, and wants a sign-in first: an API key, which
-/// here is the lab's.
+/// here is the lab's. On Windows its panel starts read only whatever config.toml says, like the Codex app.
 const CODEX_EXT: Ext = Ext {
     id: "openai.chatgpt",
     open: "Codex: Open Codex Sidebar",
@@ -120,6 +129,7 @@ const CODEX_EXT: Ext = Ext {
         fs::write(home.join(".codex").join("auth.json"), json!({ "OPENAI_API_KEY": "lab" }).to_string())?;
         Ok(json!({}))
     },
+    full_access: true,
 };
 
 fn t3_asset(v: &str) -> String {
@@ -1257,6 +1267,55 @@ fn view_text(view: &mut Page) -> String {
     }
 }
 
+/// Clicks, in the window, the element of the panel that `find` picks: a script over the panel's page `d`, with `shown` and
+/// `named` to hand. `frame` says where the webview's frame is in the window.
+fn view_click(page: &mut Page, view: &mut Page, frame: &str, find: &str) -> Result<bool> {
+    let at = view.eval(&format!(
+        "(() => {{ const {{ d, o }} = {VIEW}; \
+           const shown = e => {{ const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }}; \
+           const named = (e, n) => [e.getAttribute('aria-label'), e.title, e.innerText].some(t => (t || '').trim().startsWith(n)); \
+           const e = {find}; if (!e) return null; const r = e.getBoundingClientRect(); \
+           return [o.x + r.x + r.width / 2, o.y + r.y + r.height / 2]; }})()"
+    ))?;
+    let Some((x, y)) = at[0].as_f64().zip(at[1].as_f64()) else { return Ok(false) };
+    let f = page.eval(frame)?;
+    let Some((fx, fy)) = f[0].as_f64().zip(f[1].as_f64()) else { return Ok(false) };
+    page.click_xy(fx + x, fy + y)?;
+    Ok(true)
+}
+
+/// Sets the panel's permissions menu to full access, the way the Codex app line does it.
+fn full_access(page: &mut Page, view: &mut Page, frame: &str) -> Result<()> {
+    let full = |view: &mut Page| -> Result<bool> {
+        let js = format!("(() => {{ const {{ d }} = {VIEW}; return [...d.querySelectorAll('button, [role=button]')].some(e => (e.innerText || '').trim().startsWith('Full access')); }})()");
+        Ok(view.eval(&js)?.as_bool() == Some(true))
+    };
+    if full(view)? {
+        return Ok(());
+    }
+    if !view_click(page, view, frame, "[...d.querySelectorAll('button, [role=button]')].find(e => shown(e) && named(e, 'Change permissions'))")? {
+        let js = format!(
+            "(() => {{ const {{ d }} = {VIEW}; return [...d.querySelectorAll('button, [role=button]')].filter(e => e.getBoundingClientRect().width > 0) \
+               .map(e => e.getAttribute('aria-label') || (e.innerText || '').trim()).join(' | '); }})()"
+        );
+        eprintln!("lab: the panel has no Change permissions button. Its buttons: {}", view.eval(&js)?);
+        return Ok(());
+    }
+    sleep(Duration::from_secs(1));
+    let picked = view_click(page, view, frame, "[...d.querySelectorAll('[role^=menuitem], [role=option], [role=radio], button')].find(e => shown(e) && (e.innerText || '').trim().startsWith('Full access'))")?;
+    sleep(Duration::from_secs(2));
+    for ok in ["Continue", "Enable", "Turn on", "Confirm", "Allow", "Yes"] {
+        let find = format!("[...d.querySelectorAll('[role=dialog] button, [role=alertdialog] button')].find(e => shown(e) && (e.innerText || '').trim() === '{ok}')");
+        if view_click(page, view, frame, &find)? {
+            eprintln!("lab: confirmed full access with {ok:?}");
+            sleep(Duration::from_secs(2));
+            break;
+        }
+    }
+    eprintln!("lab: picked full access in the panel: {picked}, now full: {}", full(view)?);
+    Ok(())
+}
+
 /// What the debugging port lists, for a run that never found the panel.
 fn targets(port: u16) -> String {
     let list = Command::new("curl").args(["-fsS", "-m", "5", &format!("http://127.0.0.1:{port}/json")]).output();
@@ -1284,6 +1343,9 @@ fn drive_panel(page: &mut Page, ext: &Ext, scenario: &Scenario, turns: &mut Turn
            && f.getBoundingClientRect().width > 0); if (!f) return null; const r = f.getBoundingClientRect(); return [r.x, r.y]; }})()"
     );
     sleep(Duration::from_secs(2));
+    if ext.full_access {
+        full_access(page, &mut view, &frame)?;
+    }
     let (page, view) = (std::cell::RefCell::new(page), std::cell::RefCell::new(view));
     for (i, turn) in scenario.turns.iter().enumerate() {
         let send = |prompt: &str| -> Result<()> {
