@@ -125,7 +125,8 @@ struct Target {
     slack: Option<String>,
 }
 
-/// Numeric id, then Slack id, then Hack Club Auth subject, then username (case-insensitive).
+/// Numeric id, then Slack id, then Hack Club Auth subject, then username (case-insensitive). A Slack id never falls back
+/// to a username, or someone could take another person's Slack id as their username and answer reads for them.
 async fn find(st: &St, ident: &str) -> Res<Option<Target>> {
     if ident.is_empty() || ident.len() > 200 {
         return Ok(None);
@@ -146,7 +147,7 @@ async fn find(st: &St, ident: &str) -> Res<Option<Target>> {
         .and_then(|n| rows.iter().find(|r| r.get::<_, i64>("id") == n))
         .or_else(|| rows.iter().find(|r| r.get::<_, Option<String>>("slack_id").as_deref() == Some(ident)))
         .or_else(|| rows.iter().find(|r| r.get::<_, String>("hca_sub") == ident))
-        .or_else(|| rows.iter().find(|r| r.get::<_, String>("username") == lower));
+        .or_else(|| rows.iter().find(|r| !hackatime::slack_like(ident) && r.get::<_, String>("username") == lower));
     Ok(pick.map(|r| Target { user: User::from_row(r), trust: r.get("trust"), slack: r.get("slack_id") }))
 }
 
