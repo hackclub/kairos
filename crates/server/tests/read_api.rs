@@ -171,6 +171,7 @@ async fn identifiers_resolve_in_hackatimes_order() {
         (404, "delta", None, "sub-delta"),
         (505, "epsilon", Some("dup"), "sub-epsilon"),
         (606, "zeta", None, "dup"),
+        (707, "u0squat123", None, "sub-squat"),
     ] {
         let c = app.st.pool.get().await.unwrap();
         c.execute("INSERT INTO users (id, hca_sub, username, slack_id) VALUES ($1, $2, $3, $4)", &[&(id as i64), &hca, &name, &slack]).await.unwrap();
@@ -189,6 +190,8 @@ async fn identifiers_resolve_in_hackatimes_order() {
     assert_eq!(who("sub-delta").await.1.as_deref(), Some("404"));
     assert_eq!(who("ALPHA").await.1.as_deref(), Some("101"), "usernames match case-insensitively");
     assert_eq!(who("epsilon").await.1.as_deref(), Some("505"));
+    assert_eq!(who("U0SQUAT123").await.0, StatusCode::NOT_FOUND, "a username can't answer for a Slack id");
+    assert_eq!(who("u0squat123").await.1.as_deref(), Some("707"));
     let missing = get(&app, "/api/v1/users/nobody/stats", None).await;
     assert_eq!((missing.status, missing.json()), (StatusCode::NOT_FOUND, json!({ "error": "User not found" })));
     assert_eq!(get(&app, "/api/v1/users/99999999999999999999/stats", None).await.status, StatusCode::NOT_FOUND);
