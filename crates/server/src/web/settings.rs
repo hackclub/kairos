@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::pages::{ago, os_name};
+use super::badge::RANGES;
 use super::{Base, Ctx};
 use crate::accounts::{self, check_username};
 use crate::aliases::{self, canon_projects};
@@ -77,6 +78,7 @@ struct SettingsPage {
     self_delete: bool,
     tokens: tokens::Settings,
     token_data: bool,
+    ranges: &'static [(&'static str, &'static str, u64, &'static str)],
 }
 
 const NOTICES: &[(&str, &str)] = &[
@@ -171,6 +173,7 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
         self_delete: st.config.self_delete,
         tokens: token_settings,
         token_data,
+        ranges: &RANGES,
     };
     Ok((status, axum::response::Html(page.render()?)).into_response())
 }

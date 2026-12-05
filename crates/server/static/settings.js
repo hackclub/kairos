@@ -1,4 +1,25 @@
 (() => {
+  const box = document.getElementById('badgeform');
+  if (!box) return;
+  const md = document.getElementById('badgemd');
+  const pick = (name) => box.querySelector(`[name=${name}]`).value;
+  const draw = () => {
+    const project = pick('project');
+    const range = pick('range');
+    const q = new URLSearchParams();
+    if (project) q.set('project', project);
+    if (range !== 'all') q.set('range', range);
+    const query = q.toString() ? `?${q}` : '';
+    const page = project ? `${box.dataset.url}/p/${project.split('/').map(encodeURIComponent).join('/')}` : box.dataset.url;
+    md.value = `[![Kairos](${box.dataset.url}/badge.svg${query})](${page})`;
+    document.getElementById('badgeimg').src = box.dataset.src + query;
+  };
+  box.addEventListener('change', draw);
+  md.addEventListener('focus', () => md.select());
+  draw();
+})();
+
+(() => {
   const select = document.getElementById('timezone');
   if (!select) return;
 

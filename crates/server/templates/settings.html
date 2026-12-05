@@ -110,6 +110,16 @@ api_key = {{ k }}</pre>
       {% endif %}
     </div>
   </section>
+  <section id="badge">
+    <h2>Badge</h2>
+    <div class="card px form" id="badgeform" data-src="/@{{ profile.username }}/badge.svg" data-url="{{ base.public_url }}/@{{ profile.username }}">
+      <p class="muted">Show your focus time in a README.{% if !profile.is_public %} It only shows to others once your profile is public.{% endif %}</p>
+      <p><img id="badgeimg" src="/@{{ profile.username }}/badge.svg" alt="Your Kairos badge"></p>
+      <label>Time<select name="range">{% for r in ranges %}<option value="{{ r.0 }}">{{ r.1 }}</option>{% endfor %}</select></label>
+      <label>Project<select name="project"><option value="">All projects</option>{% for p in projects %}{% if !p.hidden %}<option>{{ p.id }}</option>{% endif %}{% endfor %}</select></label>
+      <label>Markdown<input type="text" id="badgemd" readonly></label>
+    </div>
+  </section>
   <section id="tokens">
     <h2>Token stats</h2>
     <div class="card px">

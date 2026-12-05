@@ -30,7 +30,7 @@ pub async fn headers(mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(Nonce(nonce.clone()));
     let mut res = next.run(req).await;
     let h = res.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&csp(&nonce)) {
+    if let (Ok(v), false) = (HeaderValue::from_str(&csp(&nonce)), h.contains_key(header::CONTENT_SECURITY_POLICY)) {
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));

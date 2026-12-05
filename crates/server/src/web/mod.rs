@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod badge;
 pub mod device;
 pub mod export;
 pub mod docs;
