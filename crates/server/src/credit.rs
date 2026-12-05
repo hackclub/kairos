@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use chrono::{DateTime, Days, NaiveDate, TimeZone};
 use chrono_tz::Tz;
+use futures_util::{pin_mut, TryStreamExt};
 use kairos_core::credit::{agent_turns, filled_projects, unsettled_labels, Rule, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
 use kairos_core::event::{Event, Kind};
 use kairos_core::union;
 use serde_json::Value;
+use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::Transaction;
 
 pub const RULE: Rule = Rule::CURRENT;
@@ -83,19 +85,27 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
     // An agent turn that runs at the cut is rewritten from its start (below), and where it ends depends on every event
     // up to TURN_MAX after it.
     let ctx = cut - CONTEXT.max(TURN_MAX_SECS);
+    let params: [&(dyn ToSql + Sync); 5] = [&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS), &(ctx - EDIT_CONTEXT)];
     let rows = tx
-        .query(
+        .query_raw(
             "(SELECT seq, body FROM events WHERE device_id = $1 AND ts < $2 AND kind = 'focus' ORDER BY ts DESC, seq DESC LIMIT 1)
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $4 AND ts < $2 AND kind IN ('pause', 'resume'))
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $3 AND ts < $2 AND kind IN ('agent_start', 'prompt', 'reply_done'))
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $5 AND ts < $2 AND kind = 'agent_edit')
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $2)",
-            &[&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS), &(ctx - EDIT_CONTEXT)],
+            params.iter().map(|p| *p as &dyn ToSql),
         )
         .await?;
-    let mut rows: Vec<(i64, Value)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-    rows.sort_by_key(|r| r.0);
-    let events: Vec<Event> = rows.into_iter().filter_map(|(_, b)| serde_json::from_value(b).ok()).collect();
+    pin_mut!(rows);
+    // A full rebuild reads a device's whole history, so rows are decoded as they arrive and only the events are kept.
+    let mut events: Vec<(i64, Event)> = Vec::new();
+    while let Some(r) = rows.try_next().await? {
+        if let Ok(Json(e)) = r.try_get(1) {
+            events.push((r.get(0), e));
+        }
+    }
+    events.sort_by_key(|e| e.0);
+    let events: Vec<Event> = events.into_iter().map(|(_, e)| e).collect();
 
     let credits: Vec<Piece> = RULE
         .apply(&events)
