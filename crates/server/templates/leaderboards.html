@@ -9,15 +9,23 @@
   </div>
 {% endblock %}
 
+{% macro link(t) %}<a href="{{ t.href }}"{% if !t.hint.is_empty() %} title="{{ t.hint }}"{% endif %}{% if t.on %} aria-current="page"{% endif %}><svg viewBox="0 0 9 9" shape-rendering="crispEdges" aria-hidden="true">{{ t.icon|safe }}</svg>{{ t.label }}</a>{% endmacro %}
+
 {% block body %}
-  <nav class="seg" aria-label="Period"><a href="/leaderboards"{% if !week %} aria-current="page"{% endif %}>Today</a><a href="/leaderboards?period=week"{% if week %} aria-current="page"{% endif %}>Last 7 days</a></nav>
-  {% if boards.pick(*week).is_empty() %}
-    <p class="empty px">Nobody is on the board yet. Your focus time shows up here once you have a public profile.</p>
-  {% else %}
-    <ol class="board">
-      {% for l in boards.pick(*week) %}
-        <li class="px{% if let Some(u) = base.user %}{% if u.username == l.username %} me{% endif %}{% endif %}"><span class="rank">{{ l.rank }}</span><svg class="av" viewBox="0 0 5 5" shape-rendering="crispEdges" aria-hidden="true">{{ l.avatar|safe }}</svg><span class="nm"><a href="/@{{ l.username }}">{{ l.name }}</a><em>@{{ l.username }} · {{ l.streak }}</em></span><b class="t">{{ l.time }}</b></li>
-      {% endfor %}
-    </ol>
-  {% endif %}
+  <div id="boards">
+    <div class="bar">{% for (name, list) in navs %}<nav class="seg" aria-label="{{ name }}">{% for t in list %}{% if t.menu.is_empty() %}{% call link(t) %}{% endcall %}{% else %}<details class="drop"><summary{% if t.on %} class="on"{% endif %} title="{{ t.hint }}"><svg viewBox="0 0 9 9" shape-rendering="crispEdges" aria-hidden="true">{{ t.icon|safe }}</svg>{{ t.label }}<svg class="caret" viewBox="0 0 5 3" shape-rendering="crispEdges" aria-hidden="true"><rect x="0" y="0" width="5" height="1"/><rect x="1" y="1" width="3" height="1"/><rect x="2" y="2" width="1" height="1"/></svg></summary><div class="menu px">{% for m in t.menu %}{% call link(m) %}{% endcall %}{% endfor %}</div></details>{% endif %}{% endfor %}</nav>{% endfor %}</div>
+    {% if boards.pick(*period, *kind).is_empty() %}
+      <p class="empty px">Nobody is on the board yet. Your focus time shows up here once you have a public profile.</p>
+    {% else %}
+      <ol class="board">
+        {% for l in boards.pick(*period, *kind) %}
+          <li class="px{% if let Some(u) = base.user %}{% if u.username == l.username %} me{% endif %}{% endif %}"><span class="rank">{{ l.rank }}</span><svg class="av" viewBox="0 0 5 5" shape-rendering="crispEdges" aria-hidden="true">{{ l.avatar|safe }}</svg><span class="nm"><a href="/@{{ l.username }}">{{ l.name }}</a><em>@{{ l.username }} · {{ l.streak }}</em></span><b class="t">{{ l.time }}</b></li>
+        {% endfor %}
+      </ol>
+    {% endif %}
+  </div>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{{ base.boards_js }}" nonce="{{ base.nonce }}"></script>
 {% endblock %}

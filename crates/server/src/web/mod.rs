@@ -42,6 +42,7 @@ pub struct Base {
     pub landing_js: &'static str,
     pub drip_js: &'static str,
     pub dash_js: &'static str,
+    pub boards_js: &'static str,
     pub settings_js: &'static str,
 }
 
@@ -79,6 +80,7 @@ impl Base {
             landing_js: url("landing.js"),
             drip_js: url("drip.js"),
             dash_js: url("dash.js"),
+            boards_js: url("boards.js"),
             settings_js: url("settings.js"),
         }
     }

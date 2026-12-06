@@ -17,6 +17,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("landing.css", include_bytes!("../static/landing.css")),
     ("drip.js", include_bytes!("../static/drip.js")),
     ("dash.js", include_bytes!("../static/dash.js")),
+    ("boards.js", include_bytes!("../static/boards.js")),
     ("landing.js", include_bytes!("../static/landing.js")),
     ("settings.js", include_bytes!("../static/settings.js")),
 ];

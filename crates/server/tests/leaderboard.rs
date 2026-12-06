@@ -2,7 +2,7 @@ mod common;
 
 use chrono::{Days, Utc};
 use common::TestApp;
-use kairos_server::leaderboard::{self, Period};
+use kairos_server::leaderboard::{self, Kind, Period};
 use kairos_server::streak;
 
 async fn user(app: &TestApp, name: &str, public: bool, trust: &str, tz: &str) -> i64 {
@@ -41,18 +41,34 @@ async fn leaderboards_rank_public_focus_time_only() {
     day(&app, bob, 0, "editing", 1800.0).await;
     day(&app, bob, 0, "agent", 99999.0).await;
     day(&app, bob, 9, "editing", 99999.0).await;
+    day(&app, ada, 40, "typing", 200000.0).await;
     day(&app, eve, 0, "typing", 5000.0).await;
     day(&app, mal, 0, "typing", 5000.0).await;
     day(&app, odd, 0, "typing", 600.0).await;
 
     let c = app.st.pool.get().await.unwrap();
-    let today = leaderboard::top(&c, Period::Today, 10).await.unwrap();
+    let today = leaderboard::top(&c, Period::Today, Kind::Focus, 10).await.unwrap();
     let names: Vec<_> = today.iter().map(|e| (e.rank, e.username.as_str(), e.seconds)).collect();
     assert_eq!(names, vec![(1, "bob", 1800.0), (2, "ada", 1200.0), (3, "odd", 600.0)]);
 
-    let week = leaderboard::top(&c, Period::Week, 10).await.unwrap();
+    let week = leaderboard::top(&c, Period::Week, Kind::Focus, 10).await.unwrap();
     let names: Vec<_> = week.iter().map(|e| (e.username.as_str(), e.seconds)).collect();
     assert_eq!(names, vec![("ada", 4200.0), ("bob", 1800.0), ("odd", 600.0)]);
+
+    let month = leaderboard::top(&c, Period::Month, Kind::Focus, 10).await.unwrap();
+    let names: Vec<_> = month.iter().map(|e| (e.username.as_str(), e.seconds)).collect();
+    assert_eq!(names, vec![("bob", 101799.0), ("ada", 4200.0), ("odd", 600.0)]);
+
+    let all = leaderboard::top(&c, Period::All, Kind::Focus, 10).await.unwrap();
+    let names: Vec<_> = all.iter().map(|e| (e.username.as_str(), e.seconds)).collect();
+    assert_eq!(names, vec![("ada", 204200.0), ("bob", 101799.0), ("odd", 600.0)]);
+
+    let total = leaderboard::top(&c, Period::Today, Kind::Total, 10).await.unwrap();
+    assert_eq!(total.iter().map(|e| (e.username.as_str(), e.seconds)).collect::<Vec<_>>(), [("bob", 101799.0), ("ada", 1200.0), ("odd", 600.0)]);
+    let ai = leaderboard::top(&c, Period::Week, Kind::Ai, 10).await.unwrap();
+    assert_eq!(ai.iter().map(|e| (e.username.as_str(), e.seconds)).collect::<Vec<_>>(), [("ada", 1200.0), ("odd", 600.0)]);
+    let hands = leaderboard::top(&c, Period::Week, Kind::Hands, 10).await.unwrap();
+    assert_eq!(hands.iter().map(|e| (e.username.as_str(), e.seconds)).collect::<Vec<_>>(), [("ada", 3000.0), ("bob", 1800.0)]);
     drop(c);
     app.finish().await;
 }
@@ -81,7 +97,7 @@ async fn a_zone_name_postgres_may_not_know_still_gets_its_own_today() {
     c.execute("INSERT INTO user_days (user_id, day, project, class, seconds) VALUES ($1, $2, 'o/p', 'typing', 900)", &[&ind, &today])
         .await
         .unwrap();
-    let top = leaderboard::top(&c, Period::Today, 10).await.unwrap();
+    let top = leaderboard::top(&c, Period::Today, Kind::Focus, 10).await.unwrap();
     assert_eq!(top.iter().map(|e| (e.username.as_str(), e.seconds)).collect::<Vec<_>>(), [("ind", 900.0)]);
     drop(c);
     app.finish().await;

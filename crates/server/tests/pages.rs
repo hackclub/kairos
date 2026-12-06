@@ -385,6 +385,10 @@ async fn a_busy_server_renders_its_pages() {
     shots.ok("extension", &ada.get("/extension").await);
     shots.ok("leaderboards-today", &visitor.get("/leaderboards").await);
     shots.ok("leaderboards-week", &visitor.get("/leaderboards?period=week").await);
+    shots.ok("leaderboards-month", &visitor.get("/leaderboards?period=month").await);
+    shots.ok("leaderboards-all", &visitor.get("/leaderboards?period=all").await);
+    shots.ok("leaderboards-month-ai", &visitor.get("/leaderboards?period=month&kind=ai").await);
+    shots.ok("leaderboards-total", &visitor.get("/leaderboards?kind=total").await);
     shots.ok("leaderboards-signed-in", &ada.get("/leaderboards").await);
 
     shots.ok("profile", &visitor.get("/@ada").await);

@@ -166,6 +166,12 @@ async fn the_leaderboard_lists_public_people_and_is_cached() {
 
     let week = b.get("/leaderboards?period=week").await;
     assert!(week.body.contains("2h 30m"), "{}", week.body);
+    let all = b.get("/leaderboards?period=all").await;
+    assert!(all.body.contains(r#"period=all" aria-current="page""#) && all.body.contains("2h 30m"), "{}", all.body);
+    let total = b.get("/leaderboards?kind=total").await;
+    assert!(total.body.contains(r#"<summary class="on""#) && total.body.contains(r#"kind=total" title="Focus time plus time your agents ran on their own" aria-current="page""#), "{}", total.body);
+    let hands = b.get("/leaderboards?period=all&kind=hands").await;
+    assert!(hands.body.contains(r#"href="/leaderboards?period=all&#38;kind=ai""#) && hands.body.contains("Nobody is on the board yet"), "{}", hands.body);
 
     member(&app, "cyd", true, "unscored", 6000.0).await;
     let cached = b.get("/leaderboards").await;

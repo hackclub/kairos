@@ -17,7 +17,7 @@ use crate::api::stats::{by, hidden_projects, languages, load_carved, Span};
 use crate::auth::{User, USER_COLUMNS};
 use crate::credit::MAX_SPAN;
 use crate::hackatime::{self, Person, Status, MAX_PROJECTS};
-use crate::leaderboard::{self, Period};
+use crate::leaderboard::{self, Kind, Period};
 use crate::limits::{self, Bucket};
 use crate::programs::{self, Key};
 use crate::util::{bearer, err, now, urlenc, Res};
@@ -919,11 +919,11 @@ async fn board(st: St, h: HeaderMap, ext: Extensions, q: HashMap<String, String>
     authenticate(&st, &h, &ext, &p).await?;
     let limit = p.get("limit").map_or(1000, to_i).clamp(1, 5000);
     let c = st.pool.get().await?;
-    let entries = leaderboard::top(&c, period, limit).await?;
+    let entries = leaderboard::top(&c, period, Kind::Focus, limit).await?;
     let today = Utc::now().date_naive();
     let (name, range) = match period {
         Period::Today => ("daily", "Today".to_string()),
-        Period::Week => {
+        _ => {
             let from = today.checked_sub_days(chrono::Days::new(6)).unwrap_or(today);
             ("last_7_days", format!("{} - {}", from.format("%b %-d"), today.format("%b %-d, %Y")))
         }
