@@ -53,7 +53,8 @@ impl Log {
         Ok(Log { dir: dir.clone(), open: None, last_hash, last_focus: None, newest })
     }
 
-    pub fn append(&mut self, e: Event) -> Result<Event> {
+    pub fn append(&mut self, mut e: Event) -> Result<Event> {
+        let labels = crate::labels::take(&mut e);
         if let Some(hash) = take_reanchor(&self.dir) {
             self.last_hash = hash;
         }
@@ -75,7 +76,11 @@ impl Log {
         if matches!(e.kind, Kind::Focus { .. }) {
             self.last_focus = Some(e.clone());
         }
-        self.write(e)
+        let written = self.write(e)?;
+        if let Some(l) = labels {
+            crate::labels::keep(&self.dir, &written, l);
+        }
+        Ok(written)
     }
 
     /// Writes `e` to local-<day>.jsonl, which stays on this computer: it is outside the chain and never uploaded.

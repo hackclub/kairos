@@ -1,0 +1,287 @@
+//! Prompt labels, experimental and opt-in. A labeled prompt is kept in labels.jsonl on this computer (with a preview
+//! for `kairos labels`), and only its flags go to the server, while the person has labels on.
+
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+use kairos_core::account::{self, Account};
+use kairos_core::event::{Event, Kind};
+use kairos_core::labels::{self, read_rows, Labels, Row, ROWS_FILE};
+use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+use crate::diag::diag;
+use crate::now;
+
+const FIRST: Duration = Duration::from_secs(20);
+const EVERY: Duration = Duration::from_secs(5 * 60);
+const KEEP: f64 = 30.0 * 86400.0;
+const BATCH: usize = 1000;
+
+// The recorder appends while the sync thread rewrites.
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
+enum Fail {
+    Retry(String),
+    Rejected,
+}
+
+/// Takes the labels off a prompt, so they are never part of what is written to the log and uploaded.
+pub fn take(e: &mut Event) -> Option<Labels> {
+    match &mut e.kind {
+        Kind::Prompt { shape: Some(s), .. } => s.labels.take(),
+        _ => None,
+    }
+}
+
+pub fn keep(dir: &Path, written: &Event, l: Labels) {
+    if !labels::on_file(dir).exists() {
+        return;
+    }
+    let row = Row { hash: written.hash.clone(), ts: written.ts, harness: written.harness.clone(), project: written.project.clone(), labels: l, sent: false };
+    let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let line = serde_json::to_string(&row).map(|l| l + "\n");
+    let written = line.map_err(std::io::Error::from).and_then(|l| OpenOptions::new().create(true).append(true).open(dir.join(ROWS_FILE))?.write_all(l.as_bytes()));
+    if let Err(e) = written {
+        diag!("kairosd: could not keep a prompt's labels: {e}");
+    }
+}
+
+fn rewrite(dir: &Path, sent: &HashSet<String>, now: f64) {
+    let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    for mut r in read_rows(dir) {
+        r.sent |= sent.contains(&r.hash);
+        if r.ts < now - KEEP {
+            continue;
+        }
+        if let Ok(line) = serde_json::to_string(&r) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    let path = dir.join(ROWS_FILE);
+    let tmp = path.with_extension("jsonl.tmp");
+    if let Err(e) = fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, &path)) {
+        diag!("kairosd: could not save {ROWS_FILE}: {e}");
+    }
+}
+
+fn set(dir: &Path, on: bool) {
+    labels::set_on(on);
+    store(dir, on);
+}
+
+// Turned off: nothing stays on this computer either.
+fn store(dir: &Path, on: bool) {
+    let flag = labels::on_file(dir);
+    if on {
+        if !flag.exists() {
+            let _ = fs::write(&flag, "");
+        }
+        return;
+    }
+    let _ = fs::remove_file(flag);
+    let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::remove_file(dir.join(ROWS_FILE));
+}
+
+fn answer(req: RequestBuilder) -> Result<bool, Fail> {
+    let res = req.send().map_err(|e| Fail::Retry(e.to_string()))?;
+    match res.status() {
+        StatusCode::OK => {
+            let v: Value = res.json().map_err(|e| Fail::Retry(format!("unreadable answer: {e}")))?;
+            v["on"].as_bool().ok_or_else(|| Fail::Retry("the answer has no \"on\"".into()))
+        }
+        StatusCode::UNAUTHORIZED => Err(Fail::Rejected),
+        s => Err(Fail::Retry(format!("server answered {s}"))),
+    }
+}
+
+/// Sends the flags of the prompts not sent yet, or just asks when there are none. The answer says whether labels are on.
+fn sync(dir: &Path, acct: &Account, client: &Client, now: f64) -> Result<bool, Fail> {
+    let url = format!("{}/api/v1/labels", acct.server.trim_end_matches('/'));
+    let rows: Vec<Row> = read_rows(dir).into_iter().filter(|r| !r.sent).collect();
+    if rows.is_empty() {
+        return answer(client.get(&url).bearer_auth(&acct.token));
+    }
+    let mut on = true;
+    for batch in rows.chunks(BATCH) {
+        let out: Vec<Value> = batch
+            .iter()
+            .map(|r| json!({ "hash": r.hash, "ts": r.ts, "harness": r.harness, "project": r.project, "v": r.labels.v, "go": r.labels.go, "question": r.labels.question }))
+            .collect();
+        let body = json!({ "labels": out }).to_string();
+        on = answer(client.post(&url).bearer_auth(&acct.token).header("Content-Type", "application/json").body(body))?;
+        rewrite(dir, &batch.iter().map(|r| r.hash.clone()).collect(), now);
+        if !on {
+            break;
+        }
+    }
+    Ok(on)
+}
+
+/// Picks up whether labels were on when kairosd last ran, before any prompt is read.
+pub fn init(dir: &Path) {
+    labels::load_on(dir);
+}
+
+pub fn spawn(dir: PathBuf) {
+    thread::spawn(move || {
+        let client = match Client::builder().timeout(Duration::from_secs(30)).user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION"))).build() {
+            Ok(c) => c,
+            Err(e) => return diag!("kairosd: prompt labels disabled: {e}"),
+        };
+        let mut halted: Option<Account> = None;
+        let mut told: Option<String> = None;
+        let mut wait = FIRST;
+        loop {
+            thread::sleep(wait);
+            wait = EVERY;
+            // Signed out, nothing would ever send what piles up.
+            let Some(acct) = account::load(&dir) else {
+                set(&dir, false);
+                continue;
+            };
+            if halted.as_ref() == Some(&acct) {
+                continue;
+            }
+            match sync(&dir, &acct, &client, now()) {
+                Ok(on) => {
+                    set(&dir, on);
+                    told = None;
+                }
+                Err(Fail::Retry(e)) => {
+                    if told.as_ref() != Some(&e) {
+                        diag!("kairosd: prompt labels failed: {e}, trying again in {}s", EVERY.as_secs());
+                    }
+                    told = Some(e);
+                }
+                Err(Fail::Rejected) => {
+                    diag!("kairosd: prompt labels stopped: the server rejected the token");
+                    halted = Some(acct);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    use kairos_core::shape::Shape;
+
+    use super::*;
+    use crate::log::Log;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kairos-labels-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn prompt(ts: f64, text: &str) -> Event {
+        let shape = Shape { labels: labels::label(text), ..Shape::default() };
+        let kind = Kind::Prompt { words: 1, pasted: false, model: None, session: "s".into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None };
+        let mut e = Event::new(ts, Some("p1".into()), kind);
+        e.harness = Some("claude".into());
+        e
+    }
+
+    #[test]
+    fn labels_never_reach_the_log_and_are_kept_only_while_on() {
+        let dir = tmp("keep");
+        let mut log = Log::open(&dir).unwrap();
+        log.append(prompt(1.0, "yes do it")).unwrap();
+        assert!(read_rows(&dir).is_empty());
+        store(&dir, true);
+        let written = log.append(prompt(2.0, "why does the build fail?")).unwrap();
+        let logged: String = fs::read_dir(&dir).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("events-")).map(|f| fs::read_to_string(f.path()).unwrap()).collect();
+        assert!(!logged.contains("labels") && !logged.contains("build fail"));
+        let rows = read_rows(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].hash.as_str(), rows[0].labels.question, rows[0].labels.preview.as_str()), (written.hash.as_str(), true, "why does the build fail?"));
+        assert_eq!((rows[0].project.as_deref(), rows[0].harness.as_deref(), rows[0].sent), (Some("p1"), Some("claude"), false));
+    }
+
+    fn stub(on: bool, bodies: Arc<Mutex<Vec<String>>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                bodies.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+                let reply = format!("{{\"on\":{on}}}");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        url
+    }
+
+    fn acct(server: String) -> Account {
+        Account { server, username: "u".into(), token: "t".into() }
+    }
+
+    #[test]
+    fn sync_sends_flags_without_the_preview_once_and_off_wipes_everything() {
+        let dir = tmp("sync");
+        let mut log = Log::open(&dir).unwrap();
+        store(&dir, true);
+        log.append(prompt(100.0, "continue")).unwrap();
+        log.append(prompt(101.0, "how do the tests run?")).unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let client = Client::new();
+        let on = acct(stub(true, bodies.clone()));
+        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(true)));
+        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(true)));
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        let first: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(first["labels"].as_array().unwrap().len(), 2);
+        assert_eq!((first["labels"][0]["go"].as_bool(), first["labels"][1]["question"].as_bool()), (Some(true), Some(true)));
+        assert!(!sent[0].contains("preview") && !sent[0].contains("tests run"));
+        assert_eq!(sent[1], "", "nothing new: the second sync only asks");
+        assert!(read_rows(&dir).iter().all(|r| r.sent));
+
+        let off = acct(stub(false, Arc::new(Mutex::new(Vec::new()))));
+        assert!(matches!(sync(&dir, &off, &client, 200.0), Ok(false)));
+        store(&dir, false);
+        assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
+    }
+
+    #[test]
+    fn rows_older_than_a_month_go_and_the_rest_stay() {
+        let dir = tmp("prune");
+        let mut log = Log::open(&dir).unwrap();
+        store(&dir, true);
+        let a = log.append(prompt(10.0, "ok")).unwrap();
+        log.append(prompt(20.0, "what is this?")).unwrap();
+        log.append(prompt(30.0, "what is that?")).unwrap();
+        rewrite(&dir, &HashSet::from([a.hash.clone()]), 15.0 + KEEP);
+        let rows = read_rows(&dir);
+        assert_eq!(rows.iter().map(|r| (r.ts, r.sent)).collect::<Vec<_>>(), vec![(20.0, false), (30.0, false)]);
+    }
+}

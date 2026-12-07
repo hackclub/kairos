@@ -1,0 +1,15 @@
+{% if let Some(l) = labels %}
+  <section id="labels">
+    <h2>How you work with your agent <span class="muted small">Experimental</span></h2>
+    {% if l.empty %}
+      <p class="empty px">{% if l.on %}No labeled prompts yet. Your devices start labeling new prompts a few minutes after you turn this on.{% else %}Prompt labels are off. <a href="/settings#labels">Turn them on</a>{% endif %}</p>
+    {% else %}
+      <div class="cards">
+        {% for s in l.stats.iter() %}
+          <div class="stat px"><span>{{ s.label }}</span><b>{{ s.value }}</b><p>{{ s.note }}</p></div>
+        {% endfor %}
+      </div>
+      <p class="muted small fine">Simple rules on your device label each prompt. They miss some, so the real numbers are higher. Run <code>kairos labels</code> to see which prompt got which label.</p>
+    {% endif %}
+  </section>
+{% endif %}

@@ -7,6 +7,7 @@ mod hackatime;
 #[cfg(unix)]
 mod hook;
 mod install;
+mod labels;
 mod pwsh;
 mod report;
 mod update;
@@ -19,7 +20,7 @@ use kairos_core::{analyze, find_session_files, parse_file, Options, Report};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 
-const USAGE: &str = "usage: kairos analyze [--days N] [--json] [--think-secs S] [DIR...]\n       kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print";
+const USAGE: &str = "usage: kairos analyze [--days N] [--json] [--think-secs S] [DIR...]\n       kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos labels [N]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print";
 
 struct Args {
     opts: Options,
@@ -101,12 +102,14 @@ fn run() -> Result<ExitCode> {
         Some("amp-event") => {
             let mut message = String::new();
             let _ = std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), 16 * 1024 * 1024), &mut message);
+            kairos_core::labels::load_on(&kairos_core::paths::data_dir());
             kairos_core::sources::amp::record(&message);
             return Ok(ExitCode::SUCCESS);
         }
         #[cfg(unix)]
         Some("hook") => {
             load_editor_folders();
+            kairos_core::labels::load_on(&kairos_core::paths::data_dir());
             hook::run();
             return Ok(ExitCode::SUCCESS);
         }
@@ -185,6 +188,10 @@ fn run() -> Result<ExitCode> {
         }
         Some("exclude") => {
             exclude::command(&raw[1..])?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("labels") => {
+            labels::command(&raw[1..])?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("uninstall-entry") => {

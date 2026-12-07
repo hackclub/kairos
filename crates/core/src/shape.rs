@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::labels::{self, Labels};
 use crate::parse::{logish_hits, strip_reminders};
 
 /// How a prompt is laid out, as counts only (never any of its text). Covers the part the harness didn't record as pasted.
@@ -25,6 +26,10 @@ pub struct Shape {
     /// Set when the harness keeps its own record of what was pasted into the prompt (Claude Code's prompt history).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marked: Option<Marked>,
+    /// Only while prompt labels are on. Carries a preview of the text, so kairosd takes it off before the event is
+    /// written: it never goes out with the event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Labels>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +140,7 @@ pub fn prompt_shape(text: &str) -> Shape {
         ended: n(filled().filter(|l| l.trim_end().ends_with(['.', '!', '?', ':'])).count()),
         casual: n(casual),
         marked: None,
+        labels: if labels::on() { labels::label(text) } else { None },
     }
 }
 

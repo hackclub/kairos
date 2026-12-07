@@ -11,6 +11,7 @@ mod git;
 #[cfg(unix)]
 mod ingest;
 mod instance;
+mod labels;
 mod log;
 mod logs;
 mod platform;
@@ -133,11 +134,13 @@ fn run(replace: Option<u32>) -> Result<()> {
     let shadow = Arc::new(Shadow::new()?);
     let bound = Arc::new(AtomicBool::new(false));
     kairos_core::sources::watch_changes();
+    labels::init(&dir);
     logs::spawn(tx.clone(), wtx.clone(), dir.join("sources.json"), excluded.clone(), sessions.clone(), shadow.clone(), status.clone());
     upload::spawn(dir.clone(), status.clone(), tx.clone());
     machine::spawn(tx.clone());
     exclusions::report(excluded.clone(), tx.clone());
     tokens::spawn(dir.clone(), excluded.clone());
+    labels::spawn(dir.clone());
     update::spawn(dir.clone(), status.clone());
     let relay = Arc::new(relay::spawn(dir.clone()));
     wakatime::keep(dir.clone(), bound.clone());

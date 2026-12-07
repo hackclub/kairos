@@ -77,6 +77,10 @@
   {% if tokens.is_none() %}
     <p class="hint px">See how many tokens your AI tools use and what they would cost at API prices. <a href="/settings#tokens">Turn on token stats</a></p>
   {% endif %}
+  {% include "labels.html" %}
+  {% if labels.is_none() %}
+    <p class="hint px">See how you work with your agent: how often you ask it to explain something and how often you tell it to go ahead. <a href="/settings#labels">Try prompt labels</a></p>
+  {% endif %}
   <section id="devices">
     <h2>Devices</h2>
     {% if devices.is_empty() %}

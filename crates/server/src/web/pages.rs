@@ -14,7 +14,7 @@ use crate::auth::{SignedIn, User};
 use crate::credit::{day_start, local_day};
 use crate::live::{self, days_text, streak_label, Bar, Snapshot};
 use crate::streak;
-use crate::tokens;
+use crate::{labels, tokens};
 use crate::util::{err, human, now, short, urlenc, Res};
 use crate::St;
 
@@ -391,6 +391,7 @@ struct Me {
     summary: Summary,
     tools: Option<Vec<Row>>,
     tokens: Option<tokens::View>,
+    labels: Option<labels::View>,
     devices: Vec<DeviceCard>,
     connected: Option<&'static str>,
 }
@@ -421,6 +422,7 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
     } else {
         None
     };
+    let label_view = if labels::on(&c, u.id).await? || labels::any(&c, u.id).await? { Some(labels::view(&c, u.id).await?) } else { None };
     let devices = c
         .query(
             "SELECT id, name, os, client_version, event_count, backends->>'focus', backends->>'idle',
@@ -455,6 +457,7 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
         summary,
         tools: Some(tools),
         tokens: token_view,
+        labels: label_view,
         devices,
         connected: match (q.connected.is_some(), q.hackatime.is_some()) {
             (true, true) => Some("This computer is connected, and Hackatime is set up on it too. Kairos runs in the background from now on, so you can close the terminal."),

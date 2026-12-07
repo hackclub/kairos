@@ -15,7 +15,7 @@ use super::{Base, Ctx};
 use crate::accounts::{self, check_username};
 use crate::aliases::{self, canon_projects};
 use crate::auth::{clear_session, Session, SignedIn};
-use crate::{audit, credit, live, tokens};
+use crate::{audit, credit, labels, live, tokens};
 use crate::util::{clean, err, now, Res};
 use crate::St;
 
@@ -78,6 +78,7 @@ struct SettingsPage {
     self_delete: bool,
     tokens: tokens::Settings,
     token_data: bool,
+    labels_on: bool,
     ranges: &'static [(&'static str, &'static str, u64, &'static str)],
 }
 
@@ -90,6 +91,8 @@ const NOTICES: &[(&str, &str)] = &[
     ("tokens_saved", "Token stats saved."),
     ("tokens_off", "Token stats are off."),
     ("tokens_deleted", "Token stats are off, and the ones Kairos had are deleted."),
+    ("labels_on", "Prompt labels are on. Your devices start labeling new prompts within a few minutes."),
+    ("labels_off", "Prompt labels are off."),
 ];
 
 #[derive(Deserialize)]
@@ -159,6 +162,7 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
         .map(|r| KeyInfo { prefix: r.get(0), created: r.get(1), last_used: r.get(2) });
     let token_settings = tokens::settings(&c, s.user.id).await?;
     let token_data = tokens::any(&c, s.user.id, None).await?;
+    let labels_on = labels::on(&c, s.user.id).await?;
     let page = SettingsPage {
         base: Base::new(st, ctx, "Settings · Kairos"),
         profile,
@@ -173,6 +177,7 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
         self_delete: st.config.self_delete,
         tokens: token_settings,
         token_data,
+        labels_on,
         ranges: &RANGES,
     };
     Ok((status, axum::response::Html(page.render()?)).into_response())
@@ -267,6 +272,19 @@ pub async fn tokens(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<T
     };
     tx.commit().await?;
     Ok(Redirect::to(&format!("/settings?done={what}#tokens")).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct LabelsForm {
+    csrf: String,
+    on: String,
+}
+
+pub async fn labels(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<LabelsForm>) -> Res<Response> {
+    s.check_csrf(&f.csrf)?;
+    let on = f.on == "1";
+    st.pool.get().await?.execute("UPDATE users SET labels_on = $2 WHERE id = $1", &[&s.user.id, &on]).await?;
+    Ok(Redirect::to(&format!("/settings?done={}#labels", if on { "labels_on" } else { "labels_off" })).into_response())
 }
 
 #[derive(Deserialize)]

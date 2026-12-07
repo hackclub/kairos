@@ -154,6 +154,27 @@ api_key = {{ k }}</pre>
       {% endif %}
     </div>
   </section>
+  <section id="labels">
+    <h2>Experimental</h2>
+    <div class="card px">
+      <h3>Prompt labels</h3>
+      <p class="muted">See how you work with your agent: how often you ask it to explain something and how often you tell it to keep going. Simple rules on your device label each prompt. Only the labels are sent, never your prompts. Programs you join can see the counts too.</p>
+      {% if labels_on %}
+        <p class="muted small">Run <code>kairos labels</code> to see which prompt got which label.</p>
+        <form class="inline" method="post" action="/settings/labels">
+          <input type="hidden" name="csrf" value="{{ base.csrf }}">
+          <input type="hidden" name="on" value="0">
+          <button class="btn light px">Turn off</button>
+        </form>
+      {% else %}
+        <form class="inline" method="post" action="/settings/labels">
+          <input type="hidden" name="csrf" value="{{ base.csrf }}">
+          <input type="hidden" name="on" value="1">
+          <button class="btn px">Turn on</button>
+        </form>
+      {% endif %}
+    </div>
+  </section>
   <section id="editor">
     <h2>Editor key</h2>
     <div class="card px">

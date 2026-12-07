@@ -1,0 +1,201 @@
+//! Prompt labels, experimental and opt-in. Devices label prompts with plain rules and send only the labels
+//! (go-ahead, question) while the person has them on. They never count toward time.
+
+use anyhow::Result;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use deadpool_postgres::GenericClient;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::device;
+use crate::limits::{self, Bucket};
+use crate::tokens::{clean_harness, clean_text, count};
+use crate::util::{err, now, AppError, Res};
+use crate::St;
+
+const MAX_ROWS: usize = 1000;
+// Devices keep 30 days; anything much older than that is not a resend.
+const MAX_AGE_SECS: f64 = 40.0 * 86400.0;
+const MONTH_SECS: f64 = 30.0 * 86400.0;
+
+#[derive(Deserialize)]
+pub struct Upload {
+    labels: Vec<LabelIn>,
+}
+
+#[derive(Deserialize)]
+struct LabelIn {
+    hash: String,
+    ts: f64,
+    harness: Option<String>,
+    project: Option<String>,
+    v: u32,
+    go: bool,
+    question: bool,
+}
+
+pub async fn on(c: &impl GenericClient, user_id: i64) -> Result<bool> {
+    Ok(c.query_one("SELECT labels_on FROM users WHERE id = $1", &[&user_id]).await?.get(0))
+}
+
+pub async fn any(c: &impl GenericClient, user_id: i64) -> Result<bool> {
+    Ok(c.query_opt("SELECT 1 FROM prompt_labels WHERE user_id = $1 LIMIT 1", &[&user_id]).await?.is_some())
+}
+
+/// Whether the person wants their devices to label prompts.
+pub async fn state(State(st): State<St>, h: HeaderMap) -> Res<Json<Value>> {
+    let dev = device::auth(&st, &h).await?;
+    let c = st.pool.get().await?;
+    Ok(Json(json!({ "on": on(&c, dev.user_id).await? })))
+}
+
+struct Row {
+    hash: String,
+    ts: f64,
+    harness: String,
+    project: String,
+    v: i16,
+    go: bool,
+    question: bool,
+}
+
+/// Rows that can't be stored are dropped, not refused: the rest still count.
+fn accepted(labels: Vec<LabelIn>, now: f64) -> Vec<Row> {
+    labels
+        .into_iter()
+        .filter(|l| {
+            (1..=kairos_core::labels::VERSION).contains(&l.v)
+                && !l.hash.is_empty()
+                && l.hash.len() <= 128
+                && l.hash.bytes().all(|b| b.is_ascii_alphanumeric())
+                && l.ts.is_finite()
+                && l.ts > now - MAX_AGE_SECS
+                && l.ts < now + 3600.0
+                && !(l.go && l.question)
+        })
+        .map(|l| Row {
+            harness: l.harness.as_deref().and_then(clean_harness).unwrap_or_default(),
+            project: l.project.as_deref().map(|p| clean_text(p, 200)).unwrap_or_default(),
+            v: l.v as i16,
+            hash: l.hash,
+            ts: l.ts,
+            go: l.go,
+            question: l.question,
+        })
+        .collect()
+}
+
+/// Checks the token and the rate limit before the body is read.
+pub struct Uploader(device::Device);
+
+impl FromRequestParts<St> for Uploader {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &St) -> Result<Self, Self::Rejection> {
+        let dev = device::auth(st, &parts.headers).await?;
+        limits::check(st, Bucket::Events, &format!("labels:{}", dev.token_hash))?;
+        Ok(Uploader(dev))
+    }
+}
+
+pub async fn upload(State(st): State<St>, Uploader(dev): Uploader, Json(up): Json<Upload>) -> Res<Json<Value>> {
+    if up.labels.len() > MAX_ROWS {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "at most 1000 labels per request"));
+    }
+    let c = st.pool.get().await?;
+    if !on(&c, dev.user_id).await? {
+        return Ok(Json(json!({ "on": false })));
+    }
+    let rows = accepted(up.labels, now());
+    let hash: Vec<&str> = rows.iter().map(|r| r.hash.as_str()).collect();
+    let ts: Vec<f64> = rows.iter().map(|r| r.ts).collect();
+    let harness: Vec<&str> = rows.iter().map(|r| r.harness.as_str()).collect();
+    let project: Vec<&str> = rows.iter().map(|r| r.project.as_str()).collect();
+    let v: Vec<i16> = rows.iter().map(|r| r.v).collect();
+    let go: Vec<bool> = rows.iter().map(|r| r.go).collect();
+    let question: Vec<bool> = rows.iter().map(|r| r.question).collect();
+    c.execute(
+        "INSERT INTO prompt_labels (user_id, device_id, hash, ts, harness, project, v, go, question)
+         SELECT $1, $2, h, t, ha, p, v, g, q
+         FROM unnest($3::text[], $4::float8[], $5::text[], $6::text[], $7::int2[], $8::bool[], $9::bool[]) AS x(h, t, ha, p, v, g, q)
+         ON CONFLICT (device_id, hash) DO NOTHING",
+        &[&dev.user_id, &dev.id, &hash, &ts, &harness, &project, &v, &go, &question],
+    )
+    .await?;
+    Ok(Json(json!({ "on": true })))
+}
+
+pub struct Stat {
+    pub label: &'static str,
+    pub value: String,
+    pub note: String,
+}
+
+pub struct View {
+    pub on: bool,
+    pub stats: Vec<Stat>,
+    pub empty: bool,
+}
+
+fn share(n: i64, of: i64) -> String {
+    if of == 0 {
+        return "0%".into();
+    }
+    format!("{}%", (n as f64 / of as f64 * 100.0).round() as i64)
+}
+
+/// The last 30 days. The rules miss more than they catch, so the counts are "at least".
+pub async fn view(c: &impl GenericClient, user_id: i64) -> Result<View> {
+    let r = c
+        .query_one(
+            "SELECT count(*), count(*) FILTER (WHERE go), count(*) FILTER (WHERE question)
+             FROM prompt_labels WHERE user_id = $1 AND ts >= $2",
+            &[&user_id, &(now() - MONTH_SECS)],
+        )
+        .await?;
+    let (all, go, question): (i64, i64, i64) = (r.get(0), r.get(1), r.get(2));
+    let stats = vec![
+        Stat { label: "Prompts", value: count(all), note: "Labeled in the last 30 days.".into() },
+        Stat { label: "Questions", value: format!("{} or more", share(question, all)), note: format!("At least {} prompts asked your agent to explain something.", count(question)) },
+        Stat { label: "Go-aheads", value: format!("{} or more", share(go, all)), note: format!("At least {} prompts told your agent to keep going.", count(go)) },
+    ];
+    Ok(View { on: on(c, user_id).await?, stats, empty: all == 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l(hash: &str, ts: f64, v: u32, go: bool, question: bool) -> LabelIn {
+        LabelIn { hash: hash.into(), ts, harness: Some("claude".into()), project: Some("app".into()), v, go, question }
+    }
+
+    #[test]
+    fn rows_that_cannot_be_right_are_dropped() {
+        let now = 2_000_000_000.0;
+        let rows = accepted(
+            vec![
+                l("abc123", now - 60.0, 1, true, false),
+                l("old", now - MAX_AGE_SECS - 1.0, 1, false, true),
+                l("future", now + 7200.0, 1, false, false),
+                l("v9", now, 9, false, false),
+                l("both", now, 1, true, true),
+                l("not hex!", now, 1, false, false),
+                l("", now, 1, false, false),
+            ],
+            now,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].hash.as_str(), rows[0].harness.as_str(), rows[0].project.as_str(), rows[0].go), ("abc123", "claude", "app", true));
+    }
+
+    #[test]
+    fn shares_round_and_never_divide_by_zero() {
+        assert_eq!(share(0, 0), "0%");
+        assert_eq!(share(1, 3), "33%");
+        assert_eq!(share(2, 3), "67%");
+    }
+}

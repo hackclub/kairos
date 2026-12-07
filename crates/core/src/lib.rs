@@ -5,6 +5,7 @@ pub mod event;
 pub mod exclude;
 #[cfg(target_os = "linux")]
 pub mod gnome_extension;
+pub mod labels;
 #[cfg(feature = "client")]
 pub mod loopback;
 mod parse;

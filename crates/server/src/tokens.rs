@@ -51,12 +51,12 @@ pub async fn state(State(st): State<St>, h: HeaderMap) -> Res<Json<Value>> {
     Ok(Json(json!({ "on": tokens_on(&c, dev.user_id).await? })))
 }
 
-fn clean_harness(s: &str) -> Option<String> {
+pub(crate) fn clean_harness(s: &str) -> Option<String> {
     (!s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
         .then(|| s.to_string())
 }
 
-fn clean_text(s: &str, max: usize) -> String {
+pub(crate) fn clean_text(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
