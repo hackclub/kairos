@@ -45,8 +45,9 @@ pub struct Row {
 }
 
 pub fn read_rows(dir: &Path) -> Vec<Row> {
-    let text = std::fs::read_to_string(dir.join(ROWS_FILE)).unwrap_or_default();
-    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    // Lossy: a row torn mid-character by a crash costs that row, not the whole file.
+    let bytes = std::fs::read(dir.join(ROWS_FILE)).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
 /// Whether prompts get labels in this process. kairosd sets it from what the server says; short-lived commands that
@@ -77,7 +78,7 @@ pub fn label(text: &str) -> Option<Labels> {
 }
 
 fn preview(text: &str) -> String {
-    let one = strip_blocks(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = strip_blocks(text).split_whitespace().collect::<Vec<_>>().join(" ").replace(char::is_control, "");
     if one.chars().count() <= PREVIEW_CHARS {
         return one;
     }
@@ -225,14 +226,30 @@ fn word_ok(p: &str, w: &str) -> bool {
 
 fn fits(slots: &[Slot], ws: &[&str], whole: bool) -> bool {
     let Some((s, rest)) = slots.split_first() else { return !whole || ws.is_empty() };
-    if s.repeat != 0 && fits(rest, ws, whole) {
-        return true;
+    let after = |at: usize| {
+        s.alts
+            .iter()
+            .filter(move |alt| alt.len() <= ws.len() - at && alt.iter().zip(&ws[at..]).all(|(p, w)| word_ok(p, w)))
+            .map(move |alt| at + alt.len())
+    };
+    if s.repeat != b'*' {
+        return (s.repeat == b'?' && fits(rest, ws, whole)) || after(0).any(|at| fits(rest, &ws[at..], whole));
     }
-    s.alts.iter().any(|alt| {
-        alt.len() <= ws.len()
-            && alt.iter().zip(ws).all(|(p, w)| word_ok(p, w))
-            && fits(if s.repeat == b'*' { slots } else { rest }, &ws[alt.len()..], whole)
-    })
+    // A loop, not recursion: a prompt can be thousands of words that all fit one repeated slot.
+    let mut reached = vec![false; ws.len() + 1];
+    let mut todo = vec![0];
+    reached[0] = true;
+    while let Some(at) = todo.pop() {
+        if fits(rest, &ws[at..], whole) {
+            return true;
+        }
+        for next in after(at) {
+            if !std::mem::replace(&mut reached[next], true) {
+                todo.push(next);
+            }
+        }
+    }
+    false
 }
 
 fn full(ws: &[&str], pat: &str) -> bool {
@@ -595,5 +612,50 @@ mod tests {
     fn the_preview_is_never_in_the_json_when_empty() {
         let l = Labels { v: VERSION, go: true, question: false, preview: String::new() };
         assert_eq!(serde_json::to_string(&l).unwrap(), r#"{"v":1,"go":true,"question":false}"#);
+    }
+
+    #[test]
+    fn a_long_run_of_one_word_fits_on_a_small_stack() {
+        // kairosd reads prompts on threads with the default 2 MiB stack.
+        let run = std::thread::Builder::new().stack_size(2 << 20).spawn(|| {
+            for w in ["ok ", "1 ", "u "] {
+                assert!(label(&(w.repeat(50_000) + "?")).is_some());
+            }
+        });
+        run.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn the_preview_has_no_control_characters() {
+        assert_eq!(label("make it \u{1b}[31mred\u{7}").unwrap().preview, "make it [31mred");
+    }
+
+    #[test]
+    fn a_torn_row_loses_only_itself() {
+        let dir = std::env::temp_dir().join(format!("kairos-core-labels-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |ts: f64| {
+            let r = Row { hash: format!("h{ts}"), ts, harness: None, project: None, labels: label("why is café slow?").unwrap(), sent: false };
+            serde_json::to_string(&r).unwrap() + "\n"
+        };
+        let torn = row(2.0);
+        let cut = torn.find("é").unwrap() + 1;
+        let mut bytes = row(1.0).into_bytes();
+        bytes.extend_from_slice(&torn.as_bytes()[..cut]);
+        bytes.extend_from_slice((row(3.0) + &row(4.0)).as_bytes());
+        std::fs::write(dir.join(ROWS_FILE), bytes).unwrap();
+        assert_eq!(read_rows(&dir).iter().map(|r| r.ts).collect::<Vec<_>>(), vec![1.0, 4.0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sealed_event_never_keeps_labels() {
+        let shape = crate::shape::Shape { labels: label("why does the build fail?"), ..Default::default() };
+        let kind = crate::event::Kind::Prompt { words: 5, pasted: false, model: None, session: "s".into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None };
+        let mut e = crate::event::Event::new(1.0, None, kind);
+        e.seal("0");
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(!json.contains("labels") && !json.contains("build fail"), "{json}");
     }
 }

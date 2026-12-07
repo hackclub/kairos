@@ -152,24 +152,34 @@ pub fn spawn(dir: PathBuf) {
             if halted.as_ref() == Some(&acct) {
                 continue;
             }
-            match sync(&dir, &acct, &client, now()) {
-                Ok(on) => {
-                    set(&dir, on);
-                    told = None;
-                }
-                Err(Fail::Retry(e)) => {
-                    if told.as_ref() != Some(&e) {
-                        diag!("kairosd: prompt labels failed: {e}, trying again in {}s", EVERY.as_secs());
-                    }
-                    told = Some(e);
-                }
-                Err(Fail::Rejected) => {
-                    diag!("kairosd: prompt labels stopped: the server rejected the token");
-                    halted = Some(acct);
-                }
+            if !round(&dir, &acct, &client, &mut told) {
+                halted = Some(acct);
             }
         }
     });
+}
+
+/// One sync. False when the server rejected the token: it isn't tried again until the account changes.
+fn round(dir: &Path, acct: &Account, client: &Client, told: &mut Option<String>) -> bool {
+    match sync(dir, acct, client, now()) {
+        Ok(on) => {
+            set(dir, on);
+            *told = None;
+        }
+        Err(Fail::Retry(e)) => {
+            if told.as_ref() != Some(&e) {
+                diag!("kairosd: prompt labels failed: {e}, trying again in {}s", EVERY.as_secs());
+            }
+            *told = Some(e);
+        }
+        Err(Fail::Rejected) => {
+            diag!("kairosd: prompt labels stopped: the server rejected the token");
+            // Nothing labeled from here on could ever be sent.
+            set(dir, false);
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -215,6 +225,10 @@ mod tests {
     }
 
     fn stub(on: bool, bodies: Arc<Mutex<Vec<String>>>) -> String {
+        stub_with(200, on, bodies)
+    }
+
+    fn stub_with(status: u16, on: bool, bodies: Arc<Mutex<Vec<String>>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         thread::spawn(move || {
@@ -235,7 +249,7 @@ mod tests {
                 let _ = r.read_exact(&mut body);
                 bodies.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
                 let reply = format!("{{\"on\":{on}}}");
-                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
             }
         });
         url
@@ -269,6 +283,17 @@ mod tests {
         let off = acct(stub(false, Arc::new(Mutex::new(Vec::new()))));
         assert!(matches!(sync(&dir, &off, &client, 200.0), Ok(false)));
         store(&dir, false);
+        assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
+    }
+
+    #[test]
+    fn a_rejected_token_turns_labels_off() {
+        let dir = tmp("rejected");
+        let mut log = Log::open(&dir).unwrap();
+        store(&dir, true);
+        log.append(prompt(100.0, "continue")).unwrap();
+        let removed = acct(stub_with(401, false, Arc::new(Mutex::new(Vec::new()))));
+        assert!(!round(&dir, &removed, &Client::new(), &mut None));
         assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
     }
 

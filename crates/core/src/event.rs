@@ -473,6 +473,10 @@ impl Event {
     }
 
     pub fn seal(&mut self, prev: &str) {
+        // A prompt's labels carry its words and never go into the chain. kairosd takes them off before this.
+        if let Kind::Prompt { shape: Some(s), .. } = &mut self.kind {
+            s.labels = None;
+        }
         self.prev = prev.to_string();
         self.hash = String::new();
         let mut body = serde_json::to_value(&*self).expect("event serializes");

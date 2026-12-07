@@ -162,6 +162,17 @@ fn forget_old(dir: &Path, today: chrono::NaiveDate) {
     }
 }
 
+// These files stay two weeks whether labels are on or not, so a prompt's label keeps its flags and not its words.
+fn line(f: Found) -> Line {
+    let mut event = f.kind;
+    if let Kind::Prompt { shape: Some(s), .. } = &mut event {
+        if let Some(l) = &mut s.labels {
+            l.preview.clear();
+        }
+    }
+    Line { ts: f.ts, cwd: f.cwd.map(|c| c.to_string_lossy().into_owned()), event }
+}
+
 fn record_in(dir: &Path, message: &str, excluded: impl Fn(&Path) -> bool) -> Option<()> {
     let found = facts(&serde_json::from_str(message).ok()?);
     let today = day(found.first()?.ts)?;
@@ -170,8 +181,7 @@ fn record_in(dir: &Path, message: &str, excluded: impl Fn(&Path) -> bool) -> Opt
         if f.cwd.as_deref().is_some_and(&excluded) {
             continue;
         }
-        let line = Line { ts: f.ts, cwd: f.cwd.map(|c| c.to_string_lossy().into_owned()), event: f.kind };
-        lines.push_str(&serde_json::to_string(&line).ok()?);
+        lines.push_str(&serde_json::to_string(&line(f)).ok()?);
         lines.push('\n');
     }
     if lines.is_empty() {
@@ -281,6 +291,14 @@ mod tests {
         let written = fs::read_to_string(dir.join("2026-11-24.jsonl")).unwrap();
         assert!(written.contains(r#""kind":"prompt""#) && !written.contains("parser"), "{written}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_labeled_prompt_keeps_its_flags_and_never_its_words() {
+        let shape = crate::shape::Shape { labels: crate::labels::label("why is the build slow?"), ..Default::default() };
+        let kind = Kind::Prompt { words: 5, pasted: false, model: None, session: THREAD.into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None };
+        let written = serde_json::to_string(&line(Found { ts: 1.0, cwd: None, kind })).unwrap();
+        assert!(written.contains(r#""question":true"#) && !written.contains("build slow"), "{written}");
     }
 
     // The tool results below are what Amp 0.0.1793857728 gave a real plugin (low and medium modes).

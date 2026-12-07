@@ -147,12 +147,17 @@ fn share(n: i64, of: i64) -> String {
     format!("{}%", (n as f64 / of as f64 * 100.0).round() as i64)
 }
 
-/// The last 30 days. The rules miss more than they catch, so the counts are "at least".
+/// The last 30 days. The rules miss more than they catch, so the counts are "at least". Only labels of prompts the
+/// device uploaded count, and a copied prompt (a fork, a reopened thread, a second device) once, the way credit counts it.
 pub async fn view(c: &impl GenericClient, user_id: i64) -> Result<View> {
     let r = c
         .query_one(
-            "SELECT count(*), count(*) FILTER (WHERE go), count(*) FILTER (WHERE question)
-             FROM prompt_labels WHERE user_id = $1 AND ts >= $2",
+            "SELECT count(*), count(*) FILTER (WHERE go), count(*) FILTER (WHERE question) FROM (
+                 SELECT DISTINCT ON (l.ts, e.body->'words', e.body->'shape', e.body->>'harness') l.go, l.question
+                 FROM prompt_labels l
+                 JOIN events e ON e.device_id = l.device_id AND e.kind = 'prompt' AND e.ts = l.ts AND e.body->>'hash' = l.hash
+                 WHERE l.user_id = $1 AND l.ts >= $2
+             ) x",
             &[&user_id, &(now() - MONTH_SECS)],
         )
         .await?;

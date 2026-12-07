@@ -1,0 +1,73 @@
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::{upload, user_id, Chain, TestApp};
+use serde_json::{json, Value};
+
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+}
+
+fn label(event: &Value, go: bool, question: bool) -> Value {
+    json!({ "hash": event["hash"], "ts": event["ts"], "harness": event["harness"], "project": event["project"], "v": 1, "go": go, "question": question })
+}
+
+async fn send(app: &TestApp, token: &str, labels: Vec<Value>) -> Value {
+    let r = app.api(Method::POST, "/api/v1/labels", Some(json!({ "labels": labels })), Some(token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.json()
+}
+
+async fn shown(app: &TestApp, uid: i64) -> Vec<String> {
+    let c = app.st.pool.get().await.unwrap();
+    kairos_server::labels::view(&c, uid).await.unwrap().stats.into_iter().map(|s| s.value).collect()
+}
+
+#[tokio::test]
+async fn each_uploaded_prompt_counts_once_and_only_while_on() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    let laptop = b.pair("laptop").await;
+    let desktop = b.pair("desktop").await;
+    let t = now() - 3600.0;
+
+    let mut chain = Chain::default();
+    for i in 0..3 {
+        chain.prompt(t + i as f64 * 60.0, Some("ada/site"), "claude-code");
+    }
+    let prompts = chain.take();
+    assert_eq!(upload(&app, &laptop, prompts.clone()).await.status, StatusCode::OK);
+    // The desktop reads a copy of the same session, so the first prompt comes again with a hash of its own.
+    let mut copy = Chain::default();
+    copy.prompt(t, Some("ada/site"), "claude-code");
+    let copied = copy.take();
+    assert_eq!(upload(&app, &desktop, copied.clone()).await.status, StatusCode::OK);
+    let never_uploaded = json!({ "hash": "abc123", "ts": t + 600.0, "harness": "claude-code", "project": "ada/site", "v": 1, "go": false, "question": true });
+
+    assert_eq!(app.api(Method::GET, "/api/v1/labels", None, Some(&laptop)).await.json(), json!({ "on": false }));
+    assert_eq!(send(&app, &laptop, vec![label(&prompts[0], false, true)]).await, json!({ "on": false }));
+    assert_eq!(app.count("SELECT count(*) FROM prompt_labels WHERE user_id = $1", uid).await, 0);
+
+    let csrf = b.csrf().await;
+    let on = b.post("/settings/labels", &[("csrf", &csrf), ("on", "1")]).await;
+    assert_eq!((on.status, on.location()), (StatusCode::SEE_OTHER, "/settings?done=labels_on#labels".to_string()));
+    assert_eq!(app.api(Method::GET, "/api/v1/labels", None, Some(&laptop)).await.json(), json!({ "on": true }));
+    let mine = vec![label(&prompts[0], false, true), label(&prompts[1], true, false), label(&prompts[2], false, false), never_uploaded];
+    assert_eq!(send(&app, &laptop, mine.clone()).await, json!({ "on": true }));
+    assert_eq!(send(&app, &laptop, mine).await, json!({ "on": true }), "a resend changes nothing");
+    assert_eq!(send(&app, &desktop, vec![label(&copied[0], false, true)]).await, json!({ "on": true }));
+    assert_eq!(app.count("SELECT count(*) FROM prompt_labels WHERE user_id = $1", uid).await, 5);
+    assert_eq!(shown(&app, uid).await, ["3", "33% or more", "33% or more"]);
+    assert!(b.get("/me").await.body.contains("33% or more"));
+
+    let export: Value = b.get("/settings/export").await.json();
+    assert_eq!(export["profile"]["labels_on"], true);
+    assert_eq!(export["prompt_labels"].as_array().map(Vec::len), Some(5));
+
+    b.post("/settings/labels", &[("csrf", &csrf), ("on", "0")]).await;
+    assert_eq!(send(&app, &laptop, vec![]).await, json!({ "on": false }));
+    assert_eq!(shown(&app, uid).await, ["3", "33% or more", "33% or more"], "turning off keeps what was sent");
+    app.finish().await;
+}

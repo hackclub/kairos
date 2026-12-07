@@ -105,6 +105,12 @@ const SECTIONS: &[(&str, &str)] = &[
          FROM token_hours WHERE user_id = $1 ORDER BY hour, device_id, harness, model, project",
     ),
     (
+        "prompt_labels",
+        "SELECT json_build_object('device_id', device_id, 'hash', hash, 'ts', ts, 'harness', harness, 'project', project,
+            'v', v, 'go', go, 'question', question)
+         FROM prompt_labels WHERE user_id = $1 ORDER BY ts, device_id, hash",
+    ),
+    (
         "events",
         "SELECT json_build_object('device_id', e.device_id, 'seq', e.seq, 'received_at', e.received_at, 'event', e.body)
          FROM events e JOIN devices d ON d.id = e.device_id WHERE d.user_id = $1 ORDER BY e.device_id, e.seq",
@@ -118,7 +124,7 @@ async fn write(st: &St, user_id: i64, out: &mut Out) -> Result<()> {
         .query_one(
             "SELECT json_build_object('id', id, 'username', username, 'display_name', display_name, 'email', email,
                 'slack_id', slack_id, 'hca_id', hca_sub, 'verification_status', verification_status, 'ysws_eligible', ysws_eligible,
-                'role', role, 'is_public', is_public, 'show_ai_tools', show_ai_tools, 'hide_projects', hide_projects, 'tokens_on', tokens_on, 'tokens_public', tokens_public, 'timezone', timezone, 'created_at', created_at)
+                'role', role, 'is_public', is_public, 'show_ai_tools', show_ai_tools, 'hide_projects', hide_projects, 'tokens_on', tokens_on, 'tokens_public', tokens_public, 'labels_on', labels_on, 'timezone', timezone, 'created_at', created_at)
              FROM users WHERE id = $1",
             &[&user_id],
         )
