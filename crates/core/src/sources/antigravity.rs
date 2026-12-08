@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
+use super::t3code::{self, T3Code};
 use super::{uri_path, work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::secret::prompt_hash;
@@ -51,7 +52,7 @@ pub(crate) fn ts(e: &Value) -> Option<f64> {
 fn request(content: &str) -> &str {
     let Some(i) = content.find("<USER_REQUEST>") else { return content };
     let rest = &content[i + "<USER_REQUEST>".len()..];
-    let end = rest.find("</USER_REQUEST>").or_else(|| rest.find("<ADDITIONAL_METADATA>")).unwrap_or(rest.len());
+    let end = rest.rfind("</USER_REQUEST>").or_else(|| rest.find("<ADDITIONAL_METADATA>")).unwrap_or(rest.len());
     &rest[..end]
 }
 
@@ -141,14 +142,24 @@ fn typed(root: &Path, ts: f64) -> bool {
 }
 
 // Each run logs "Language server version: X" near its top to cli.log (a link to its newest run's log). The apps run agy
-// too since 2.x; before that the app logged to language_server.log in its settings folder. That is the version running
-// when the prompt is read, the prompt's own unless it waited in the transcript for kairosd to start.
+// too since 2.x; before that the app logged to language_server.log in its settings folder. T3 Code's runs each log to
+// log/acp-server-<started>.log. That is the version running when the prompt is read, the prompt's own unless it waited
+// in the transcript for kairosd to start.
 fn version(root: &Path) -> Option<String> {
     const MARK: &str = "Language server version: ";
     let mut logs = vec![root.join("cli.log")];
     match root.file_name()?.to_str()? {
         "antigravity-cli" => {}
         "antigravity" => logs.extend(dirs::config_dir().map(|c| c.join("Antigravity/logs/language_server.log"))),
+        "antigravity-acp" => logs.extend(
+            fs::read_dir(root.join("log"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("acp-server-")))
+                .max(),
+        ),
         _ => return None,
     }
     logs.into_iter().find_map(|log| {
@@ -179,6 +190,7 @@ struct Conv {
     // lines a write adds when that's known, and its commands.
     writes: VecDeque<(String, Option<u32>)>,
     commands: VecDeque<String>,
+    t3_prompt: Option<f64>,
     // Subagents this turn started that haven't messaged back yet. The parent stops while they work and a message from
     // one wakes it, so the turn goes on until they all have.
     waiting: BTreeSet<String>,
@@ -189,7 +201,7 @@ impl Conv {
         json!({
             "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
-            "writes": self.writes, "waiting": self.waiting,
+            "writes": self.writes, "waiting": self.waiting, "t3_prompt": self.t3_prompt,
         })
     }
 
@@ -215,6 +227,7 @@ impl Conv {
                 .filter_map(|w| Some((w.get(0)?.as_str()?.to_string(), w.get(1).and_then(Value::as_u64).map(|n| n as u32))))
                 .collect(),
             waiting: strings("waiting").into_iter().collect(),
+            t3_prompt: v.get("t3_prompt").and_then(Value::as_f64),
             ..Conv::default()
         }
     }
@@ -271,7 +284,7 @@ impl Conv {
         let found = arg("Cwd").or_else(|| arg("DirectoryPath")).or_else(|| {
             ["TargetFile", "AbsolutePath", "Path"].iter().find_map(|k| arg(k)).and_then(|p| p.parent().map(Path::to_path_buf))
         });
-        if let Some(p) = found.filter(|p| p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".gemini")) {
+        if let Some(p) = found.filter(|p| p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".gemini" || c.as_os_str() == "antigravity-acp")) {
             self.cwd = Some(p);
         }
     }
@@ -390,7 +403,7 @@ fn created(c: &mut Conv, rest: &str, ts: f64, out: &mut Vec<Found>) {
     }
 }
 
-fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
+fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) {
     let Some(created) = ts(e) else { return };
     let source = e.get("source").and_then(Value::as_str).unwrap_or("");
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -410,15 +423,27 @@ fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
         let last = c.last_ts;
         c.close(last.min(ts), out);
         c.waiting.clear();
-        if c.sub || !typed(&c.root, ts) {
-            return;
-        }
         let content = e.get("content").and_then(Value::as_str).unwrap_or("");
         if let Some(m) = selected_model(content) {
             c.model = Some(m);
         }
-        let (words, pasted) = prompt_stats(request(content));
-        let shape = Some(prompt_shape(request(content)));
+        if c.sub || !typed(&c.root, ts) {
+            return;
+        }
+        let mut req = request(content);
+        if let Some(t3) = t3 {
+            req = t3code::unwrap_prompt(req);
+            if t3code::woke_thread(req) {
+                return;
+            }
+            let before = c.t3_prompt.replace(ts);
+            // Steps are stamped to the second, T3 Code's messages to the millisecond.
+            if t3.typed(&c.id, before.map(|b| b + 1.0), ts + 1.0) == Some(false) {
+                return;
+            }
+        }
+        let (words, pasted) = prompt_stats(req);
+        let shape = Some(prompt_shape(req));
         if words == 0 {
             return;
         }
@@ -432,7 +457,7 @@ fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
         out.push(Found {
             ts,
             cwd: c.cwd.clone(),
-            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, request(content)) },
+            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, req) },
         });
         return;
     }
@@ -489,11 +514,18 @@ pub struct Antigravity {
     convs: HashMap<PathBuf, Conv>,
     models: HashMap<PathBuf, String>,
     watching: bool,
+    t3: Option<T3Code>,
 }
 
 impl Antigravity {
     pub fn new(roots: Vec<PathBuf>) -> Antigravity {
-        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false }
+        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false, t3: None }
+    }
+
+    /// Antigravity run by T3 Code, whose store says which prompts a person typed.
+    pub fn t3code(roots: Vec<PathBuf>, dbs: Vec<PathBuf>) -> Antigravity {
+        let tail = Tail::with(roots, t3code::list_antigravity, t3code::wants_antigravity);
+        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)) }
     }
 }
 
@@ -503,6 +535,14 @@ impl Source for Antigravity {
     }
 
     fn name(&self) -> &'static str {
+        if self.t3.is_some() {
+            "t3code_antigravity"
+        } else {
+            "antigravity"
+        }
+    }
+
+    fn harness(&self) -> &'static str {
         "antigravity"
     }
 
@@ -522,6 +562,7 @@ impl Source for Antigravity {
         self.watching = true;
         let ready = now - SETTLE;
         let mut out = Vec::new();
+        let t3 = &mut self.t3;
         for (path, c) in self.convs.iter_mut().filter(|(_, c)| !c.pending.is_empty()) {
             if !c.known {
                 c.model = self.models.get(path).cloned();
@@ -537,7 +578,7 @@ impl Source for Antigravity {
             let n = c.pending.iter().position(|e| ts(e).is_some_and(|t| t > ready)).unwrap_or(c.pending.len());
             let steps: Vec<Value> = c.pending.drain(..n).collect();
             for e in &steps {
-                feed(c, e, &mut out);
+                feed(c, e, t3.as_mut(), &mut out);
             }
             if let Some(m) = &c.model {
                 self.models.insert(path.clone(), m.clone());
@@ -587,7 +628,7 @@ mod tests {
         let mut c = Conv { id: "c1".into(), cwd: Some(PathBuf::from("/w/p")), ..Conv::default() };
         let mut out = Vec::new();
         for l in lines {
-            feed(&mut c, &serde_json::from_str(l).unwrap(), &mut out);
+            feed(&mut c, &serde_json::from_str(l).unwrap(), None, &mut out);
         }
         out
     }
@@ -718,6 +759,73 @@ mod tests {
     }
 
     #[test]
+    fn t3_code_threads_count_only_what_was_typed_in_the_app_without_t3s_wrapper() {
+        let dir = std::env::temp_dir().join(format!("kairos-agy-t3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("providers/antigravity");
+        let acp = root.join("h1/antigravity-acp");
+        let main = acp.join("brain/c1").join(TRANSCRIPT);
+        let other = acp.join("brain/c2").join(TRANSCRIPT);
+        write(&main, "");
+        write(&other, "");
+        write(&acp.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+        write(&acp.join("log/acp-server-20261107_045000-1.log"), "Language server version: 1.5.24\n");
+        write(&acp.join("log/acp-server-20261107_050000-2.log"), "I1107 05:00:00.120000 1 server.go:2711] Language server version: 1.5.25\n");
+        // T3 Code stamps each message at .5 past the second Antigravity's step has.
+        let mut s = super::super::t3code::tests::store("agy");
+        s.thread("p1", "c1");
+        s.message("p1", 10, "user", "web", "");
+        s.message("p1", 30, "agent", "mcp", "");
+        // Typed while a delegated task was ending, and handed over after the wake-up, which has no message.
+        s.message("p1", 40, "user", "web", "");
+        s.message("p1", 50, "user", "web", "");
+        s.thread("p2", "c2");
+        s.message("p2", 60, "user", "web", "");
+        let mut src = Antigravity::t3code(vec![root.clone()], vec![s.path.clone()]);
+        assert_eq!(src.name(), "t3code_antigravity");
+        assert!(src.poll().is_empty());
+
+        let prompt = |idx: u32, at: u32, req: &str| {
+            json!({ "step_index": idx, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": format!("2026-11-07T05:00:{at:02}Z"),
+                "content": format!("<USER_REQUEST>{req}</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>") })
+            .to_string()
+        };
+        let lines = [
+            prompt(0, 10, "\n<t3_code_instructions>\n## T3 Code interaction mode: Default\nmany words of instructions\n</t3_code_instructions>\n\n<user_request>\nfix the parser test\n</user_request><runtime_info>In case you're asked: T3 Code.</runtime_info>\n"),
+            prompt(1, 30, "\ncheck the build\n"),
+            prompt(2, 40, "\nDelegated task node:delegated-task:x [completed]: done\n"),
+            prompt(3, 41, "\nand the docs\n"),
+            prompt(4, 50, "\nnow add a test\n<runtime_info>In case you're asked: T3 Code.</runtime_info>\n"),
+        ];
+        write(&main, &(lines.join("\n") + "\n"));
+        // With no prompt before it, a wake-up would pass for the message typed before it.
+        write(&other, &(prompt(0, 70, "\nDelegated task node:delegated-task:y [completed]: done\n") + "\n"));
+        let out: Vec<Found> = src.poll().into_iter().filter(|f| f.kind.name() == "prompt").collect();
+        let got: Vec<(f64, usize, Option<String>)> = out
+            .iter()
+            .map(|f| match &f.kind {
+                Kind::Prompt { words, version, .. } => (f.ts, *words, version.clone()),
+                k => panic!("{k:?}"),
+            })
+            .collect();
+        let v = Some("1.5.25".to_string());
+        assert_eq!(got, [(1_794_027_610.0, 4, v.clone()), (1_794_027_641.0, 3, v.clone()), (1_794_027_650.0, 4, v)]);
+        assert!(out.iter().all(|f| f.cwd.as_deref() == Some(Path::new("/w/p"))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prompt_quoting_the_end_tag_keeps_its_words_and_a_skipped_one_still_picks_the_model() {
+        let content = "<USER_REQUEST>what does </USER_REQUEST> mean</USER_REQUEST>\n<ADDITIONAL_METADATA>t</ADDITIONAL_METADATA>";
+        assert_eq!(request(content), "what does </USER_REQUEST> mean");
+        let mut c = Conv { id: "s1".into(), sub: true, ..Conv::default() };
+        let mut out = Vec::new();
+        feed(&mut c, &serde_json::from_str(USER).unwrap(), None, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(c.model.as_deref(), Some("Gemini 3.8 Flash (High)"));
+    }
+
+    #[test]
     fn a_turn_open_at_a_restart_goes_on_where_it_was() {
         let lines = [USER, PLAN, VIEW, DONE];
         let read = |name: &str, cut: usize| {
@@ -759,9 +867,11 @@ mod tests {
             writes: VecDeque::from([("/w/p/a.rs".to_string(), Some(3)), ("/w/p/b.rs".to_string(), None)]),
             commands: VecDeque::from(["git commit".to_string()]),
             waiting: BTreeSet::from(["s1".to_string()]),
+            t3_prompt: Some(1_794_027_610.0),
             ..Conv::default()
         };
         let back = Conv::load(&c.save());
+        assert_eq!(back.t3_prompt, c.t3_prompt);
         assert_eq!((back.open, back.tools, back.cwd.as_deref()), (true, 2, Some(Path::new("/w/p"))));
         assert!(back.pending.is_empty() && back.commands.is_empty());
         assert_eq!((back.writes, back.waiting), (c.writes, c.waiting));
@@ -930,7 +1040,7 @@ mod tests {
         let mut c = Conv { id: "sub1".into(), cwd: Some(PathBuf::from("/w/p")), sub: true, ..Conv::default() };
         let mut out = Vec::new();
         for l in [diff_step(3, "replace_file_content", "/w/p/a.rs", "@@ -1 +1 @@\n-a\n+b\n")] {
-            feed(&mut c, &serde_json::from_str(&l).unwrap(), &mut out);
+            feed(&mut c, &serde_json::from_str(&l).unwrap(), None, &mut out);
         }
         assert_eq!(work(&out), ["sub1 /w/p/a.rs +1 -1"]);
     }

@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-// T3 Code runs Claude Code through the SDK, so the transcript shows one kind of prompt whether a person typed it in the
-// app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's own store says which:
-// each message has `createdBy` (user, agent, system) and `creationSource` (web, mobile, mcp, provider, server), and each
-// user message is a turn item stamped when it was sent, before Claude Code writes it down.
+use super::antigravity;
+
+// T3 Code runs Claude Code through the SDK and Antigravity over ACP, so the transcript shows one kind of prompt whether a
+// person typed it in the app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's
+// own store says which: each message has `createdBy` (user, agent, system) and `creationSource` (web, mobile, mcp,
+// provider, server), and each user message is a turn item stamped when it was sent, before the agent writes it down.
 
 // $T3CODE_HOME, else ~/.t3 on every system (apps/desktop DesktopStatePaths, apps/server config.ts).
 pub(crate) fn homes() -> Vec<PathBuf> {
@@ -175,6 +177,42 @@ fn verdict(items: &[Item], after: Option<f64>, ts: f64) -> Option<bool> {
     Some(!stretch.is_empty() && stretch.iter().all(|i| i.typed == Some(true)))
 }
 
+// T3 Code runs Antigravity over ACP in a folder of its own: providers/antigravity/<hash>/antigravity-acp, laid out like
+// ~/.gemini/antigravity.
+const ACP: &str = "antigravity-acp";
+
+pub fn antigravity_roots() -> Vec<PathBuf> {
+    homes().into_iter().map(|h| h.join("userdata").join("providers").join("antigravity")).collect()
+}
+
+pub(crate) fn list_antigravity(root: &Path, files: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        antigravity::list(&e.path().join(ACP), files);
+    }
+}
+
+pub(crate) fn wants_antigravity(root: &Path, p: &Path) -> bool {
+    p.strip_prefix(root).ok().and_then(|rest| rest.components().next()).is_some_and(|hash| antigravity::wants(&root.join(hash).join(ACP), p))
+}
+
+// T3 Code puts its instructions before the first prompt of a thread and (in older builds) its runtime info after every
+// prompt. Antigravity cuts the middle out of a long prompt, which can take the end of the instructions
+// with it.
+pub(crate) fn unwrap_prompt(req: &str) -> &str {
+    let req = req.trim_end().strip_suffix("</runtime_info>").and_then(|r| r.rfind("<runtime_info>").map(|i| &r[..i])).unwrap_or(req);
+    let Some(rest) = req.trim_start().strip_prefix("<t3_code_instructions>") else { return req };
+    const END: &str = "</t3_code_instructions>";
+    let start = rest.find(END).map(|i| i + END.len()).or_else(|| rest.find("<truncated ").and_then(|i| rest[i..].find('>').map(|j| i + j + 1)));
+    let body = &rest[start.unwrap_or(rest.len())..];
+    let body = body.find("<user_request>").map_or(body, |i| &body[i + "<user_request>".len()..]);
+    body.rfind("</user_request>").map_or(body, |i| &body[..i])
+}
+
+// When a task it delegated ends, T3 Code wakes the thread with a prompt it keeps no message for.
+pub(crate) fn woke_thread(req: &str) -> bool {
+    req.trim_start().starts_with("Delegated task node:")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -263,7 +301,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn archived_projects_name_no_window_and_a_bad_store_keeps_the_last_list() {
+    fn archived_projects_name_no_window_and_a_bad_store_reads_as_none() {
         let s = store("archived");
         s.conn.execute_batch("CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT);
             INSERT INTO projection_projects VALUES ('1', 'kairos', '/w/kairos', NULL, NULL), ('2', 'kairos', '/old/kairos', NULL, '2026-11-02T00:00:00Z');").unwrap();
@@ -301,6 +339,38 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(&home, dir.join("link")).unwrap();
             assert_eq!(distinct(vec![dir.join("link"), home.clone()]), [dir.join("link")]);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t3s_wrapper_comes_off_what_it_hands_antigravity() {
+        let first = "\n<t3_code_instructions>\n## T3 Code interaction mode: Default\nbe brief\n</t3_code_instructions>\n\n<user_request>\nfix the parser test\n</user_request><runtime_info>In case you're asked: T3 Code.</runtime_info>\n";
+        assert_eq!(unwrap_prompt(first).trim(), "fix the parser test");
+        let cut = "\n<t3_code_instructions>\n## T3 Code interaction mode\n<truncated 3641 bytes>\nend of a long prompt\n</user_request><runtime_info>x</runtime_info>\n";
+        assert_eq!(unwrap_prompt(cut).trim(), "end of a long prompt");
+        let older = "now add a test \n<runtime_info>In case you're asked: T3 Code.</runtime_info>\n";
+        assert_eq!(unwrap_prompt(older).trim(), "now add a test");
+        let plain = "what do <user_request> and <runtime_info> do";
+        assert_eq!(unwrap_prompt(plain), plain);
+        assert!(woke_thread("\nDelegated task node:delegated-task:command%3Amcp [completed]: done"));
+        assert!(!woke_thread("what is a Delegated task node:"));
+    }
+
+    #[test]
+    fn antigravity_runs_are_in_t3s_provider_folder() {
+        let dir = scratch("acp");
+        let root = dir.join("providers/antigravity");
+        let log = root.join("h1/antigravity-acp/brain/c1/.system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, "").unwrap();
+        fs::create_dir_all(root.join("h2/config")).unwrap();
+        let mut found = Vec::new();
+        list_antigravity(&root, &mut found);
+        assert_eq!(found, [log.clone()]);
+        assert!(wants_antigravity(&root, &log));
+        assert!(!wants_antigravity(&root, &root.join("h1/config/brain/c1/.system_generated/logs/transcript.jsonl")));
+        assert!(!wants_antigravity(&root, &root.join("h1/antigravity-acp/brain/c1/task.md")));
+        assert!(!wants_antigravity(&root, &dir.join("elsewhere.jsonl")));
         let _ = fs::remove_dir_all(&dir);
     }
 

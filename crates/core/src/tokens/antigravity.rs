@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::{keep, tail_since, Counts, Reader, Use};
 use crate::sources::antigravity::{list, selected_model, ts, wants, workspace};
-use crate::sources::Tail;
+use crate::sources::{t3code, Tail};
 
 #[derive(Default)]
 struct Conv {
@@ -16,13 +16,20 @@ struct Conv {
 
 pub struct Antigravity {
     roots: Vec<PathBuf>,
+    list: fn(&Path, &mut Vec<PathBuf>),
+    wants: fn(&Path, &Path) -> bool,
     tail: Option<Tail>,
     convs: HashMap<PathBuf, Conv>,
 }
 
 impl Antigravity {
     pub fn new(roots: Vec<PathBuf>) -> Antigravity {
-        Antigravity { roots, tail: None, convs: HashMap::new() }
+        Antigravity { roots, list, wants, tail: None, convs: HashMap::new() }
+    }
+
+    /// Antigravity run by T3 Code.
+    pub fn t3code(roots: Vec<PathBuf>) -> Antigravity {
+        Antigravity { roots, list: t3code::list_antigravity, wants: t3code::wants_antigravity, tail: None, convs: HashMap::new() }
     }
 }
 
@@ -68,7 +75,7 @@ fn step(conv: &mut Conv, log: &Path, e: &Value, since: f64) -> Option<Use> {
 
 impl Reader for Antigravity {
     fn read(&mut self, since: f64) -> Vec<Use> {
-        let roots = &self.roots;
+        let (roots, list, wants) = (&self.roots, self.list, self.wants);
         let tail = self.tail.get_or_insert_with(|| tail_since(Tail::with(roots.clone(), list, wants), since));
         let convs = &mut self.convs;
         convs.values_mut().filter(|c| c.cwd.is_none()).for_each(|c| c.looked = false);
@@ -104,6 +111,18 @@ mod tests {
 
     fn log(root: &Path, id: &str) -> PathBuf {
         root.join("brain").join(id).join(".system_generated/logs/transcript.jsonl")
+    }
+
+    #[test]
+    fn steps_in_t3_codes_antigravity_folder_are_uses_too() {
+        let root = dir("agy-t3");
+        let acp = root.join("h1/antigravity-acp");
+        write(&log(&acp, "c1"), &step(1, "2026-11-24T09:32:45Z", Some("gemini-3.8-flash-high"), (500, 120, 2000)));
+        write(&acp.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+        let got = Antigravity::t3code(vec![root.clone()]).read(SINCE);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].harness, got[0].model.as_str(), got[0].cwd.as_deref()), ("antigravity", "gemini-3.8-flash-high", Some(Path::new("/w/p"))));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
