@@ -53,6 +53,10 @@ struct Turn {
     files: BTreeSet<PathBuf>,
     done: VecDeque<String>,
     asks: HashMap<String, (f64, usize)>,
+    // Files a call's patch text added, taken back when its result names the files itself (the two can spell a path differently).
+    texts: HashMap<String, Vec<PathBuf>>,
+    // `exec` scripts' shell commands that may commit, until their output arrives.
+    execs: HashMap<String, (String, Option<String>)>,
 }
 
 // Patches and shell commands whose results the rollout logged, once each even if two event
@@ -186,8 +190,9 @@ impl Turn {
         });
     }
 
-    fn add_file(&mut self, path: &str) {
-        self.files.insert(self.cwd.clone().unwrap_or_default().join(path));
+    fn add_file(&mut self, path: &str) -> Option<PathBuf> {
+        let file = self.cwd.clone().unwrap_or_default().join(path);
+        self.files.insert(file.clone()).then_some(file)
     }
 }
 
@@ -221,8 +226,105 @@ fn patch(t: &mut Turn, ts: f64, id: Option<&str>, changes: Option<&Value>, out: 
             Some("update") => text("unified_diff").map_or((0, 0), work::patch_counts),
             _ => continue,
         };
+        if t.open {
+            for file in id.and_then(|i| t.texts.remove(i)).into_iter().flatten() {
+                t.files.remove(&file);
+            }
+            t.add_file(path);
+        }
         let path = text("move_path").filter(|m| !m.is_empty()).unwrap_or(path);
         work::edit(ts, t.cwd.as_deref(), &t.session, path, counts, out);
+    }
+}
+
+// exec runs a JS script whose shell commands are the `cmd` strings of its tools.exec_command({...}) calls. A script that
+// builds one any other way, or runs them in different folders, is left alone.
+fn exec_commands(script: &str) -> Option<(String, Option<String>)> {
+    const CALL: &str = "tools.exec_command(";
+    let calls: Vec<(String, Option<String>)> =
+        script.match_indices(CALL).filter_map(|(i, _)| exec_args(&script[i + CALL.len()..])).collect();
+    let dir = calls.first()?.1.clone();
+    calls.iter().all(|c| c.1 == dir).then(|| (calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join("\n"), dir))
+}
+
+fn exec_args(s: &str) -> Option<(String, Option<String>)> {
+    let mut r = s.trim_start().strip_prefix('{')?;
+    let (mut cmd, mut dir) = (None, None);
+    loop {
+        r = r.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if r.starts_with('}') {
+            return Some((cmd?, dir));
+        }
+        let (key, rest) = if r.starts_with(['"', '\'']) {
+            js_string(r)?
+        } else {
+            let n = r.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(r.len());
+            (r[..n].to_string(), &r[n..])
+        };
+        r = rest.trim_start().strip_prefix(':')?.trim_start();
+        if r.starts_with(['"', '\'']) {
+            let (v, rest) = js_string(r)?;
+            match key.as_str() {
+                "cmd" => cmd = Some(v),
+                "workdir" => dir = Some(v),
+                _ => {}
+            }
+            r = rest;
+        } else {
+            let end = r.find([',', '}'])?;
+            if matches!(key.as_str(), "cmd" | "workdir") || r[..end].contains(['[', '(', '{', '"', '\'', '`']) {
+                return None;
+            }
+            r = &r[end..];
+        }
+    }
+}
+
+fn js_string(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.char_indices();
+    let quote = chars.next()?.1;
+    let mut out = String::new();
+    while let Some((i, c)) = chars.next() {
+        if c == quote {
+            return Some((out, &s[i + 1..]));
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()?.1 {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '\n' => {}
+            digits @ ('u' | 'x') => {
+                let n = if digits == 'u' { 4 } else { 2 };
+                let hex: String = (&mut chars).take(n).map(|(_, c)| c).collect();
+                out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).filter(|_| hex.len() == n)?);
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+// What a finished exec script printed, after the status line. Nothing printed says nothing about its commands.
+fn exec_output(v: Option<&Value>) -> Option<String> {
+    let mut texts = v?.as_array()?.iter().filter_map(|c| c.get("text").and_then(Value::as_str));
+    texts.next().filter(|h| h.starts_with("Script completed"))?;
+    let body = texts.collect::<Vec<_>>().join("\n");
+    (!body.trim().is_empty()).then_some(body)
+}
+
+// A commit seen twice (an exec script and the command it ran, when both are logged) counts once.
+fn agent_commits(t: &mut Turn, ts: f64, cwd: Option<&Path>, command: &str, output: &str, out: &mut Vec<Found>) {
+    let mut found = Vec::new();
+    work::commits(ts, cwd, &t.session, command, output, &mut found);
+    for f in found {
+        if matches!(&f.kind, Kind::AgentCommit { sha: Some(sha), .. } if !t.fresh(Some(sha))) {
+            continue;
+        }
+        out.push(f);
     }
 }
 
@@ -237,7 +339,7 @@ fn command(t: &mut Turn, ts: f64, id: Option<&str>, v: &Value, out: &mut Vec<Fou
         return;
     }
     let cwd = v.get("cwd").and_then(Value::as_str).and_then(folder).or_else(|| t.cwd.clone());
-    work::commits(ts, cwd.as_deref(), &t.session, &work::shell_join(argv), output, out);
+    agent_commits(t, ts, cwd.as_deref(), &work::shell_join(argv), output, out);
 }
 
 // Codex 0.167 names a command's folder with a file:// URI.
@@ -356,18 +458,31 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
                     .unwrap_or(0);
                 work::remember(&mut t.asks, id.to_string(), (ts, shown));
             }
-            // exec wraps patches in escaped JS strings; its FileChange items already name the files
-            if p.get("name").and_then(Value::as_str) != Some("exec") {
+            let call = p.get("call_id").and_then(Value::as_str);
+            // exec wraps patches in escaped JS strings; its patch_apply_end names the files
+            if p.get("name").and_then(Value::as_str) == Some("exec") {
+                let script = p.get("input").and_then(Value::as_str).and_then(exec_commands);
+                if let (Some(id), Some(run)) = (call, script.filter(|(c, _)| c.contains("commit"))) {
+                    work::remember(&mut t.execs, id.to_string(), run);
+                }
+            } else {
                 let args: Option<Value> =
                     p.get("arguments").and_then(Value::as_str).and_then(|a| serde_json::from_str(a).ok());
                 let mut found = Vec::new();
                 for v in [p.get("input"), p.get("action"), args.as_ref()].into_iter().flatten() {
                     patch_paths(v, &mut found);
                 }
-                for f in found {
-                    t.add_file(&f);
+                let added: Vec<PathBuf> = found.iter().filter_map(|f| t.add_file(f)).collect();
+                if let Some(id) = call.filter(|_| !added.is_empty()) {
+                    work::remember(&mut t.texts, id.to_string(), added);
                 }
             }
+        }
+        ("response_item", "custom_tool_call_output") => {
+            let Some((command, dir)) = p.get("call_id").and_then(Value::as_str).and_then(|id| t.execs.remove(id)) else { return };
+            let Some(output) = exec_output(p.get("output")) else { return };
+            let cwd = dir.as_deref().and_then(folder).or_else(|| t.cwd.clone());
+            agent_commits(t, ts, cwd.as_deref(), &command, &output, out);
         }
         ("response_item", "function_call_output") => {
             let asked = p.get("call_id").and_then(Value::as_str).and_then(|id| t.asks.remove(id));
@@ -825,6 +940,76 @@ mod tests {
 
         let uri = ok.replace(r#""cwd":"/w/q""#, r#""cwd":"file:///w/my%20q""#).replace("k1", "k5");
         assert_eq!(commits(&run(&[META, START, CTX, USER, &uri])), [("abc1234".into(), Some("/w/my q".into()))]);
+    }
+
+    fn response(payload: Value) -> String {
+        json!({"timestamp": "2026-11-19T10:00:08Z", "type": "response_item", "payload": payload}).to_string()
+    }
+
+    fn exec_call(id: &str, script: &str) -> String {
+        response(json!({"type": "custom_tool_call", "name": "exec", "call_id": id, "input": script}))
+    }
+
+    fn exec_result(id: &str, printed: &[&str]) -> String {
+        let mut parts = vec![json!({"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"})];
+        parts.extend(printed.iter().map(|t| json!({"type": "input_text", "text": t})));
+        response(json!({"type": "custom_tool_call_output", "call_id": id, "output": parts}))
+    }
+
+    fn files_changed(out: &[Found]) -> usize {
+        let Some(Kind::ReplyDone { files_changed, .. }) = out.last().map(|f| &f.kind) else { panic!("{out:?}") };
+        *files_changed
+    }
+
+    #[test]
+    fn files_a_patch_applied_are_counted_once_however_they_are_spelled() {
+        let applied = |id: &str, changes: &str| event(&format!(r#"{{"type":"patch_apply_end","call_id":"{id}","success":true,"changes":{changes}}}"#));
+        let run_in = |cwd: &str, lines: &[&str]| {
+            let at = |l: &str| l.replace(r#""cwd":"/w/p""#, &format!(r#""cwd":{cwd:?}"#));
+            run(&[&[at(META), at(CTX), USER.to_string()][..], &lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(), &[DONE.to_string()]].concat().iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let panel = exec_call("c1", "const patch = \"*** Begin Patch\\n*** Update File: src/a.rs\\n*** End Patch\";\nawait tools.apply_patch(patch);");
+        let changes = r#"{"/w/p/src/a.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n"}}"#;
+        assert_eq!(files_changed(&run_in("/w/p", &[&panel, &applied("c1", changes)])), 1);
+        let failed = event(r#"{"type":"patch_apply_end","call_id":"c1","success":false,"changes":{}}"#);
+        assert_eq!(files_changed(&run_in("/w/p", &[&panel, &failed])), 0);
+
+        let text = "*** Begin Patch\n*** Update File: src/a.rs\n*** Add File: src/b.rs\n*** End Patch";
+        let cli = response(json!({"type": "custom_tool_call", "name": "apply_patch", "call_id": "c2", "input": text}));
+        let both = r#"{"C:\\w\\p\\src\\a.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n"},"C:\\w\\p\\src\\b.rs":{"type":"add","content":"x\n"}}"#;
+        let windows = r"C:\w\p";
+        assert_eq!(files_changed(&run_in(windows, &[&cli, &applied("c2", both)])), 2);
+        assert_eq!(files_changed(&run_in(windows, &[&cli])), 2, "without a result the patch text names them");
+    }
+
+    #[test]
+    fn a_commit_made_through_the_panels_exec_tool_is_an_agent_commit() {
+        let script = |cmd: &str| format!("const r = await tools.exec_command({{\"cmd\":{cmd:?},\"workdir\":\"/w/q\",\"yield_time_ms\":10000}});\ntext(r.output);");
+        let printed = "Chunk ID: 1\nProcess exited with code 0\nOutput:\n[main abc1234] add x\n 1 file changed\n";
+        let call = exec_call("x1", &script("git add -A && git commit -m 'add x'"));
+        let out = run(&[META, START, CTX, USER, &call, &exec_result("x1", &[printed]), DONE]);
+        assert_eq!(commits(&out), [("abc1234".into(), Some("/w/q".into()))]);
+
+        let bare = exec_call("x2", "const r = await tools.exec_command({cmd: 'git commit -m \"it\\'s done\"', workdir: \"/w/q\"});\ntext(r.output);");
+        assert_eq!(commits(&run(&[META, START, CTX, USER, &bare, &exec_result("x2", &[printed])])), [("abc1234".into(), Some("/w/q".into()))]);
+
+        let again = [META, START, CTX, USER, &call, &exec_result("x1", &[printed]), &call, &exec_result("x1", &[printed])];
+        assert_eq!(commits(&run(&again)).len(), 1, "one sha is one commit");
+
+        let tools_not_run = exec_call("x3", &script("git status"));
+        let no_sha = exec_result("x3", &["nothing to commit\n"]);
+        let unseen = exec_result("x1", &[]);
+        let failed = response(json!({"type": "custom_tool_call_output", "call_id": "x1", "output": [{"type": "input_text", "text": "Script failed\nWall time 0.1 seconds\nOutput:\n"}, {"type": "input_text", "text": printed}]}));
+        let running = response(json!({"type": "custom_tool_call_output", "call_id": "x1", "output": "Script running with cell ID 3\nWall time 1.0 seconds\nOutput:\n"}));
+        for lines in [[&tools_not_run, &no_sha], [&call, &unseen], [&call, &failed], [&call, &running]] {
+            let lines: Vec<&str> = [&[META, START, CTX, USER][..], &lines.map(String::as_str)].concat();
+            assert!(commits(&run(&lines)).is_empty());
+        }
+        let moved = exec_call("x4", "const r = await tools.exec_command({cmd: cmd + 'git commit -m x'});");
+        assert!(commits(&run(&[META, START, CTX, USER, &moved, &exec_result("x4", &[printed])])).is_empty(), "a command built at run time is not read");
+
+        let ran = item(r#"{"id":"k1","type":"CommandExecution","command":["bash","-lc","git commit -m x"],"cwd":"/w/q","aggregated_output":"[main abc1234] add x\n","exit_code":0,"status":"completed"}"#);
+        assert_eq!(commits(&run(&[META, START, CTX, USER, &call, &ran, &exec_result("x1", &[printed])])).len(), 1, "also logged as its own command");
     }
 
     #[test]
