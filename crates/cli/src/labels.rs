@@ -35,7 +35,10 @@ fn run(data: &Path, args: &[String], now: f64) -> Result<String> {
     let rows: Vec<Row> = read_rows(data).into_iter().filter(|r| r.ts >= now - MONTH_SECS && seen.insert((r.ts.to_bits(), r.harness.clone()))).collect();
     if !on_file(data).exists() && rows.is_empty() {
         let server = account::load(data).map_or(DEFAULT_SERVER.to_string(), |a| a.server);
-        return Ok(format!("Prompt labels are off. Turn them on in Settings, under Experimental: {}/settings#labels", server.trim_end_matches('/')));
+        return Ok(format!(
+            "Prompt labels aren't on for this device yet. Turn them on in Settings, under Experimental: {}/settings#labels. Devices pick it up within 5 minutes.",
+            server.trim_end_matches('/')
+        ));
     }
     if rows.is_empty() {
         return Ok("No labeled prompts yet. Your next prompts show up here.".into());
@@ -75,7 +78,7 @@ mod tests {
     #[test]
     fn off_points_to_settings_and_on_lists_the_newest() {
         let dir = tmp("list");
-        assert!(run(&dir, &[], 10.0).unwrap().starts_with("Prompt labels are off."));
+        assert!(run(&dir, &[], 10.0).unwrap().starts_with("Prompt labels aren't on for this device yet."));
         fs::write(on_file(&dir), "").unwrap();
         assert!(run(&dir, &[], 10.0).unwrap().starts_with("No labeled prompts yet."));
         fs::write(dir.join(ROWS_FILE), row(1.0, "yes") + &row(2.0, "why is the build slow?") + &row(3.0, "add a dark mode")).unwrap();

@@ -147,6 +147,14 @@ fn share(n: i64, of: i64) -> String {
     format!("{}%", (n as f64 / of as f64 * 100.0).round() as i64)
 }
 
+fn stat(label: &'static str, n: i64, all: i64, what: &str) -> Stat {
+    if n == 0 {
+        return Stat { label, value: "0%".into(), note: "None yet.".into() };
+    }
+    let prompts = if n == 1 { "prompt" } else { "prompts" };
+    Stat { label, value: format!("{} or more", share(n, all)), note: format!("At least {} {prompts} {what}.", count(n)) }
+}
+
 /// The last 30 days. The rules miss more than they catch, so the counts are "at least". Only labels of prompts the
 /// device uploaded count, and a copied prompt (a fork, a reopened thread, a second device) once, the way credit counts it.
 pub async fn view(c: &impl GenericClient, user_id: i64) -> Result<View> {
@@ -164,8 +172,8 @@ pub async fn view(c: &impl GenericClient, user_id: i64) -> Result<View> {
     let (all, go, question): (i64, i64, i64) = (r.get(0), r.get(1), r.get(2));
     let stats = vec![
         Stat { label: "Prompts", value: count(all), note: "Labeled in the last 30 days.".into() },
-        Stat { label: "Questions", value: format!("{} or more", share(question, all)), note: format!("At least {} prompts asked your agent to explain something.", count(question)) },
-        Stat { label: "Go-aheads", value: format!("{} or more", share(go, all)), note: format!("At least {} prompts told your agent to keep going.", count(go)) },
+        stat("Questions", question, all, "asked your agent to explain something"),
+        stat("Go-aheads", go, all, "told your agent to keep going"),
     ];
     Ok(View { on: on(c, user_id).await?, stats, empty: all == 0 })
 }
@@ -195,6 +203,16 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].hash.as_str(), rows[0].harness.as_str(), rows[0].project.as_str(), rows[0].go), ("abc123", "claude", "app", true));
+    }
+
+    #[test]
+    fn one_is_a_prompt_and_none_is_none_yet() {
+        let one = stat("Questions", 1, 3, "asked your agent to explain something");
+        assert_eq!((one.value.as_str(), one.note.as_str()), ("33% or more", "At least 1 prompt asked your agent to explain something."));
+        let two = stat("Go-aheads", 2, 3, "told your agent to keep going");
+        assert_eq!(two.note, "At least 2 prompts told your agent to keep going.");
+        let none = stat("Go-aheads", 0, 3, "told your agent to keep going");
+        assert_eq!((none.value.as_str(), none.note.as_str()), ("0%", "None yet."));
     }
 
     #[test]
