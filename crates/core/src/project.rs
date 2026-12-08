@@ -39,7 +39,7 @@ pub fn project_from_files(path: &Path) -> Option<Project> {
 fn project_in(path: &Path, home: Option<&Path>, open: impl Fn(&Path) -> Option<Project>) -> Option<Project> {
     let start = if path.is_file() { path.parent()? } else { path };
     // A home folder kept in git (dotfiles) is no project, and the folders in it are as if it weren't.
-    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()).filter(|&r| home != Some(r)) else {
+    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()).filter(|&r| !home.is_some_and(|h| same_path(r, h))) else {
         let plain = home.and_then(|h| folder_project(start, h));
         if let Some((p, true)) = plain {
             return Some(p);
@@ -47,8 +47,7 @@ fn project_in(path: &Path, home: Option<&Path>, open: impl Fn(&Path) -> Option<P
         let open = open(start);
         // Inside a folder the editor has open, a code folder's subfolder (mygame/src/utils) is part of it. It wins only when
         // the open folder is that code folder (~/Projects open, a project in it).
-        let same = |a: &Path, b: &Path| under(a, b) && under(b, a);
-        let plain = plain.map(|(p, _)| p).filter(|p| open.as_ref().is_none_or(|o| !under(&p.root, &o.root) || p.root.parent().is_some_and(|up| same(up, &o.root))));
+        let plain = plain.map(|(p, _)| p).filter(|p| open.as_ref().is_none_or(|o| !under(&p.root, &o.root) || p.root.parent().is_some_and(|up| same_path(up, &o.root))));
         return open.into_iter().chain(plain).max_by_key(|p| p.root.components().count());
     };
     let id = git_config(root)
@@ -66,7 +65,7 @@ pub fn own_folder(root: &Path) -> bool {
 }
 
 fn in_home(root: &Path, home: &Path) -> bool {
-    root.strip_prefix(home).is_ok_and(|rel| !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
+    rest_under(root, home).is_some_and(|rel| !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
 }
 
 /// Where a tool keeps its own files: a hidden folder in home (plugins, version managers), the temp folders a runner like bunx
@@ -94,15 +93,42 @@ pub fn tool_folder(root: &Path) -> bool {
 }
 
 fn tool_folder_in(root: &Path, homes: &[PathBuf], roots: &[PathBuf]) -> bool {
-    homes.iter().any(|h| root.starts_with(h) && !in_home(root, h)) || roots.iter().any(|b| under(root, b))
+    homes.iter().any(|h| under(root, h) && !in_home(root, h)) || roots.iter().any(|b| under(root, b))
 }
 
 fn under(root: &Path, base: &Path) -> bool {
-    if cfg!(windows) {
-        Path::new(&root.to_string_lossy().to_lowercase()).starts_with(base.to_string_lossy().to_lowercase())
-    } else {
-        root.starts_with(base)
+    rest_under(root, base).is_some()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    under(a, b) && under(b, a)
+}
+
+fn rest_under(path: &Path, base: &Path) -> Option<PathBuf> {
+    strip_base(path, base, cfg!(windows))
+}
+
+// The part of `path` after `base`, whole components only, in `path`'s own casing. With `windows` set, case is ignored
+// (ASCII only), / and \ are alike, and a \\?\ or \\?\UNC\ prefix is dropped.
+// uri_path gives c:/users/x, home_dir gives C:\Users\x and canonicalize gives \\?\C:\Users\x for one folder.
+fn strip_base(path: &Path, base: &Path, windows: bool) -> Option<PathBuf> {
+    if !windows {
+        return path.strip_prefix(base).ok().map(Path::to_path_buf);
     }
+    let (path, base) = (windows_parts(path), windows_parts(base));
+    let rest = path.get(base.len()..)?;
+    base.iter().zip(&path).all(|(b, p)| b.eq_ignore_ascii_case(p)).then(|| rest.iter().collect())
+}
+
+fn windows_parts(path: &Path) -> Vec<String> {
+    let text = path.to_string_lossy();
+    let (unc, rest) = match (text.strip_prefix(r"\\?\UNC\"), text.strip_prefix(r"\\?\")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        _ => (text.starts_with(r"\\") || text.starts_with("//"), &*text),
+    };
+    let names = rest.split(['/', '\\']).filter(|n| !n.is_empty() && *n != ".");
+    unc.then(|| r"\\".to_string()).into_iter().chain(names.map(String::from)).collect()
 }
 
 pub fn git_config(root: &Path) -> Option<PathBuf> {
@@ -121,11 +147,11 @@ pub fn git_config(root: &Path) -> Option<PathBuf> {
 // No git: the topmost folder under home with a project marker file (true), else the direct child of a code folder like
 // ~/Projects (false).
 fn folder_project(start: &Path, home: &Path) -> Option<(Project, bool)> {
-    let rel = start.strip_prefix(home).ok()?;
+    let rel = rest_under(start, home)?;
     if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return None;
     }
-    let apps = app_files(rel, cfg!(target_os = "macos"));
+    let apps = app_files(&rel, cfg!(target_os = "macos"));
     let mut cur = home.to_path_buf();
     let mut fallback = None;
     let mut parent_is_code_dir = false;
@@ -492,6 +518,24 @@ mod tests {
         let synced = [home.clone(), home.join("OneDrive"), home.join("OneDrive/Documents")];
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/game/src"), &synced), Some(home.join("OneDrive/game")));
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/Documents/game"), &synced), Some(home.join("OneDrive/Documents/game")));
+    }
+
+    #[test]
+    fn windows_paths_compare_by_component_ignoring_case_and_verbatim_prefixes() {
+        let rest = |p: &str, b: &str| strip_base(Path::new(p), Path::new(b), true);
+        assert_eq!(rest("c:/users/x/proj/a.rs", r"C:\Users\x"), Some(PathBuf::from("proj/a.rs")));
+        assert_eq!(rest(r"\\?\C:\Users\x\Proj", r"C:\Users\x"), Some(PathBuf::from("Proj")));
+        assert_eq!(rest(r"C:\Users\x\Proj", r"\\?\c:\users\X"), Some(PathBuf::from("Proj")));
+        assert_eq!(rest(r"\\?\UNC\Server\Share\code\app", r"\\server\share"), Some(PathBuf::from(r"code/app")));
+        assert_eq!(rest(r"\\server\share", r"\\?\UNC\server\share"), Some(PathBuf::new()));
+        assert_eq!(rest(r"C:\Users\x", r"C:\Users\x"), Some(PathBuf::new()));
+        assert_eq!(rest(r"C:\Users\x\proj", r"C:\Users\y"), None);
+        assert_eq!(rest(r"C:\Users\xy", r"C:\Users\x"), None);
+        assert_eq!(rest(r"C:\Users", r"C:\Users\x"), None);
+        assert_eq!(rest(r"server\share\code", r"\\server\share"), None);
+        assert_eq!(rest(r"D:\Users\x", r"C:\Users\x"), None);
+        assert_eq!(strip_base(Path::new("/Home/x/p"), Path::new("/home/x"), false), None);
+        assert_eq!(strip_base(Path::new("/home/x/p"), Path::new("/home/x"), false), Some(PathBuf::from("p")));
     }
 
     #[cfg(windows)]
