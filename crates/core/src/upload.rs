@@ -12,6 +12,15 @@ pub struct State {
     pub last_hash: Option<String>,
     pub file: Option<String>,
     pub line: usize,
+    /// Failed uploads not reported yet: kept here so an update restart doesn't lose them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Failing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Failing {
+    pub failed: u32,
+    pub since: f64,
 }
 
 /// A single event larger than this still goes alone.
@@ -94,7 +103,7 @@ pub fn next_batch(dir: &Path, from: &State, max: usize) -> Option<Batch> {
         }
         size = grown;
         lines.push(line.to_string());
-        end = State { last_hash: Some(hash.clone()), file: Some(file.to_string()), line: n };
+        end = State { last_hash: Some(hash.clone()), file: Some(file.to_string()), line: n, failing: None };
         last = Some(hash);
         lines.len() < max
     });
@@ -111,7 +120,7 @@ pub fn locate_next(dir: &Path, hash: &str) -> Option<State> {
     let mut found = None;
     scan(dir, &State::default(), |line, file, n| {
         if line.contains(hash) && links(line).is_some_and(|(prev, _)| prev == hash) {
-            found = Some(State { last_hash: Some(hash.to_string()), file: Some(file.to_string()), line: n - 1 });
+            found = Some(State { last_hash: Some(hash.to_string()), file: Some(file.to_string()), line: n - 1, failing: None });
         }
         true
     });
@@ -153,7 +162,7 @@ pub fn locate(dir: &Path, hash: &str) -> Option<State> {
         if line.contains(hash)
             && serde_json::from_str::<Value>(line).ok().is_some_and(|v| v["hash"].as_str() == Some(hash))
         {
-            found = Some(State { last_hash: Some(hash.to_string()), file: Some(file.to_string()), line: n });
+            found = Some(State { last_hash: Some(hash.to_string()), file: Some(file.to_string()), line: n, failing: None });
             return false;
         }
         true
@@ -166,7 +175,7 @@ pub fn end(dir: &Path) -> State {
     let mut end = State::default();
     scan(dir, &State::default(), |line, file, n| {
         if let Some((_, hash)) = links(line) {
-            end = State { last_hash: Some(hash), file: Some(file.to_string()), line: n };
+            end = State { last_hash: Some(hash), file: Some(file.to_string()), line: n, failing: None };
         }
         true
     });
@@ -243,7 +252,7 @@ mod tests {
         let at = locate(&dir, &ev[2].hash).unwrap();
         assert_eq!(
             at,
-            State { last_hash: Some(ev[2].hash.clone()), file: Some("events-2026-11-17.jsonl".into()), line: 3 }
+            State { last_hash: Some(ev[2].hash.clone()), file: Some("events-2026-11-17.jsonl".into()), line: 3, failing: None }
         );
         let rest = next_batch(&dir, &at, 100).unwrap();
         assert_eq!(rest.lines.len(), 4);
@@ -343,7 +352,7 @@ mod tests {
         let all: Vec<Event> = ev.iter().cloned().chain([again.clone()]).collect();
         write_logs(&dir, &all, &[("2026-11-18", 3), ("2026-11-19", 2)]);
         let at = locate_next(&dir, &ev[1].hash).unwrap();
-        assert_eq!(at, State { last_hash: Some(ev[1].hash.clone()), file: Some("events-2026-11-19.jsonl".into()), line: 1 });
+        assert_eq!(at, State { last_hash: Some(ev[1].hash.clone()), file: Some("events-2026-11-19.jsonl".into()), line: 1, failing: None });
         assert_eq!(hashes(&next_batch(&dir, &at, 100).unwrap()), [again.hash.clone()]);
         let first = locate_next(&dir, GENESIS).unwrap();
         assert_eq!((first.file.as_deref(), first.line), (Some("events-2026-11-18.jsonl"), 0));
@@ -367,9 +376,20 @@ mod tests {
     fn state_roundtrip() {
         let dir = tmp("state");
         assert_eq!(State::load(&dir), State::default());
-        let s = State { last_hash: Some("ab".into()), file: Some("events-x.jsonl".into()), line: 9 };
+        let s = State { last_hash: Some("ab".into()), file: Some("events-x.jsonl".into()), line: 9, failing: None };
         s.save(&dir).unwrap();
         assert_eq!(State::load(&dir), s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_files_from_before_failures_were_kept_still_load() {
+        let dir = tmp("old-state");
+        fs::write(state_path(&dir), r#"{"last_hash":"ab","file":"events-x.jsonl","line":9}"#).unwrap();
+        let s = State::load(&dir);
+        assert_eq!((s.last_hash.as_deref(), s.line, s.failing.clone()), (Some("ab"), 9, None));
+        s.save(&dir).unwrap();
+        assert!(!fs::read_to_string(state_path(&dir)).unwrap().contains("failing"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

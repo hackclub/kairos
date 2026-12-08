@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use kairos_core::account::{self, Account};
 use kairos_core::event::{Event, Kind};
-use kairos_core::upload::{self, State};
+use kairos_core::upload::{self, Failing, State};
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -75,12 +75,33 @@ fn post(client: &Client, acct: &Account, body: String) -> Result<Reply, Fail> {
     }
 }
 
+fn fail(dir: &Path, at: f64) -> Failing {
+    let mut state = State::load(dir);
+    let f = state.failing.get_or_insert(Failing { failed: 0, since: at });
+    f.failed += 1;
+    let f = f.clone();
+    if let Err(e) = state.save(dir) {
+        diag!("kairosd: could not keep the upload failure count: {e}");
+    }
+    f
+}
+
+fn settle(dir: &Path) -> Option<Failing> {
+    let mut state = State::load(dir);
+    let f = state.failing.take()?;
+    if let Err(e) = state.save(dir) {
+        diag!("kairosd: could not clear the upload failure count: {e}");
+    }
+    Some(f)
+}
+
 /// How many events went up, and the receipt for the last batch that held more than receipts.
 fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usize, Option<String>), Fail> {
     let mut state = State::load(dir);
     let (mut sent, mut kept) = (0, None);
     let mut stuck = false;
-    let save = |s: &State| s.save(dir).map_err(|e| Fail::Retry(format!("saving upload.json: {e}")));
+    let failing = state.failing.clone();
+    let save = |s: &State| State { failing: failing.clone(), ..s.clone() }.save(dir).map_err(|e| Fail::Retry(format!("saving upload.json: {e}")));
     loop {
         upload::flush(dir);
         let Some(batch) = upload::next_batch(dir, &state, max) else {
@@ -132,14 +153,11 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
         let mut backoff = EVERY;
         let mut halted: Option<Account> = None;
         let mut receipted: Option<Instant> = None;
-        let mut failing: Option<(u32, f64)> = None;
-        let note_failure = |status: &Shared, failing: &mut Option<(u32, f64)>, e: String| {
-            let f = failing.get_or_insert((0, now()));
-            f.0 += 1;
-            let (n, since) = *f;
+        let note_failure = |status: &Shared, e: String| {
+            let Failing { failed, since } = fail(&dir, now());
             status::set(status, |s| {
                 s.upload_error = Some(e);
-                s.upload_failures = n;
+                s.upload_failures = failed;
                 s.upload_failing_since = Some(since);
             });
         };
@@ -162,7 +180,7 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
             match result {
                 Ok((n, token)) => {
                     backoff = EVERY;
-                    if let Some((failed, since)) = failing.take() {
+                    if let Some(Failing { failed, since }) = settle(&dir) {
                         let _ = tx.send(Msg::Event(Event::new(now(), None, Kind::Uploads { failed, since })));
                     }
                     if let Some(token) = token.filter(|_| receipted.is_none_or(|t| t.elapsed() >= RECEIPT_EVERY)) {
@@ -182,18 +200,18 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
                 }
                 Err(Fail::Retry(e) | Fail::Down(e)) => {
                     diag!("kairosd: upload failed: {e}, retrying in {}s", backoff.as_secs());
-                    note_failure(&status, &mut failing, e);
+                    note_failure(&status, e);
                     wait = backoff;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
                 Err(Fail::Refused(e)) => {
                     diag!("kairosd: upload refused: {e}, trying again in {}s", REFUSED_EVERY.as_secs());
-                    note_failure(&status, &mut failing, e);
+                    note_failure(&status, e);
                     wait = REFUSED_EVERY;
                 }
                 Err(Fail::Rejected) => {
                     diag!("kairosd: upload stopped: the server rejected the token");
-                    note_failure(&status, &mut failing, REJECTED.into());
+                    note_failure(&status, REJECTED.into());
                     status::set(&status, |s| s.token_rejected = true);
                     halted = Some(acct);
                 }
@@ -388,11 +406,32 @@ mod tests {
     }
 
     #[test]
+    fn failures_survive_a_restart_and_a_sync_and_are_settled_once() {
+        let dir = tmp("failing");
+        let ev = chain(3);
+        write_log(&dir, "2026-11-19", &ev);
+        assert_eq!(fail(&dir, 500.0), Failing { failed: 1, since: 500.0 });
+        assert_eq!(fail(&dir, 900.0), Failing { failed: 2, since: 500.0 });
+
+        let srv = Arc::new(Mutex::new(Srv::default()));
+        assert_eq!(sync(&dir, &account(&stub(srv)), &Client::new(), 100).unwrap().0, 3);
+        let st = State::load(&dir);
+        assert_eq!(st.last_hash.as_deref(), Some(ev[2].hash.as_str()));
+        assert_eq!(st.failing, Some(Failing { failed: 2, since: 500.0 }));
+
+        assert_eq!(settle(&dir), Some(Failing { failed: 2, since: 500.0 }));
+        assert_eq!(settle(&dir), None);
+        assert_eq!(State::load(&dir).last_hash.as_deref(), Some(ev[2].hash.as_str()));
+        assert_eq!(fail(&dir, 1200.0), Failing { failed: 1, since: 1200.0 });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn null_server_hash_restarts_from_first_local_event() {
         let dir = tmp("null");
         let ev = chain(5);
         write_log(&dir, "2026-11-19", &ev);
-        State { last_hash: Some(ev[2].hash.clone()), file: Some("events-2026-11-19.jsonl".into()), line: 3 }
+        State { last_hash: Some(ev[2].hash.clone()), file: Some("events-2026-11-19.jsonl".into()), line: 3, failing: None }
             .save(&dir)
             .unwrap();
         let srv = Arc::new(Mutex::new(Srv { force: Some(None), ..Srv::default() }));

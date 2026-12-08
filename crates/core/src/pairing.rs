@@ -352,7 +352,7 @@ mod tests {
         }
         let file = "events-2026-11-19.jsonl";
         fs::write(dir.join(file), text).unwrap();
-        let at = |n: usize| State { last_hash: Some(hashes[n - 1].clone()), file: Some(file.into()), line: n };
+        let at = |n: usize| State { last_hash: Some(hashes[n - 1].clone()), file: Some(file.into()), line: n, failing: None };
         at(3).save(&dir).unwrap();
         (dir, at(3), at(5))
     }
