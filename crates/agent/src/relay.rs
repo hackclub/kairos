@@ -19,6 +19,7 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 
 use crate::diag::diag;
+use crate::http::Fresh;
 
 const MAX_REQUESTS: usize = 10_000;
 const MAX_BYTES: u64 = 16 << 20;
@@ -178,7 +179,7 @@ impl Spool {
 enum Outcome {
     Sent,
     Refused(String),
-    Later { why: String, after: Option<Duration> },
+    Later { why: String, after: Option<Duration>, down: bool },
 }
 
 fn text_header(value: &Option<String>) -> Option<HeaderValue> {
@@ -212,13 +213,16 @@ fn send(client: &Client, to: &Upstream, entry: &Entry) -> Outcome {
             let status = res.status();
             let after = res.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()).map(Duration::from_secs);
             if status.is_server_error() || status == 429 || status == 408 {
-                Outcome::Later { why: format!("answered {status}"), after }
+                Outcome::Later { why: format!("answered {status}"), after, down: false }
             } else {
                 Outcome::Refused(format!("answered {status}"))
             }
         }
         Err(e) if e.is_builder() => Outcome::Refused("the saved api url can't be used".into()),
-        Err(e) => Outcome::Later { why: e.without_url().to_string(), after: None },
+        Err(e) => {
+            let down = e.is_connect() || e.is_timeout();
+            Outcome::Later { why: e.without_url().to_string(), after: None, down }
+        }
     }
 }
 
@@ -231,7 +235,7 @@ struct Told {
 struct Worker {
     data: PathBuf,
     spool: Arc<Spool>,
-    client: Client,
+    client: Fresh,
     timing: Timing,
     failures: u32,
     told: Told,
@@ -262,7 +266,7 @@ impl Worker {
             let Some((seq, entry)) = self.spool.front() else {
                 return Next::Idle;
             };
-            match send(&self.client, &to, &entry) {
+            match send(self.client.get(), &to, &entry) {
                 Outcome::Sent => {
                     if self.told.failing || self.told.refused.is_some() {
                         diag!("kairosd: editor heartbeats are reaching {} again", to.host());
@@ -277,7 +281,10 @@ impl Worker {
                     }
                     self.spool.done(seq);
                 }
-                Outcome::Later { why, after } => {
+                Outcome::Later { why, after, down } => {
+                    if down {
+                        self.client.mark();
+                    }
                     if !self.told.failing {
                         diag!("kairosd: editor heartbeats are not reaching {} ({why}), trying again later", to.host());
                         self.told.failing = true;
@@ -329,12 +336,14 @@ pub fn spawn(data: PathBuf) -> Relay {
 fn start(data: PathBuf, timing: Timing, max_requests: usize, max_bytes: u64) -> Relay {
     let spool = Arc::new(Spool::open(wakatime::relay_dir(&data), max_requests, max_bytes));
     let (wake, woken) = mpsc::sync_channel(1);
-    let client = Client::builder()
-        .timeout(timing.timeout)
-        .connect_timeout(timing.timeout.min(Duration::from_secs(10)))
-        .redirect(Policy::none())
-        .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
-        .build();
+    let client = Fresh::new(move || {
+        Client::builder()
+            .timeout(timing.timeout)
+            .connect_timeout(timing.timeout.min(Duration::from_secs(10)))
+            .redirect(Policy::none())
+            .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
+            .build()
+    });
     match client {
         Ok(client) => {
             let worker = Worker { data: data.clone(), spool: spool.clone(), client, timing, failures: 0, told: Told::default() };

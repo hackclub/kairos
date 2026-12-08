@@ -25,5 +25,5 @@ sha2 = "=0.11.1"
 semver = "=1.0.28"
 base64 = "=0.22.1"
 getrandom = "=0.3.4"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "blocking"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "system-proxy", "json", "blocking"], optional = true }
 flate2 = { version = "=1.1.11", optional = true }

@@ -17,6 +17,7 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 
 use crate::diag::diag;
+use crate::http::{self, Fresh};
 use crate::now;
 
 const FIRST: Duration = Duration::from_secs(20);
@@ -29,6 +30,7 @@ static FILE_LOCK: Mutex<()> = Mutex::new(());
 
 enum Fail {
     Retry(String),
+    Down(String),
     Rejected,
 }
 
@@ -93,7 +95,7 @@ fn store(dir: &Path, on: bool) {
 }
 
 fn answer(req: RequestBuilder) -> Result<bool, Fail> {
-    let res = req.send().map_err(|e| Fail::Retry(e.to_string()))?;
+    let res = req.send().map_err(|e| if e.is_connect() || e.is_timeout() { Fail::Down(e.to_string()) } else { Fail::Retry(e.to_string()) })?;
     match res.status() {
         StatusCode::OK => {
             let v: Value = res.json().map_err(|e| Fail::Retry(format!("unreadable answer: {e}")))?;
@@ -134,7 +136,7 @@ pub fn init(dir: &Path) {
 
 pub fn spawn(dir: PathBuf) {
     thread::spawn(move || {
-        let client = match Client::builder().timeout(Duration::from_secs(30)).user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION"))).build() {
+        let mut client = match Fresh::new(http::client) {
             Ok(c) => c,
             Err(e) => return diag!("kairosd: prompt labels disabled: {e}"),
         };
@@ -152,7 +154,7 @@ pub fn spawn(dir: PathBuf) {
             if halted.as_ref() == Some(&acct) {
                 continue;
             }
-            if !round(&dir, &acct, &client, &mut told) {
+            if !round(&dir, &acct, &mut client, &mut told) {
                 halted = Some(acct);
             }
         }
@@ -160,13 +162,17 @@ pub fn spawn(dir: PathBuf) {
 }
 
 /// One sync. False when the server rejected the token: it isn't tried again until the account changes.
-fn round(dir: &Path, acct: &Account, client: &Client, told: &mut Option<String>) -> bool {
-    match sync(dir, acct, client, now()) {
+fn round(dir: &Path, acct: &Account, client: &mut Fresh, told: &mut Option<String>) -> bool {
+    let result = sync(dir, acct, client.get(), now());
+    if matches!(result, Err(Fail::Down(_))) {
+        client.mark();
+    }
+    match result {
         Ok(on) => {
             set(dir, on);
             *told = None;
         }
-        Err(Fail::Retry(e)) => {
+        Err(Fail::Retry(e) | Fail::Down(e)) => {
             if told.as_ref() != Some(&e) {
                 diag!("kairosd: prompt labels failed: {e}, trying again in {}s", EVERY.as_secs());
             }
@@ -293,7 +299,7 @@ mod tests {
         store(&dir, true);
         log.append(prompt(100.0, "continue")).unwrap();
         let removed = acct(stub_with(401, false, Arc::new(Mutex::new(Vec::new()))));
-        assert!(!round(&dir, &removed, &Client::new(), &mut None));
+        assert!(!round(&dir, &removed, &mut Fresh::new(|| Client::builder().build()).unwrap(), &mut None));
         assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
     }
 

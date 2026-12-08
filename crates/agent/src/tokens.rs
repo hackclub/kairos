@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 
 use crate::diag::diag;
 use crate::exclusions::Excluded;
+use crate::http::{self, Fresh};
 use crate::logs::{cached_project, Lookups};
 use crate::now;
 
@@ -34,6 +35,7 @@ const FILE: &str = "tokens.json";
 #[derive(Debug)]
 enum Fail {
     Retry(String),
+    Down(String),
     Rejected,
 }
 
@@ -301,7 +303,7 @@ impl Tokens {
 }
 
 fn answer(req: RequestBuilder) -> Result<bool, Fail> {
-    let res = req.send().map_err(|e| Fail::Retry(e.to_string()))?;
+    let res = req.send().map_err(|e| if e.is_connect() || e.is_timeout() { Fail::Down(e.to_string()) } else { Fail::Retry(e.to_string()) })?;
     match res.status() {
         StatusCode::OK => {
             let v: Value = res.json().map_err(|e| Fail::Retry(format!("unreadable answer: {e}")))?;
@@ -315,7 +317,7 @@ fn answer(req: RequestBuilder) -> Result<bool, Fail> {
 /// Counts the harnesses logged for each reply, sent by the hour to the server while the person has token stats on.
 pub fn spawn(dir: PathBuf, excluded: Arc<Excluded>) {
     thread::spawn(move || {
-        let client = match Client::builder().timeout(Duration::from_secs(30)).user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION"))).build() {
+        let mut client = match Fresh::new(http::client) {
             Ok(c) => c,
             Err(e) => return diag!("kairosd: token stats disabled: {e}"),
         };
@@ -330,9 +332,13 @@ pub fn spawn(dir: PathBuf, excluded: Arc<Excluded>) {
             if halted.as_ref() == Some(&acct) {
                 continue;
             }
-            match state.tick(&acct, &client, now()) {
+            let result = state.tick(&acct, client.get(), now());
+            if matches!(result, Err(Fail::Down(_))) {
+                client.mark();
+            }
+            match result {
                 Ok(()) => told = None,
-                Err(Fail::Retry(e)) => {
+                Err(Fail::Retry(e) | Fail::Down(e)) => {
                     if told.as_ref() != Some(&e) {
                         diag!("kairosd: token stats failed: {e}, trying again in {}s", EVERY.as_secs());
                     }
@@ -701,7 +707,7 @@ mod tests {
         let dead = TcpListener::bind("127.0.0.1:0").unwrap();
         let gone = format!("http://{}", dead.local_addr().unwrap());
         drop(dead);
-        assert!(matches!(t.tick(&account(&gone), &Client::new(), NOW), Err(Fail::Retry(_))));
+        assert!(matches!(t.tick(&account(&gone), &Client::new(), NOW), Err(Fail::Down(_))));
         assert!(t.readers.is_none(), "nothing is read until the server says yes");
         let _ = fs::remove_dir_all(&dir);
     }

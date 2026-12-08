@@ -13,6 +13,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 use crate::diag::diag;
+use crate::http::{self, Fresh};
 use crate::status::{self, Shared};
 use crate::{now, Msg};
 
@@ -27,6 +28,8 @@ const REJECTED: &str = "the server rejected the token, run kairos login again";
 #[derive(Debug)]
 enum Fail {
     Retry(String),
+    /// Couldn't connect or timed out, to the server or to the proxy in between.
+    Down(String),
     /// The server won't take this batch as it is. Tried again now and then: a clock that ran ahead catches up, a
     /// proxy that answered for the server goes away.
     Refused(String),
@@ -56,7 +59,7 @@ fn post(client: &Client, acct: &Account, body: String) -> Result<Reply, Fail> {
         .header("kairos-clock", format!("{:.3}", now()))
         .body(body)
         .send()
-        .map_err(|e| Fail::Retry(e.to_string()))?;
+        .map_err(|e| if e.is_connect() || e.is_timeout() { Fail::Down(e.to_string()) } else { Fail::Retry(e.to_string()) })?;
     let status = res.status();
     match status {
         StatusCode::OK => Ok(Reply::Accepted(receipt(&res))),
@@ -121,11 +124,7 @@ fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usiz
 
 pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
     thread::spawn(move || {
-        let client = match Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
-            .build()
-        {
+        let mut client = match Fresh::new(http::client) {
             Ok(c) => c,
             Err(e) => return diag!("kairosd: upload disabled: {e}"),
         };
@@ -156,7 +155,11 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
             if halted.as_ref() == Some(&acct) {
                 continue;
             }
-            match sync(&dir, &acct, &client, BATCH) {
+            let result = sync(&dir, &acct, client.get(), BATCH);
+            if matches!(result, Err(Fail::Down(_))) {
+                client.mark();
+            }
+            match result {
                 Ok((n, token)) => {
                     backoff = EVERY;
                     if let Some((failed, since)) = failing.take() {
@@ -177,7 +180,7 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
                         s.token_rejected = false;
                     });
                 }
-                Err(Fail::Retry(e)) => {
+                Err(Fail::Retry(e) | Fail::Down(e)) => {
                     diag!("kairosd: upload failed: {e}, retrying in {}s", backoff.as_secs());
                     note_failure(&status, &mut failing, e);
                     wait = backoff;
@@ -477,7 +480,7 @@ mod tests {
         let dead = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", dead.local_addr().unwrap());
         drop(dead);
-        assert!(matches!(sync(&dir, &account(&url), &Client::new(), 100), Err(Fail::Retry(_))));
+        assert!(matches!(sync(&dir, &account(&url), &Client::new(), 100), Err(Fail::Down(_))));
         let _ = fs::remove_dir_all(&dir);
     }
 }

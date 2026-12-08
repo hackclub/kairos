@@ -8,6 +8,7 @@ mod diag;
 mod exclusions;
 mod focus;
 mod git;
+mod http;
 #[cfg(unix)]
 mod ingest;
 mod instance;
