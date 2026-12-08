@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use walkdir::WalkDir;
 
+use super::tail::now;
 use super::{string_words, uri_path, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind};
 use crate::parse::timestamp;
@@ -502,6 +503,11 @@ pub struct Codex {
     // The newest line read from each thread. Codex writes a thread's lines out again (unarchiving moves the rollout back
     // with a new time, migrating an old one rewrites it, a compressed one is put back), and those must not be reported twice.
     read: HashMap<String, f64>,
+    // A thread that isn't in `read` was there before the first listing or aged out of it, so its lines up to here were
+    // never this reader's to report.
+    floor: f64,
+    listed: bool,
+    roots: Vec<PathBuf>,
     archived: Vec<PathBuf>,
 }
 
@@ -511,14 +517,23 @@ const READ_KEPT: f64 = 365.0 * 86400.0;
 impl Codex {
     pub fn new(roots: Vec<PathBuf>) -> Codex {
         let archived = roots.iter().filter_map(|r| Some(r.parent()?.join("archived_sessions"))).collect();
-        Codex { tail: Tail::new(roots, "jsonl", |_| false), turns: HashMap::new(), read: HashMap::new(), archived }
+        let tail = Tail::new(roots.clone(), "jsonl", |_| false);
+        Codex { tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived }
+    }
+
+    fn seed(&mut self, files: impl IntoIterator<Item = PathBuf>, at: f64) {
+        for path in files {
+            if let Some(thread) = thread_of(&path) {
+                self.read.entry(thread.to_string()).or_insert(at);
+            }
+        }
     }
 }
 
-// rollout-<time>-<thread>.jsonl, or rollout-<time>-<thread>_<rollout>.jsonl for a reverted thread.
+// rollout-<time>-<thread>.jsonl (.zst once compressed), or rollout-<time>-<thread>_<rollout>.jsonl for a reverted thread.
 fn thread_of(path: &Path) -> Option<&str> {
     let ids = path.file_stem()?.to_str()?.strip_prefix("rollout-")?.get(20..)?;
-    Some(ids.split_once('_').map_or(ids, |(thread, _)| thread))
+    ids.split(['_', '.']).next()
 }
 
 impl Source for Codex {
@@ -532,6 +547,14 @@ impl Source for Codex {
 
     fn poll(&mut self) -> Vec<Found> {
         let mut out = Vec::new();
+        if !self.listed {
+            self.listed = true;
+            // The first listing skips every rollout there, so what they hold is never read, and must stay unread if one is rewritten.
+            let all = self.roots.iter().chain(&self.archived).flat_map(|d| WalkDir::new(d).into_iter().filter_map(Result::ok));
+            let files: Vec<PathBuf> = all.filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect();
+            self.seed(files, now());
+        }
+        let floor = self.floor;
         let (turns, read) = (&mut self.turns, &mut self.read);
         // A rollout read from its start still sets up its turn from the lines already read, but reports only what's newer.
         let mut cuts: HashMap<PathBuf, Option<f64>> = HashMap::new();
@@ -542,7 +565,11 @@ impl Source for Codex {
             if !t.known {
                 t.head(path);
             }
-            let cut = if from_start { *cuts.entry(path.to_path_buf()).or_insert_with(|| read.get(&t.session).copied()) } else { None };
+            let cut = if from_start {
+                *cuts.entry(path.to_path_buf()).or_insert_with(|| Some(read.get(&t.session).copied().unwrap_or(floor)))
+            } else {
+                None
+            };
             let before = out.len();
             feed(t, &e, &mut out);
             if cut.is_some_and(|c| ts <= c) {
@@ -553,7 +580,9 @@ impl Source for Codex {
                 *r = r.max(ts);
             }
         });
-        let newest = self.read.values().copied().fold(f64::MIN, f64::max);
+        // Never past now: a clock that once ran ahead would raise the floor over every thread started after it's set right.
+        let newest = self.read.values().copied().fold(f64::MIN, f64::max).min(now());
+        self.floor = self.floor.max(newest - READ_KEPT);
         self.read.retain(|_, ts| *ts > newest - READ_KEPT);
         self.turns.retain(|p, _| p.exists());
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
@@ -563,6 +592,7 @@ impl Source for Codex {
     fn state(&self) -> Value {
         let mut state = self.tail.state();
         state["read"] = json!(self.read);
+        state["floor"] = json!(self.floor);
         let open: Map<String, Value> =
             self.turns.iter().filter(|(_, t)| t.open).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
         state["turns"] = Value::Object(open);
@@ -576,20 +606,22 @@ impl Source for Codex {
             let turn = Turn::load(&path, t);
             self.turns.insert(path, turn);
         }
+        let since = state.get("since").and_then(Value::as_f64);
+        self.listed = since.is_some();
         if let Some(read) = state.get("read").and_then(Value::as_object) {
             self.read.extend(read.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))));
+        }
+        if let Some(floor) = state.get("floor").and_then(Value::as_f64) {
+            self.floor = floor;
             return;
         }
-        // Saved before threads were kept: what the rollouts held at the last poll was read, and so was every archived one.
-        // A little before it, for lines Codex was still writing out then.
-        let Some(since) = state.get("since").and_then(Value::as_f64) else { return };
+        // Saved before threads were kept, or before unknown ones were cut: what the rollouts held at the last poll was
+        // read, and so was every archived one. A little before it, for lines Codex was still writing out then.
+        let Some(since) = since else { return };
         let saved = state.get("files").and_then(Value::as_object).into_iter().flat_map(|f| f.keys()).map(PathBuf::from);
         let archived = self.archived.iter().flat_map(|d| WalkDir::new(d).into_iter().filter_map(Result::ok).map(|e| e.into_path()));
-        for path in saved.chain(archived) {
-            if let Some(thread) = thread_of(&path) {
-                self.read.insert(thread.to_string(), since - 10.0);
-            }
-        }
+        let known: Vec<PathBuf> = saved.chain(archived).collect();
+        self.seed(known, since - 10.0);
     }
 }
 
@@ -824,6 +856,105 @@ mod tests {
         assert!(src.poll().is_empty());
         std::fs::write(&f, first_turn() + &second_turn("05")).unwrap();
         assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn later(text: &str) -> String {
+        text.replace("2026-11-19", "2999-01-01")
+    }
+
+    fn touched(path: &Path) {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+    }
+
+    #[test]
+    fn a_thread_there_before_the_first_listing_is_not_reported_when_rewritten() {
+        let dir = rollouts("preinstall");
+        let f = dir.join(ROLLOUT);
+        std::fs::write(&f, first_turn()).unwrap();
+        std::fs::write(dir.join(ARCHIVED).with_file_name("rollout-2026-11-19T09-59-59-s2.jsonl"), first_turn().replace("\"s1\"", "\"s2\"")).unwrap();
+        let mut src = Codex::new(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        let shorter = first_turn().replace(&format!("{SAY}\n"), "");
+        std::fs::write(&f, &shorter).unwrap();
+        assert!(src.poll().is_empty(), "rewritten shorter");
+        std::fs::write(&f, shorter.clone() + &later(&second_turn("05"))).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"], "a line appended after the first listing");
+
+        let archived = dir.join("archived_sessions/rollout-2026-11-19T09-59-59-s2.jsonl");
+        let back = dir.join("sessions/2026/11/19/rollout-2026-11-19T09-59-59-s2.jsonl");
+        std::fs::rename(&archived, &back).unwrap();
+        touched(&back);
+        assert!(src.poll().is_empty(), "moved out of the archive");
+        let resumed = first_turn().replace("\"s1\"", "\"s2\"") + &later(&second_turn("05"));
+        std::fs::write(&back, resumed).unwrap();
+        touched(&back);
+        let out = src.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start"], "only the lines written after the first listing");
+        assert!(out[0].ts > ts_of(USER) + 1e9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_thread_created_after_the_first_listing_is_read_in_full() {
+        let dir = rollouts("created");
+        let mut src = Codex::new(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        std::fs::write(dir.join(ROLLOUT), later(&first_turn())).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start", "reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_thread_that_aged_out_of_read_is_not_reported_when_rewritten() {
+        let dir = rollouts("aged");
+        let f = dir.join(ROLLOUT);
+        let earlier = |text: &str| text.replace("2026-11-19", "2024-11-19");
+        std::fs::write(&f, earlier(&first_turn())).unwrap();
+        let len = std::fs::metadata(&f).unwrap().len();
+        let since = ts_of(r#"{"timestamp":"2026-11-19T10:02:00Z"}"#);
+        let mut src = Codex::new(vec![dir.join("sessions")]);
+        let saved = json!({ "since": since, "files": { f.to_string_lossy().to_string(): len }, "floor": 0.0,
+            "read": { "s1": ts_of(&earlier(USER)), "recent": ts_of(USER) } });
+        src.restore(&saved);
+        assert!(src.poll().is_empty());
+        assert!(!src.read.contains_key("s1"));
+        let shorter = earlier(&first_turn()).replace(&format!("{SAY}\n"), "");
+        std::fs::write(&f, &shorter).unwrap();
+        assert!(src.poll().is_empty());
+        std::fs::write(&f, shorter + &later(&second_turn("05"))).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+        let mut again = Codex::new(vec![dir.join("sessions")]);
+        again.restore(&src.state());
+        assert_eq!(again.floor, src.floor);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clock_that_ran_ahead_once_cuts_no_thread_started_after() {
+        let dir = rollouts("ahead");
+        let mut src = Codex::new(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        std::fs::write(dir.join(ROLLOUT), later(&first_turn())).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start", "reply_done"]);
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let s2 = first_turn().replace("\"s1\"", "\"s2\"").replace("2026-11-19", &today);
+        std::fs::write(dir.join(ROLLOUT.replace("-s1.", "-s2.")), s2).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start", "reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_saved_before_unknown_threads_were_cut_still_loads() {
+        let dir = rollouts("saved");
+        let f = dir.join(ROLLOUT);
+        std::fs::write(&f, first_turn()).unwrap();
+        let len = std::fs::metadata(&f).unwrap().len();
+        let since = ts_of(r#"{"timestamp":"2026-11-19T10:02:00Z"}"#);
+        let mut src = Codex::new(vec![dir.join("sessions")]);
+        src.restore(&json!({ "since": since, "files": { f.to_string_lossy().to_string(): len }, "read": {} }));
+        std::fs::write(&f, first_turn().replace(&format!("{SAY}\n"), "")).unwrap();
+        assert!(src.poll().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
