@@ -95,11 +95,12 @@ const T3_PROJECTS_FOR: Duration = Duration::from_secs(20);
 fn t3_projects() -> Vec<(String, PathBuf)> {
     static READ: Mutex<Option<(Instant, Vec<(String, PathBuf)>)>> = Mutex::new(None);
     let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
-    match &*read {
+    match &mut *read {
         Some((at, projects)) if at.elapsed() < T3_PROJECTS_FOR => projects.clone(),
-        _ => {
-            let projects = t3code::projects(&t3code::default_dbs());
-            *read = Some((Instant::now(), projects.clone()));
+        last => {
+            // While T3 Code has its store locked, the last list read still holds.
+            let projects = t3code::try_projects(&t3code::default_dbs()).or_else(|| last.take().map(|(_, p)| p)).unwrap_or_default();
+            *last = Some((Instant::now(), projects.clone()));
             projects
         }
     }

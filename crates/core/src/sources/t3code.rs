@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 // T3 Code runs Claude Code through the SDK, so the transcript shows one kind of prompt whether a person typed it in the
 // app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's own store says which:
@@ -11,25 +12,42 @@ use rusqlite::{Connection, OpenFlags};
 // user message is a turn item stamped when it was sent, before Claude Code writes it down.
 
 // $T3CODE_HOME, else ~/.t3 on every system (apps/desktop DesktopStatePaths, apps/server config.ts).
-pub fn default_dbs() -> Vec<PathBuf> {
+pub(crate) fn homes() -> Vec<PathBuf> {
     let mut homes: Vec<PathBuf> = std::env::var_os("T3CODE_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).into_iter().collect();
     homes.extend(dirs::home_dir().map(|h| h.join(".t3")));
-    homes.into_iter().map(|h| h.join("userdata").join("statev2.sqlite")).collect()
+    distinct(homes)
+}
+
+// $T3CODE_HOME can be ~/.t3 spelled another way.
+fn distinct(mut homes: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    homes.retain(|h| seen.insert(fs::canonicalize(h).unwrap_or_else(|_| h.clone())));
+    homes
+}
+
+pub fn default_dbs() -> Vec<PathBuf> {
+    homes().into_iter().map(|h| h.join("userdata").join("statev2.sqlite")).collect()
 }
 
 // The app's projects, as (title, folder). Since 0.1.10 the window is titled after the open thread and its project.
-pub fn projects(dbs: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    let read = |db: &PathBuf| -> Option<Vec<(String, PathBuf)>> {
-        if !db.exists() {
-            return None;
-        }
-        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-        conn.busy_timeout(Duration::from_millis(250)).ok()?;
-        let mut stmt = conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL").ok()?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?)))).ok()?;
-        rows.collect::<Result<_, _>>().ok()
+// `None` when a store is there but can't be read, so a list read before stays.
+pub fn try_projects(dbs: &[PathBuf]) -> Option<Vec<(String, PathBuf)>> {
+    let read = |db: &PathBuf| -> rusqlite::Result<Vec<(String, PathBuf)>> {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(Duration::from_millis(250))?;
+        let mut stmt = match conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL") {
+            // Older stores have no archived_at.
+            Err(e) if e.to_string().contains("archived_at") => conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL")?,
+            stmt => stmt?,
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?;
+        rows.collect()
     };
-    dbs.iter().filter_map(read).flatten().collect()
+    let mut all = Vec::new();
+    for db in dbs.iter().filter(|db| db.exists()) {
+        all.extend(read(db).ok()?);
+    }
+    Some(all)
 }
 
 /// The folder of the project a T3 Code window title names: `project / thread`, or `thread - project` (after a status
@@ -83,45 +101,52 @@ impl T3Code {
         T3Code { dbs, unknown: HashSet::new() }
     }
 
-    /// Whether the prompt Claude Code got at `ts` in `session` is one a person typed in the T3 Code app. `after` is the
+    /// Whether the prompt an agent got at `ts` in `session` is one a person typed in the T3 Code app. `after` is the
     /// prompt before it in the session. `None` when T3 Code's store does not say: no store, a layout this does not
-    /// know, or a session it never heard of.
+    /// know, a session it never heard of, or a store it has locked.
     pub fn typed(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
         if self.unknown.contains(session) {
             return None;
         }
         let fresh = SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| now.as_secs_f64() - ts < FRESH_SECS);
+        let mut locked = false;
         for attempt in 0..TRIES {
-            if let Some(items) = self.dbs.iter().find_map(|db| items(db, session)) {
-                return verdict(&items, after, ts);
+            locked = false;
+            for db in &self.dbs {
+                match items(db, session) {
+                    Ok(Some(items)) => return verdict(&items, after, ts),
+                    Ok(None) => {}
+                    Err(e) => locked |= matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)),
+                }
             }
             if !fresh || attempt + 1 == TRIES || !self.dbs.iter().any(|db| db.exists()) {
                 break;
             }
             thread::sleep(WAIT);
         }
-        self.unknown.insert(session.to_string());
+        // A store T3 Code had locked may know the session next time.
+        if !locked {
+            self.unknown.insert(session.to_string());
+        }
         None
     }
 }
 
-// The user messages T3 Code sent into the Claude Code session `session`, oldest first. `None` when it has no such session.
-fn items(db: &Path, session: &str) -> Option<Vec<Item>> {
+// The user messages T3 Code sent into the provider session `session`, oldest first. `None` when it has no such session.
+fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
     if !db.exists() {
-        return None;
+        return Ok(None);
     }
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-    conn.busy_timeout(Duration::from_millis(250)).ok()?;
-    let mut stmt = conn.prepare(ITEMS).ok()?;
-    let rows = stmt
-        .query_map([session], |r| {
-            Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
-        })
-        .ok()?;
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(Duration::from_millis(250))?;
+    let mut stmt = conn.prepare(ITEMS)?;
+    let rows = stmt.query_map([session], |r| {
+        Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+    })?;
     let mut known = false;
     let mut out = Vec::new();
     for row in rows {
-        let (at, by, source, other) = row.ok()?;
+        let (at, by, source, other) = row?;
         known = true;
         // A provider thread with no user message yet comes back as one row of nulls.
         let Some(at) = at else { continue };
@@ -132,7 +157,7 @@ fn items(db: &Path, session: &str) -> Option<Vec<Item>> {
         out.push(Item { at, typed });
     }
     out.sort_by(|a, b| a.at.total_cmp(&b.at));
-    known.then_some(out)
+    Ok(known.then_some(out))
 }
 
 // The message behind a prompt was sent before `ts` and after the prompt before it, unless it waited in the queue behind
@@ -219,7 +244,7 @@ pub(crate) mod tests {
         s.conn.execute_batch("CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT);
             INSERT INTO projection_projects VALUES ('1', 'kairos', '/w/kairos', NULL), ('2', 'site', '/w/site', NULL), ('3', 'site / v2', '/w/v2', NULL),
             ('4', 'kairos', '/w/kairos', NULL), ('5', 'gone', '/w/gone', '2026-11-01T00:00:00Z'), ('6', 'twin', '/a/twin', NULL), ('7', 'twin', '/b/twin', NULL);").unwrap();
-        let all = projects(&[s.path.clone(), s.path.with_file_name("missing.sqlite")]);
+        let all = try_projects(&[s.path.clone(), s.path.with_file_name("missing.sqlite")]).unwrap();
         assert_eq!(all.len(), 6);
         let folder = |title: &str| titled_folder(title, &all).map(|p| p.to_string_lossy().into_owned());
         assert_eq!(folder("kairos / Fix the parser test"), Some("/w/kairos".into()));
@@ -234,7 +259,49 @@ pub(crate) mod tests {
         assert_eq!(folder("site / v2 / x"), None);
         assert_eq!(folder("twin / thread"), None);
         assert_eq!(folder("kairos / compare - site"), None);
-        assert!(projects(&[s.path.with_file_name("missing.sqlite")]).is_empty());
+        assert_eq!(try_projects(&[s.path.with_file_name("missing.sqlite")]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn archived_projects_name_no_window_and_a_bad_store_keeps_the_last_list() {
+        let s = store("archived");
+        s.conn.execute_batch("CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT);
+            INSERT INTO projection_projects VALUES ('1', 'kairos', '/w/kairos', NULL, NULL), ('2', 'kairos', '/old/kairos', NULL, '2026-11-02T00:00:00Z');").unwrap();
+        let all = try_projects(std::slice::from_ref(&s.path)).unwrap();
+        assert_eq!(all, [("kairos".to_string(), PathBuf::from("/w/kairos"))]);
+        assert_eq!(titled_folder("kairos / Fix Windows", &all), Some(Path::new("/w/kairos")));
+        let bad = s.path.with_file_name("bad.sqlite");
+        fs::write(&bad, "not a database").unwrap();
+        assert_eq!(try_projects(&[s.path.clone(), bad]), None);
+    }
+
+    #[test]
+    fn a_session_asked_about_while_the_store_is_locked_is_asked_again() {
+        let mut s = store("locked");
+        s.thread("p1", "s1");
+        s.message("p1", 10, "user", "web", "");
+        let lock = Connection::open(&s.path).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        assert_eq!(t3.typed("s1", None, secs(11)), None);
+        lock.execute_batch("COMMIT").unwrap();
+        assert_eq!(t3.typed("s1", None, secs(11)), Some(true));
+        assert_eq!(t3.typed("nobody", None, secs(11)), None);
+        assert!(t3.unknown.contains("nobody"));
+    }
+
+    #[test]
+    fn the_same_t3_home_twice_is_read_once() {
+        let dir = scratch("homes");
+        let home = dir.join("t3");
+        fs::create_dir_all(&home).unwrap();
+        assert_eq!(distinct(vec![home.clone(), home.clone(), dir.join("other")]), [home.clone(), dir.join("other")]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&home, dir.join("link")).unwrap();
+            assert_eq!(distinct(vec![dir.join("link"), home.clone()]), [dir.join("link")]);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
