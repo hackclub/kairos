@@ -124,6 +124,18 @@ pub const ALL: &[App] = &[
         drive: Drive::Page,
         pick: Some(Pick { name: "OpenCode", id: "opencode", model: Some("test-model"), off: true }),
     },
+    // T3 starts `agy acp` itself (the one on PATH) with a folder of its own under ~/.t3. agy's gateway settings reach it
+    // through the app's environment.
+    App {
+        id: "t3code-antigravity",
+        source: Source::GitHub("pingdotgg/t3code", t3_asset),
+        harness: "antigravity",
+        state: &[".t3", ".gemini"],
+        stores: &[".t3/userdata/providers/antigravity", ".t3/userdata/statev2.sqlite", ".t3/userdata/statev2.sqlite-wal", ".t3/userdata/logs"],
+        exe: t3_exe,
+        drive: Drive::Page,
+        pick: Some(Pick { name: "Antigravity", id: "antigravity", model: None, off: true }),
+    },
     // Stable builds drop --remote-debugging-port. Its own state is in the system's app data folder, which on Windows
     // isn't under the run's home.
     App {

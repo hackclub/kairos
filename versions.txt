@@ -15,6 +15,7 @@ opencode-desktop latest
 t3code latest
 t3code-codex latest
 t3code-opencode latest
+t3code-antigravity latest
 antigravity-ide latest
 codex-app latest
 claude-desktop latest
