@@ -1090,6 +1090,7 @@ mod tests {
     #[test]
     fn titles_matter_for_browsers_editors_and_agent_apps_only() {
         assert!(titles_matter("firefox", "") && titles_matter("code", "") && titles_matter("", "jetbrains-idea") && titles_matter("antigravity", ""));
+        assert!(titles_matter(&normalize("T3 Code (Beta).exe"), "") && titles_matter(&normalize("T3 Code.exe"), ""));
         assert!(!titles_matter("foot", "foot") && !titles_matter("bash", ""));
     }
 
