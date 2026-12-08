@@ -635,11 +635,16 @@
   }
 
   drawDrips();
-  let lastWidth = innerWidth;
-  addEventListener('resize', () => {
-    if (innerWidth !== lastWidth) {
-      lastWidth = innerWidth;
-      requestAnimationFrame(drawDrips);
-    }
-  });
+  // Redraw when a canvas's own width changes, not the window's: a page can lay out narrow and widen without a resize.
+  const redrawDrips = () => {
+    const stale = [...document.querySelectorAll('canvas.drip')]
+      .some((canvas) => canvas.width !== Math.max(1, Math.ceil(canvas.clientWidth / CELL)));
+    if (stale) requestAnimationFrame(drawDrips);
+  };
+  if (window.ResizeObserver) {
+    const observer = new ResizeObserver(redrawDrips);
+    document.querySelectorAll('canvas.drip').forEach((canvas) => observer.observe(canvas));
+  } else {
+    addEventListener('resize', redrawDrips);
+  }
 })();
