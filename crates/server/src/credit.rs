@@ -18,7 +18,7 @@ pub const RULE: Rule = Rule::CURRENT;
 // Spans that end more than SETTLE before a batch's first event are final, so a new event may only change credit that
 // reaches back at most this far: the rule's typing lookback, answer window and edit evidence must each be at most
 // SETTLE.
-const SETTLE: f64 = 3600.0;
+pub(crate) const SETTLE: f64 = 3600.0;
 // Credit at or after the cut may depend on events up to this far before it: a reply can be read until read_expiry
 // after it finished, and bridging time leans on credit up to BRIDGE_MAX before it (and on input up to two BRIDGE_MAX
 // before it), so read_expiry plus BRIDGE_MAX must be at most CONTEXT (a reply from before the loaded events has

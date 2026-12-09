@@ -22,6 +22,7 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[
     (15, "receipts", include_str!("../migrations/0015_receipts.sql")),
     (16, "events_by_kind", include_str!("../migrations/0016_events_by_kind.sql")),
     (17, "prompt_labels", include_str!("../migrations/0017_prompt_labels.sql")),
+    (18, "hackatime_sync", include_str!("../migrations/0018_hackatime_sync.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x6b61_6972_6f73;
 

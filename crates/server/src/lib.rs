@@ -12,6 +12,7 @@ pub mod db;
 pub mod downloads;
 pub mod github;
 pub mod hackatime;
+pub mod hackatime_sync;
 pub mod jobs;
 pub mod labels;
 pub mod leaderboard;
@@ -55,6 +56,8 @@ pub struct App {
     pub networks: networks::Table,
     pub ip_key: Option<[u8; 32]>,
     pub receipt_key: Option<[u8; 32]>,
+    /// Seals Hackatime tokens. Without it nothing is sent to Hackatime.
+    pub hackatime_key: Option<[u8; 32]>,
 }
 
 pub type St = Arc<App>;
@@ -82,6 +85,7 @@ impl App {
         }
         let ip_key = config.server_key.as_deref().map(networks::ip_key);
         let receipt_key = config.server_key.as_deref().map(receipts::key);
+        let hackatime_key = config.server_key.as_deref().map(hackatime_sync::key);
         Ok(Arc::new(App {
             config,
             pool,
@@ -95,6 +99,7 @@ impl App {
             networks,
             ip_key,
             receipt_key,
+            hackatime_key,
         }))
     }
 }
@@ -128,6 +133,10 @@ pub fn router(st: St) -> Router {
         .route("/settings/projects", post(web::settings::project))
         .route("/settings/projects/merge", post(web::settings::merge))
         .route("/settings/projects/unmerge", post(web::settings::unmerge))
+        .route("/settings/projects/hackatime", post(web::hackatime_sync::toggle))
+        .route("/settings/hackatime/connect", get(web::hackatime_sync::connect))
+        .route("/settings/hackatime/callback", get(web::hackatime_sync::callback))
+        .route("/settings/hackatime/disconnect", post(web::hackatime_sync::disconnect))
         .route("/settings/key", post(web::settings::key))
         .route("/settings/devices/rename", post(web::settings::rename_device))
         .route("/settings/devices/revoke", post(web::settings::revoke_device))

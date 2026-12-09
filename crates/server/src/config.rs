@@ -28,6 +28,8 @@ pub struct Config {
     pub github_api: String,
     /// Where program reads fetch the Hackatime time Kairos didn't see.
     pub hackatime_url: String,
+    /// The Hackatime OAuth app (public, PKCE) people sign in with to send their time to Hackatime.
+    pub hackatime_client_id: String,
     pub self_delete: bool,
     /// iptoasn.com's combined table, unpacked. Without it uploads get no provider or country.
     pub ip2asn: Option<std::path::PathBuf>,
@@ -120,6 +122,7 @@ impl Config {
         if !hackatime_url.starts_with("https://") && !loopback(&hackatime_url) {
             bail!("KAIROS_HACKATIME_URL must use https");
         }
+        let hackatime_client_id = var("KAIROS_HACKATIME_CLIENT_ID").unwrap_or_else(|| "__wEuIJz4ypHc2GlwtLJwuKHovRtIH3q4l89P-QXx5U".into());
         let self_delete = match var("KAIROS_SELF_DELETE").as_deref() {
             None | Some("0") => false,
             Some("1") => true,
@@ -146,6 +149,7 @@ impl Config {
             github_token,
             github_api,
             hackatime_url,
+            hackatime_client_id,
             self_delete,
             ip2asn,
             server_key,
@@ -328,6 +332,14 @@ mod tests {
         assert_eq!(cfg(&[db, mock, ("KAIROS_HACKATIME_URL", "http://127.0.0.1:9001/")]).unwrap().hackatime_url, "http://127.0.0.1:9001");
         assert!(cfg(&[db, mock, ("KAIROS_HACKATIME_URL", "http://hackatime.example.com")]).is_err());
         assert!(cfg(&[db, mock, ("KAIROS_HACKATIME_URL", "https://hackatime.example.com/api")]).is_err());
+    }
+
+    #[test]
+    fn hackatime_client_id_defaults_to_the_apps_and_can_be_set() {
+        let db = ("DATABASE_URL", "postgres://x@localhost/x");
+        let mock = ("KAIROS_AUTH", "mock");
+        assert_eq!(cfg(&[db, mock]).unwrap().hackatime_client_id, "__wEuIJz4ypHc2GlwtLJwuKHovRtIH3q4l89P-QXx5U");
+        assert_eq!(cfg(&[db, mock, ("KAIROS_HACKATIME_CLIENT_ID", " abc ")]).unwrap().hackatime_client_id, "abc");
     }
 
     #[test]

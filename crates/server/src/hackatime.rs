@@ -195,7 +195,7 @@ pub async fn project_names(st: &St, p: &Person, win: (f64, f64)) -> Result<Vec<S
     let path = format!("/api/v1/users/{}/projects?since={}&until={}", urlenc(&p.slack), urlenc(&iso(lo)), urlenc(&iso(hi)));
     let body = read(st, p, path).await?;
     let list = body.get("projects").and_then(Value::as_array).ok_or(Status::Unreachable)?;
-    Ok(list.iter().filter_map(Value::as_str).map(String::from).collect())
+    Ok(list.iter().filter_map(Value::as_str).filter(|n| !copied(n)).map(String::from).collect())
 }
 
 /// Hackatime's project rows in `win`: the named ones, or else every project with activity.
@@ -209,7 +209,13 @@ pub async fn project_rows(st: &St, p: &Person, win: (f64, f64), names: Option<&[
         path += &names_param("projects", list);
     }
     let body = read(st, p, path).await?;
-    body.get("projects").and_then(Value::as_array).cloned().ok_or(Status::Unreachable)
+    let list = body.get("projects").and_then(Value::as_array).ok_or(Status::Unreachable)?;
+    Ok(list.iter().filter(|r| !r["name"].as_str().is_some_and(copied)).cloned().collect())
+}
+
+/// Projects Kairos itself sent to Hackatime: their time is already Kairos's own.
+fn copied(name: &str) -> bool {
+    name.starts_with(crate::hackatime_sync::PREFIX)
 }
 
 /// When Kairos was there for this person: credited time, editor heartbeats it relayed, minutes someone was at one of
@@ -222,6 +228,14 @@ pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> 
         .query("SELECT time FROM heartbeats WHERE user_id = $1 AND time >= $2 AND time <= $3", &[&user_id, &(start - HEARTBEAT_REACH), &end])
         .await?;
     seen.extend(beats.iter().map(|r| r.get::<_, f64>(0)).map(|t| (t, t + HEARTBEAT_REACH)));
+    let sent = c
+        .query(
+            "SELECT ts::float8 FROM hackatime_beats WHERE user_id = $1 AND ts >= $2 AND ts <= $3",
+            &[&user_id, &((start - HEARTBEAT_REACH).floor() as i64), &((end + HEARTBEAT_REACH).ceil() as i64)],
+        )
+        .await?;
+    // Hackatime runs a span on up to two minutes past each beat Kairos sent there.
+    seen.extend(sent.iter().map(|r| r.get::<_, f64>(0)).map(|t| (t - HEARTBEAT_REACH, t + HEARTBEAT_REACH)));
     let agents = c
         .query(
             "SELECT start_ts, end_ts FROM agent_spans WHERE user_id = $1 AND start_ts >= $2 AND start_ts < $3 AND end_ts > $4",

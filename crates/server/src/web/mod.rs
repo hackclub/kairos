@@ -4,6 +4,7 @@ pub mod device;
 pub mod export;
 pub mod docs;
 pub mod extension;
+pub mod hackatime_sync;
 pub mod leaderboards;
 pub mod pages;
 pub mod project;

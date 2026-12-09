@@ -20,6 +20,7 @@ const SAM: &str = "USAM00001";
 const LEE: &str = "ULEE00001";
 const MAYA: &str = "UMAYA0001";
 const ALEX: &str = "UALEX0001";
+const KIM: &str = "UKIM00001";
 
 #[derive(Default)]
 struct Fake {
@@ -39,6 +40,7 @@ fn fixtures(slack: &str) -> Vec<(&'static str, f64, f64)> {
             ("game", 7200.0, 9000.0),  // a school PC with no Kairos
             ("old", 10800.0, 11400.0), // an old project, school PC
             ("game", 20000.0, 21000.0), // the laptop while Kairos was paused
+            ("kairos - sam/game", 120.0, 3600.0), // Kairos's own copy of the laptop's hour
         ],
         LEE => vec![("site", 30000.0, 30600.0)],
         ALEX => vec![
@@ -47,6 +49,7 @@ fn fixtures(slack: &str) -> Vec<(&'static str, f64, f64)> {
             ("app", 5000.0, 5120.0), // one that reached the server an hour late
             ("app", 7200.0, 7800.0), // a school PC with no Kairos
         ],
+        KIM => vec![("kairos - kim/app", 120.0, 720.0)], // Kairos's own beats, and the two minutes Hackatime runs on past the last
         _ => vec![],
     }
 }
@@ -70,7 +73,7 @@ fn gate(f: &Fake, h: &HeaderMap, slack: &str, q: &HashMap<String, String>) -> Op
     if f.down.load(Ordering::SeqCst) {
         return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
-    if ![SAM, LEE, MAYA, ALEX].contains(&slack) {
+    if ![SAM, LEE, MAYA, ALEX, KIM].contains(&slack) {
         return Some((StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response());
     }
     if slack == LEE && token_owner(h) != Some(LEE) {
@@ -342,6 +345,25 @@ async fn agent_time_brings_no_hackatime_time() {
     let r = read(&app, &format!("/api/v1/users/{ALEX}/projects/details?{WINDOW}"), Some(&key), None).await;
     let p = &r.json()["projects"][0];
     assert_eq!((p["name"].clone(), p["total_seconds"].clone(), p["hackatime_seconds"].clone()), (json!("app"), json!(600), json!(600)));
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn time_kairos_sent_to_hackatime_is_not_added_back() {
+    let (app, _fake, key) = setup().await;
+    let (uid, dev) = user(&app, "kim", Some(KIM)).await;
+    span(&app, uid, dev, 0.0, 600.0, "kim/app").await;
+    let beats: Vec<i64> = (2..=10).map(|m| D as i64 + m * 60).collect();
+    app.st
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .execute("INSERT INTO hackatime_beats (user_id, project, ts) SELECT $1, 'kim/app', unnest($2::bigint[])", &[&uid, &beats])
+        .await
+        .unwrap();
+    let r = read(&app, &format!("/api/v1/users/{KIM}/stats?{WINDOW}&total_seconds=true"), Some(&key), None).await;
+    assert_eq!(r.json(), json!({ "total_seconds": 600, "kairos": { "hackatime_seconds": 0, "hackatime": "ok" } }));
     app.finish().await;
 }
 

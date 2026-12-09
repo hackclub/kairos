@@ -15,8 +15,8 @@ use super::{Base, Ctx};
 use crate::accounts::{self, check_username};
 use crate::aliases::{self, canon_projects};
 use crate::auth::{clear_session, Session, SignedIn};
-use crate::{audit, credit, labels, live, tokens};
-use crate::util::{clean, err, now, Res};
+use crate::{audit, credit, hackatime_sync, labels, live, tokens};
+use crate::util::{clean, err, human, now, Res};
 use crate::St;
 
 pub fn timezones() -> &'static [&'static str] {
@@ -45,6 +45,14 @@ pub struct ProjectRow {
     pub hidden: bool,
     pub repo_url: Option<String>,
     pub merged: Vec<String>,
+    pub hackatime_on: bool,
+    pub hackatime_sent: Option<String>,
+}
+
+pub struct HackatimeBox {
+    pub available: bool,
+    pub connected: bool,
+    pub broken: bool,
 }
 
 pub struct DeviceRow {
@@ -69,6 +77,7 @@ struct SettingsPage {
     profile: Profile,
     timezones: &'static [&'static str],
     projects: Vec<ProjectRow>,
+    hackatime: HackatimeBox,
     merge_targets: Vec<String>,
     devices: Vec<DeviceRow>,
     key: Option<KeyInfo>,
@@ -93,6 +102,10 @@ const NOTICES: &[(&str, &str)] = &[
     ("tokens_deleted", "Token stats are off, and the ones Kairos had are deleted."),
     ("labels_on", "Prompt labels are on. Your devices start labeling new prompts within a few minutes."),
     ("labels_off", "Prompt labels are off."),
+    ("hackatime_connected", "Hackatime connected."),
+    ("hackatime_disconnected", "Hackatime disconnected."),
+    ("hackatime_on", "Sending to Hackatime. It shows up there within a few hours."),
+    ("hackatime_off", "Stopped sending. What's already sent stays on Hackatime."),
 ];
 
 #[derive(Deserialize)]
@@ -100,7 +113,7 @@ pub struct NoticeQ {
     done: Option<String>,
 }
 
-async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Option<String>, error: Option<String>, new_key: Option<String>) -> Res<Response> {
+pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Option<String>, error: Option<String>, new_key: Option<String>) -> Res<Response> {
     let c = st.pool.get().await?;
     let u = c
         .query_one(
@@ -119,10 +132,12 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
         verification_status: u.get(7),
         hide_projects: u.get(8),
     };
+    let alias_map = aliases::map(&c, s.user.id).await?;
     let mut merged: HashMap<String, Vec<String>> = HashMap::new();
-    for (alias, canonical) in aliases::map(&c, s.user.id).await? {
-        merged.entry(canonical).or_default().push(alias);
+    for (alias, canonical) in &alias_map {
+        merged.entry(canonical.clone()).or_default().push(alias.clone());
     }
+    let syncs = hackatime_sync::syncs(&c, s.user.id).await?;
     let projects: Vec<ProjectRow> = c
         .query(&format!("SELECT id, hidden, repo_url FROM {} p ORDER BY last_seen DESC LIMIT 200", canon_projects!()), &[&s.user.id])
         .await?
@@ -131,9 +146,24 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
             let id: String = r.get(0);
             let mut merged = merged.remove(&id).unwrap_or_default();
             merged.sort();
-            ProjectRow { id, hidden: r.get(1), repo_url: r.get(2), merged }
+            let mine: Vec<&hackatime_sync::SyncRow> = syncs.iter().filter(|y| aliases::canonical(&alias_map, &y.project) == id).collect();
+            let sent: f64 = mine.iter().map(|y| y.sent).sum();
+            ProjectRow {
+                id,
+                hidden: r.get(1),
+                repo_url: r.get(2),
+                merged,
+                hackatime_on: mine.iter().any(|y| y.enabled),
+                hackatime_sent: (sent > 0.0).then(|| human(sent)),
+            }
         })
         .collect();
+    let link = hackatime_sync::link(&c, s.user.id).await?;
+    let hackatime = HackatimeBox {
+        available: super::hackatime_sync::open_to(st, s),
+        connected: link.is_some(),
+        broken: link.as_ref().is_some_and(|l| l.broken),
+    };
     let merge_targets = projects.iter().map(|p| p.id.clone()).collect();
     let devices = c
         .query(
@@ -168,6 +198,7 @@ async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Optio
         profile,
         timezones: timezones(),
         projects,
+        hackatime,
         merge_targets,
         devices,
         key,

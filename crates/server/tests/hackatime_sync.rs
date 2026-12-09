@@ -1,0 +1,705 @@
+mod common;
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Form, Json, Router};
+use common::{query_of, Browser, Resp, TestApp};
+use kairos_server::auth::oidc;
+use kairos_server::hackatime_sync as sync;
+use serde_json::{json, Value};
+
+const D: f64 = 1_780_272_000.0;
+// Time up to D + 12,800 has settled.
+const NOW: f64 = D + 12_800.0 + sync::SETTLE as f64;
+const CLIENT: &str = "__wEuIJz4ypHc2GlwtLJwuKHovRtIH3q4l89P-QXx5U";
+const ACCESS: &str = "tok-access-9f3a";
+const API_KEY: &str = "key-api-77c1";
+const SERVER_KEY: &str = "a server key that is long enough to use here";
+
+#[derive(Default)]
+struct Fake {
+    codes: Mutex<HashMap<String, String>>,
+    token_forms: Mutex<Vec<HashMap<String, String>>>,
+    beats: Mutex<Vec<Value>>,
+    bulk_calls: AtomicUsize,
+    key_calls: AtomicUsize,
+    project_calls: AtomicUsize,
+    /// 0 answers normally. 1 turns the first beat of each batch down. Anything else is sent back as the status.
+    bulk: AtomicU16,
+    revoked: AtomicU16,
+    reported: Mutex<Vec<(String, f64)>>,
+}
+
+type Shared = Arc<Fake>;
+
+fn bearer(h: &HeaderMap) -> String {
+    h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("").to_string()
+}
+
+async fn token(State(f): State<Shared>, Form(form): Form<HashMap<String, String>>) -> Response {
+    f.token_forms.lock().unwrap().push(form.clone());
+    let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+    let challenge = f.codes.lock().unwrap().get(get("code")).cloned();
+    let ok = get("grant_type") == "authorization_code"
+        && get("client_id") == CLIENT
+        && !form.contains_key("client_secret")
+        && get("redirect_uri").ends_with("/settings/hackatime/callback")
+        && challenge.is_some_and(|c| c == oidc::challenge(get("code_verifier")));
+    if !ok {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
+    }
+    Json(json!({ "access_token": ACCESS, "token_type": "Bearer", "scope": "profile read", "created_at": 1 })).into_response()
+}
+
+async fn me(h: HeaderMap) -> Response {
+    if bearer(&h) != ACCESS {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({ "id": 4242, "emails": ["kid@example.com"], "slack_id": "UKID00001" })).into_response()
+}
+
+async fn api_keys(State(f): State<Shared>, h: HeaderMap) -> Response {
+    f.key_calls.fetch_add(1, Ordering::SeqCst);
+    if bearer(&h) != ACCESS || f.revoked.load(Ordering::SeqCst) != 0 {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({ "token": API_KEY })).into_response()
+}
+
+async fn projects(State(f): State<Shared>, h: HeaderMap) -> Response {
+    f.project_calls.fetch_add(1, Ordering::SeqCst);
+    if bearer(&h) != ACCESS {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let list: Vec<Value> = f.reported.lock().unwrap().iter().map(|(n, s)| json!({ "name": n, "total_seconds": s, "archived": false })).collect();
+    Json(json!({ "projects": list })).into_response()
+}
+
+async fn bulk(State(f): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    f.bulk_calls.fetch_add(1, Ordering::SeqCst);
+    if bearer(&h) != API_KEY {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mode = f.bulk.load(Ordering::SeqCst);
+    if mode > 1 {
+        return StatusCode::from_u16(mode).unwrap().into_response();
+    }
+    let list = body["heartbeats"].as_array().expect("heartbeats is a list").clone();
+    assert!(!list.is_empty() && list.len() <= 100, "a batch is 1 to 100 beats, got {}", list.len());
+    let responses: Vec<Value> = list.iter().enumerate().map(|(i, hb)| json!([hb, if mode == 1 && i == 0 { 422 } else { 201 }])).collect();
+    f.beats.lock().unwrap().extend(list);
+    (StatusCode::CREATED, Json(json!({ "responses": responses }))).into_response()
+}
+
+async fn fake() -> (Shared, String) {
+    let f: Shared = Arc::default();
+    let app = Router::new()
+        .route("/oauth/token", post(token))
+        .route("/api/v1/authenticated/me", get(me))
+        .route("/api/v1/authenticated/api_keys", get(api_keys))
+        .route("/api/v1/authenticated/projects", get(projects))
+        .route("/api/hackatime/v1/users/current/heartbeats.bulk", post(bulk))
+        .with_state(f.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (f, url)
+}
+
+async fn setup() -> (TestApp, Shared) {
+    let (f, url) = fake().await;
+    let app = TestApp::with(&[("KAIROS_HACKATIME_URL", url.as_str()), ("KAIROS_SERVER_KEY", SERVER_KEY)]).await;
+    (app, f)
+}
+
+struct Me {
+    uid: i64,
+    dev: i64,
+}
+
+async fn signed_in(app: &TestApp) -> (Browser<'_>, Me) {
+    let mut b = app.browser();
+    b.sign_in("Sam Lee", "sam@example.com").await;
+    let c = app.st.pool.get().await.unwrap();
+    let uid: i64 = c.query_one("SELECT id FROM users", &[]).await.unwrap().get(0);
+    c.execute("UPDATE users SET role = 'admin' WHERE id = $1", &[&uid]).await.unwrap();
+    let dev: i64 = c
+        .query_one("INSERT INTO devices (user_id, token_hash, name, os) VALUES ($1, 'tok-laptop', 'laptop', 'linux') RETURNING id", &[&uid])
+        .await
+        .unwrap()
+        .get(0);
+    (b, Me { uid, dev })
+}
+
+async fn username(app: &TestApp, uid: i64) -> String {
+    app.st.pool.get().await.unwrap().query_one("SELECT username FROM users WHERE id = $1", &[&uid]).await.unwrap().get(0)
+}
+
+async fn project(app: &TestApp, uid: i64, id: &str) {
+    app.st
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .execute("INSERT INTO projects (user_id, id, first_seen, last_seen) VALUES ($1, $2, $3, $3) ON CONFLICT DO NOTHING", &[&uid, &id, &D])
+        .await
+        .unwrap();
+}
+
+async fn span(app: &TestApp, m: &Me, class: &str, project: &str, start: f64, end: f64) {
+    let c = app.st.pool.get().await.unwrap();
+    c.execute(
+        "INSERT INTO spans (device_id, user_id, start_ts, end_ts, project, class, rule) VALUES ($1, $2, $3, $4, $5, $6, 'credit_v5')",
+        &[&m.dev, &m.uid, &(D + start), &(D + end), &project, &class],
+    )
+    .await
+    .unwrap();
+}
+
+async fn link(app: &TestApp, uid: i64) {
+    let key = app.st.hackatime_key.as_ref().unwrap();
+    let sealed = sync::seal(key, uid, ACCESS).unwrap();
+    app.st
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .execute("INSERT INTO hackatime_links (user_id, token_enc, hackatime_user_id) VALUES ($1, $2, 4242)", &[&uid, &sealed])
+        .await
+        .unwrap();
+}
+
+async fn turn_on(app: &TestApp, uid: i64, project: &str) {
+    app.st
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO hackatime_sync (user_id, project, name, enabled, enabled_at) VALUES ($1, $2, $3, TRUE, now() + make_interval(secs => (SELECT count(*) FROM hackatime_sync)::float8))",
+            &[&uid, &project, &sync::name_for(project)],
+        )
+        .await
+        .unwrap();
+}
+
+async fn toggle(b: &mut Browser<'_>, csrf: &str, project: &str, on: &str) -> Resp {
+    b.post("/settings/projects/hackatime", &[("csrf", csrf), ("project", project), ("on", on)]).await
+}
+
+fn times(f: &Fake) -> Vec<i64> {
+    f.beats.lock().unwrap().iter().map(|b| b["time"].as_i64().unwrap()).collect()
+}
+
+fn offsets(list: &[i64]) -> Vec<i64> {
+    list.iter().map(|t| t - D as i64).collect()
+}
+
+async fn sent_seconds(app: &TestApp, uid: i64) -> f64 {
+    let c = app.st.pool.get().await.unwrap();
+    sync::syncs(&c, uid).await.unwrap().iter().map(|s| s.sent).sum()
+}
+
+async fn row_count(app: &TestApp, sql: &str) -> i64 {
+    app.st.pool.get().await.unwrap().query_one(sql, &[]).await.unwrap().get(0)
+}
+
+fn state_of(location: &str) -> String {
+    query_of(location)["state"].clone()
+}
+
+#[tokio::test]
+async fn connecting_signs_in_to_hackatime_and_seals_the_token() {
+    let (app, f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    assert!(b.get("/settings").await.body.contains("Connect Hackatime"));
+
+    let sign_ins = row_count(&app, "SELECT count(*) FROM auth_flows").await;
+    let go = b.get("/settings/hackatime/connect").await;
+    assert_eq!(go.status, StatusCode::SEE_OTHER, "{}", go.body);
+    let url = go.location();
+    assert!(url.starts_with(&format!("{}/oauth/authorize?", app.st.config.hackatime_url)), "{url}");
+    let q = query_of(&url);
+    assert_eq!(q["client_id"], CLIENT);
+    assert_eq!(q["redirect_uri"], format!("{}/settings/hackatime/callback", app.url));
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["scope"], "profile read");
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert!(!q.contains_key("client_secret"));
+    let verifier: String = app.st.pool.get().await.unwrap().query_one("SELECT verifier FROM hackatime_flows", &[]).await.unwrap().get(0);
+    assert_eq!(q["code_challenge"], oidc::challenge(&verifier));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM auth_flows").await, sign_ins, "a Hackatime sign-in never lives where a Kairos sign-in does");
+    f.codes.lock().unwrap().insert("code-1".into(), q["code_challenge"].clone());
+
+    let back = b.get(&format!("/settings/hackatime/callback?code=code-1&state={}", q["state"])).await;
+    assert_eq!((back.status, back.location().as_str()), (StatusCode::SEE_OTHER, "/settings?done=hackatime_connected#hackatime"), "{}", back.body);
+    let forms = f.token_forms.lock().unwrap().clone();
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["code_verifier"], verifier);
+
+    let c = app.st.pool.get().await.unwrap();
+    let row = c.query_one("SELECT token_enc, hackatime_user_id, broken_at IS NULL FROM hackatime_links WHERE user_id = $1", &[&me.uid]).await.unwrap();
+    let sealed: Vec<u8> = row.get(0);
+    assert!(!sealed.windows(ACCESS.len()).any(|w| w == ACCESS.as_bytes()), "the token is not stored as it is");
+    assert_eq!(sync::open(app.st.hackatime_key.as_ref().unwrap(), me.uid, &sealed).unwrap(), ACCESS);
+    assert_eq!(row.get::<_, Option<i64>>(1), Some(4242));
+    assert!(row.get::<_, bool>(2));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_flows").await, 0);
+
+    let page = b.get("/settings?done=hackatime_connected").await;
+    assert!(page.body.contains("Hackatime connected.") && page.body.contains("Connected to Hackatime."), "{}", page.body);
+
+    let again = b.get(&format!("/settings/hackatime/callback?code=code-1&state={}", q["state"])).await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert!(again.body.contains("expired"));
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn another_persons_state_an_old_one_and_a_cancelled_one_connect_nothing() {
+    let (app, f) = setup().await;
+    let (mut ada, _) = signed_in(&app).await;
+    let mut other = app.browser();
+    other.sign_in("Grace Hopper", "grace@example.com").await;
+    app.exec("UPDATE users SET role = 'admin'").await;
+    let go = ada.get("/settings/hackatime/connect").await;
+    let q = query_of(&go.location());
+    f.codes.lock().unwrap().insert("code-1".into(), q["code_challenge"].clone());
+    let callback = format!("/settings/hackatime/callback?code=code-1&state={}", q["state"]);
+
+    let stolen = other.get(&callback).await;
+    assert_eq!(stolen.status, StatusCode::BAD_REQUEST);
+    assert!(stolen.body.contains("expired"));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links").await, 0);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_flows").await, 1, "the owner's flow is still there");
+    assert!(f.token_forms.lock().unwrap().is_empty());
+
+    let signed_out = app.browser().get(&callback).await;
+    assert_eq!(signed_out.status, StatusCode::SEE_OTHER);
+    assert!(signed_out.location().starts_with("/auth/login"));
+
+    app.exec("UPDATE hackatime_flows SET expires_at = now() - interval '1 minute'").await;
+    let late = ada.get(&callback).await;
+    assert_eq!(late.status, StatusCode::BAD_REQUEST);
+    assert!(late.body.contains("expired"));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links").await, 0);
+
+    let go = ada.get("/settings/hackatime/connect").await;
+    let cancelled = ada.get(&format!("/settings/hackatime/callback?error=access_denied&state={}", state_of(&go.location()))).await;
+    assert_eq!(cancelled.status, StatusCode::BAD_REQUEST);
+    assert!(cancelled.body.contains("cancelled"));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links").await, 0);
+
+    let go = ada.get("/settings/hackatime/connect").await;
+    let wrong = ada.get(&format!("/settings/hackatime/callback?code=never-issued&state={}", state_of(&go.location()))).await;
+    assert_eq!(wrong.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links").await, 0);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn turning_a_project_on_needs_a_working_link() {
+    let (app, _f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    project(&app, me.uid, "sam/game").await;
+    let csrf = b.csrf().await;
+    let r = toggle(&mut b, &csrf, "sam/game", "1").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("Connect Hackatime first."));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_sync").await, 0);
+
+    link(&app, me.uid).await;
+    let r = toggle(&mut b, &csrf, "", "1").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = toggle(&mut b, &csrf, "nope/never", "1").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_sync").await, 0);
+
+    let r = toggle(&mut b, &csrf, "sam/game", "1").await;
+    assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, "/settings?done=hackatime_on#projects"), "{}", r.body);
+    let c = app.st.pool.get().await.unwrap();
+    let row = c.query_one("SELECT project, name, enabled, enabled_at FROM hackatime_sync", &[]).await.unwrap();
+    assert_eq!((row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, bool>(2)), ("sam/game".into(), "kairos - sam/game".into(), true));
+    let at: std::time::SystemTime = row.get(3);
+
+    let page = b.get("/settings").await;
+    assert!(page.body.contains("Stop sending"), "{}", page.body);
+    let r = toggle(&mut b, &csrf, "sam/game", "0").await;
+    assert_eq!(r.location(), "/settings?done=hackatime_off#projects");
+    assert!(b.get("/settings").await.body.contains("Send to Hackatime"));
+    let r = toggle(&mut b, &csrf, "sam/game", "1").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let rows = c.query("SELECT enabled, enabled_at FROM hackatime_sync", &[]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get::<_, bool>(0));
+    assert_eq!(rows[0].get::<_, std::time::SystemTime>(1), at, "back on keeps the first time and the name");
+
+    app.exec("UPDATE hackatime_links SET broken_at = now()").await;
+    let r = toggle(&mut b, &csrf, "sam/game", "0").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "turning off never needs a link");
+    let r = toggle(&mut b, &csrf, "sam/game", "1").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a broken link can't turn anything on");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn the_hackatime_name_does_not_follow_a_rename() {
+    let (app, f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    let name = username(&app, me.uid).await;
+    link(&app, me.uid).await;
+    project(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 600.0).await;
+    let csrf = b.csrf().await;
+    b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/game"), ("on", "1")]).await;
+
+    app.exec(&format!("INSERT INTO project_aliases (user_id, alias, canonical) VALUES ({}, 'sam/game', 'sam/renamed')", me.uid)).await;
+    project(&app, me.uid, "sam/renamed").await;
+    let page = b.get("/settings").await;
+    assert!(page.body.contains("Stop sending"), "the renamed project shows the state it had");
+
+    b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/renamed"), ("on", "0")]).await;
+    b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/renamed"), ("on", "1")]).await;
+    let c = app.st.pool.get().await.unwrap();
+    let rows = c.query("SELECT project, name, enabled FROM hackatime_sync", &[]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].get::<_, String>(0), rows[0].get::<_, String>(1), rows[0].get::<_, bool>(2)), ("sam/game".into(), "kairos - sam/game".into(), true));
+
+    assert!(sync::run(&app.st, NOW).await.unwrap() > 0);
+    let beats = f.beats.lock().unwrap().clone();
+    assert!(beats.iter().all(|b| b["project"] == "kairos - sam/game"));
+    assert!(beats.iter().all(|b| b["entity"] == format!("{}/@{name}/p/sam/renamed", app.url)), "{:?}", beats[0]);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn the_sender_puts_beats_on_credited_time_only() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    let name = username(&app, me.uid).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 3600.0).await;
+    span(&app, &me, "reading", "sam/game", 3600.0, 4200.0).await;
+    span(&app, &me, "editing", "sam/other", 5000.0, 6000.0).await;
+    app.exec(&format!("INSERT INTO agent_spans (device_id, user_id, start_ts, end_ts, project) VALUES ({}, {}, {}, {}, 'sam/game')", me.dev, me.uid, D + 9000.0, D + 11000.0)).await;
+
+    let n = sync::run(&app.st, NOW).await.unwrap();
+    let expected: Vec<i64> = (0..=68).map(|i| if i == 68 { 4200 } else { 120 + i * 60 }).collect();
+    assert_eq!(n, expected.len());
+    assert_eq!(offsets(&times(&f)), expected, "two minutes in, then every minute, ending where the time does; the other project and the agent are left out");
+    let first = f.beats.lock().unwrap()[0].clone();
+    let mut keys: Vec<&String> = first.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["category", "entity", "is_write", "project", "time", "type", "user_agent"]);
+    assert_eq!(first["project"], "kairos - sam/game");
+    assert_eq!(first["entity"], format!("{}/@{name}/p/sam/game", app.url));
+    assert_eq!((first["type"].as_str(), first["category"].as_str(), first["is_write"].as_bool()), (Some("app"), Some("kairos"), Some(false)));
+    assert_eq!(first["user_agent"], format!("wakatime/kairos (kairos) kairos/{0} kairos/{0}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_beats").await, 69);
+    assert_eq!(sent_seconds(&app, me.uid).await, 4200.0 - 120.0);
+    assert!(f.bulk_calls.load(Ordering::SeqCst) == 1);
+
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0, "nothing is sent twice");
+    assert_eq!(f.bulk_calls.load(Ordering::SeqCst), 1);
+
+    // Newer time has not settled yet, so time only goes as far as the cutoff.
+    span(&app, &me, "editing", "sam/game", 12_000.0, 13_000.0).await;
+    sync::run(&app.st, NOW).await.unwrap();
+    let all = offsets(&times(&f));
+    assert_eq!(&all[69..], [12_120, 12_180, 12_240, 12_300, 12_360, 12_420, 12_480, 12_540, 12_600, 12_660, 12_720, 12_780, 12_800]);
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0);
+    sync::run(&app.st, NOW + 600.0).await.unwrap();
+    let all = offsets(&times(&f));
+    assert_eq!(&all[82..], [12_860, 12_920, 12_980, 13_000], "it goes on from the last beat");
+
+    // A span that reached the server late, still inside the window, fills in.
+    span(&app, &me, "editing", "sam/game", 8000.0, 8300.0).await;
+    sync::run(&app.st, NOW + 600.0).await.unwrap();
+    let all = offsets(&times(&f));
+    assert_eq!(&all[86..], [8120, 8180, 8240, 8300]);
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len(), "no beat time was sent twice");
+    let kairos_total = 4200.0 + 300.0 + 1000.0;
+    assert_eq!(sent_seconds(&app, me.uid).await, kairos_total - 120.0, "never more than Kairos has: only the first two minutes ever are not sent");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn time_older_than_a_week_that_arrives_late_is_not_sent() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 600.0).await;
+    sync::run(&app.st, NOW).await.unwrap();
+    let before = f.beats.lock().unwrap().len();
+    let ten_days = 10.0 * 86_400.0;
+    span(&app, &me, "editing", "sam/game", 3000.0, 3600.0).await;
+    sync::run(&app.st, NOW + ten_days).await.unwrap();
+    assert_eq!(f.beats.lock().unwrap().len(), before, "the late span is older than the window");
+    span(&app, &me, "editing", "sam/game", ten_days + 1000.0, ten_days + 1600.0).await;
+    sync::run(&app.st, NOW + ten_days).await.unwrap();
+    assert!(f.beats.lock().unwrap().len() > before);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn only_the_beats_hackatime_took_are_recorded_and_the_rest_never_stall_sending() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
+
+    f.bulk.store(500, Ordering::SeqCst);
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_beats").await, 0);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links WHERE broken_at IS NULL").await, 1, "a server error is not a broken sign-in");
+
+    f.bulk.store(1, Ordering::SeqCst);
+    let n = sync::run(&app.st, NOW).await.unwrap();
+    assert_eq!(n, 19);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_beats").await, 18, "the one beat turned down is left out");
+    assert_eq!(row_count(&app, &format!("SELECT count(*) FROM hackatime_beats WHERE ts = {}", D as i64 + 120)).await, 0);
+
+    f.bulk.store(0, Ordering::SeqCst);
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0, "the gap it left is too short to fill, so nothing goes again");
+    assert!(sent_seconds(&app, me.uid).await <= 1200.0);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_marks_the_link_broken_and_stops() {
+    let (app, f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
+
+    f.revoked.store(1, Ordering::SeqCst);
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0);
+    let c = app.st.pool.get().await.unwrap();
+    let row = c.query_one("SELECT broken_at IS NOT NULL, last_error FROM hackatime_links", &[]).await.unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("Hackatime answered 401"));
+    let calls = f.key_calls.load(Ordering::SeqCst);
+    sync::run(&app.st, NOW).await.unwrap();
+    assert_eq!(f.key_calls.load(Ordering::SeqCst), calls, "a broken link is left alone");
+    let page = b.get("/settings").await;
+    assert!(page.body.contains("Hackatime needs you to sign in again.") && page.body.contains("Sign in again"), "{}", page.body);
+
+    app.exec("UPDATE hackatime_links SET broken_at = NULL, last_error = NULL").await;
+    f.revoked.store(0, Ordering::SeqCst);
+    f.bulk.store(403, Ordering::SeqCst);
+    sync::run(&app.st, NOW).await.unwrap();
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links WHERE broken_at IS NOT NULL").await, 1, "a refused key counts too");
+
+    let go = b.get("/settings/hackatime/connect").await;
+    let q = query_of(&go.location());
+    f.codes.lock().unwrap().insert("code-2".into(), q["code_challenge"].clone());
+    b.get(&format!("/settings/hackatime/callback?code=code-2&state={}", q["state"])).await;
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links WHERE broken_at IS NULL AND last_error IS NULL").await, 1, "signing in again repairs it");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn hackatime_being_busy_or_down_stops_the_whole_pass() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    let mut other = app.browser();
+    other.sign_in("Grace Hopper", "grace@example.com").await;
+    let grace: i64 = app.st.pool.get().await.unwrap().query_one("SELECT id FROM users WHERE id <> $1", &[&me.uid]).await.unwrap().get(0);
+    let dev: i64 = app
+        .st
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one("INSERT INTO devices (user_id, token_hash, name, os) VALUES ($1, 'tok-grace', 'laptop', 'linux') RETURNING id", &[&grace])
+        .await
+        .unwrap()
+        .get(0);
+    let her = Me { uid: grace, dev };
+    for m in [&me, &her] {
+        link(&app, m.uid).await;
+        turn_on(&app, m.uid, "p/one").await;
+        span(&app, m, "editing", "p/one", 0.0, 1200.0).await;
+    }
+    for (status, calls) in [(429, 1), (503, 2)] {
+        f.bulk.store(status, Ordering::SeqCst);
+        assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0);
+        assert_eq!(f.bulk_calls.load(Ordering::SeqCst), calls, "after {status} the second person was not tried");
+    }
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links WHERE broken_at IS NOT NULL").await, 0);
+    f.bulk.store(0, Ordering::SeqCst);
+    assert!(sync::run(&app.st, NOW).await.unwrap() > 0);
+    assert_eq!(row_count(&app, "SELECT count(DISTINCT user_id) FROM hackatime_beats").await, 2);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn disconnecting_stops_sending_and_keeps_what_was_sent() {
+    let (app, f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
+    sync::run(&app.st, NOW).await.unwrap();
+    let sent = f.beats.lock().unwrap().len();
+    assert!(sent > 0);
+
+    let csrf = b.csrf().await;
+    let r = b.post("/settings/hackatime/disconnect", &[("csrf", &csrf)]).await;
+    assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, "/settings?done=hackatime_disconnected#hackatime"));
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links").await, 0);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_sync").await, 1);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_beats").await as usize, sent);
+
+    span(&app, &me, "editing", "sam/game", 3000.0, 4000.0).await;
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0);
+    assert_eq!(f.beats.lock().unwrap().len(), sent);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn two_names_for_one_project_send_it_once() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/old").await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/old", 0.0, 600.0).await;
+    span(&app, &me, "editing", "sam/game", 1000.0, 1600.0).await;
+    sync::run(&app.st, NOW).await.unwrap();
+    let projects: BTreeSet<String> = f.beats.lock().unwrap().iter().map(|b| b["project"].as_str().unwrap().to_string()).collect();
+    assert_eq!(projects, BTreeSet::from(["kairos - sam/old".to_string(), "kairos - sam/game".to_string()]));
+    let sent = f.beats.lock().unwrap().len();
+
+    app.exec(&format!("INSERT INTO project_aliases (user_id, alias, canonical) VALUES ({}, 'sam/game', 'sam/old')", me.uid)).await;
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0, "the time the other name already sent is not sent again under this one");
+    span(&app, &me, "editing", "sam/game", 3000.0, 3600.0).await;
+    sync::run(&app.st, NOW).await.unwrap();
+    let fresh: Vec<Value> = f.beats.lock().unwrap()[sent..].to_vec();
+    assert!(!fresh.is_empty());
+    assert!(fresh.iter().all(|b| b["project"] == "kairos - sam/old"), "only the one that turned on first sends: {fresh:?}");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn time_a_merged_project_sent_is_not_sent_again_after_an_unmerge() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    app.exec(&format!("INSERT INTO project_aliases (user_id, alias, canonical) VALUES ({}, 'sam/b', 'sam/a')", me.uid)).await;
+    turn_on(&app, me.uid, "sam/a").await;
+    span(&app, &me, "editing", "sam/a", 0.0, 600.0).await;
+    span(&app, &me, "editing", "sam/b", 1000.0, 1600.0).await;
+    sync::run(&app.st, NOW).await.unwrap();
+    assert!(offsets(&times(&f)).contains(&1600), "sam/b's time went out under sam/a");
+
+    app.exec("DELETE FROM project_aliases").await;
+    turn_on(&app, me.uid, "sam/b").await;
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0, "kairos - sam/a already has it");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn a_long_history_is_sent_in_full_over_several_passes() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    let hours = 42.0 * 3600.0;
+    let mut start = 0.0;
+    while start < hours {
+        span(&app, &me, "editing", "sam/game", start, start + 6.0 * 3600.0).await;
+        start += 6.0 * 3600.0;
+    }
+    let now = D + hours + sync::SETTLE as f64;
+    assert_eq!(sync::run(&app.st, now).await.unwrap(), 2000, "one pass sends at most 2,000 beats");
+    let week_later = now + 8.0 * 86_400.0;
+    assert!(sync::run(&app.st, week_later).await.unwrap() > 0, "the rest still goes, though it is now older than a week");
+    assert_eq!(sync::run(&app.st, week_later).await.unwrap(), 0);
+    assert_eq!(sent_seconds(&app, me.uid).await, hours - 120.0);
+    assert_eq!(times(&f).len(), times(&f).iter().collect::<BTreeSet<_>>().len());
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn what_hackatime_reports_is_read_once_an_hour() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
+    *f.reported.lock().unwrap() = vec![("kairos - sam/game".into(), 1080.5), ("other".into(), 9.0)];
+    sync::run(&app.st, NOW).await.unwrap();
+    assert_eq!(f.project_calls.load(Ordering::SeqCst), 1);
+    let c = app.st.pool.get().await.unwrap();
+    let row = c.query_one("SELECT reported_seconds, reported_at IS NOT NULL FROM hackatime_sync", &[]).await.unwrap();
+    assert_eq!((row.get::<_, Option<f64>>(0), row.get::<_, bool>(1)), (Some(1080.5), true));
+    sync::run(&app.st, NOW).await.unwrap();
+    assert_eq!(f.project_calls.load(Ordering::SeqCst), 1);
+    app.exec("UPDATE hackatime_links SET checked_at = now() - interval '2 hours'").await;
+    *f.reported.lock().unwrap() = vec![("kairos - sam/game".into(), 1200.0)];
+    sync::run(&app.st, NOW).await.unwrap();
+    assert_eq!(f.project_calls.load(Ordering::SeqCst), 2);
+    let again = c.query_one("SELECT reported_seconds FROM hackatime_sync", &[]).await.unwrap();
+    assert_eq!(again.get::<_, Option<f64>>(0), Some(1200.0));
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn without_a_server_key_the_feature_is_off() {
+    let (f, url) = fake().await;
+    let app = TestApp::with(&[("KAIROS_HACKATIME_URL", url.as_str())]).await;
+    assert!(app.st.hackatime_key.is_none());
+    let (mut b, me) = signed_in(&app).await;
+    project(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
+    let page = b.get("/settings").await;
+    assert!(!page.body.contains("Hackatime") && !page.body.contains("Send to Hackatime"), "{}", page.body);
+    assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::NOT_FOUND);
+    let csrf = b.csrf().await;
+    let r = b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/game"), ("on", "1")]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    app.exec(&format!("INSERT INTO hackatime_links (user_id, token_enc) VALUES ({}, '\\x00')", me.uid)).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0);
+    assert_eq!(f.bulk_calls.load(Ordering::SeqCst) + f.key_calls.load(Ordering::SeqCst), 0);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn the_export_never_has_the_token() {
+    let (app, _f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    let export = b.get("/settings/export").await;
+    assert_eq!(export.status, StatusCode::OK);
+    assert!(!export.body.contains(ACCESS) && !export.body.contains("token_enc"), "the export is the person's data, never a secret");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn only_admins_get_it_for_now() {
+    let (app, _f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    project(&app, me.uid, "sam/game").await;
+    app.exec("UPDATE users SET role = 'user'").await;
+    let page = b.get("/settings").await;
+    assert!(!page.body.contains("Connect Hackatime") && !page.body.contains("Send to Hackatime"), "{}", page.body);
+    assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(b.get("/settings/hackatime/callback?code=x&state=y").await.status, StatusCode::NOT_FOUND);
+    let csrf = b.csrf().await;
+    assert_eq!(toggle(&mut b, &csrf, "sam/game", "1").await.status, StatusCode::NOT_FOUND);
+    app.finish().await;
+}
