@@ -1,13 +1,15 @@
+use askama::Template;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Form;
+use deadpool_postgres::GenericClient;
 use serde::Deserialize;
 
 use super::settings::show;
-use super::Ctx;
+use super::{render, Base, Ctx};
 use crate::aliases;
-use crate::auth::{oidc, Session, SignedIn};
+use crate::auth::{oidc, safe_next, Session, SignedIn};
 use crate::hackatime_sync as sync;
 use crate::util::{b64url, err, hash, random_bytes, Res};
 use crate::St;
@@ -28,17 +30,23 @@ fn back(what: &str) -> Response {
     Redirect::to(&format!("/settings?done={what}#hackatime")).into_response()
 }
 
-pub async fn connect(State(st): State<St>, SignedIn(s): SignedIn) -> Res<Response> {
-    if !open_to(&st, &s) {
-        return Err(off());
-    }
+#[derive(Template)]
+#[template(path = "hackatime_handoff.html")]
+struct Handoff {
+    base: Base,
+    to: String,
+}
+
+/// A new Hackatime sign-in that turns `project` on once it's done and comes back to `next`. Returns Hackatime's page.
+async fn begin(st: &St, user_id: i64, project: Option<&str>, next: Option<&str>) -> Res<String> {
     let state = b64url(&random_bytes::<32>()?);
     let verifier = b64url(&random_bytes::<32>()?);
     let c = st.pool.get().await?;
-    c.execute("DELETE FROM hackatime_flows WHERE user_id = $1", &[&s.user.id]).await?;
+    c.execute("DELETE FROM hackatime_flows WHERE user_id = $1", &[&user_id]).await?;
     c.execute(
-        "INSERT INTO hackatime_flows (state_hash, user_id, verifier, expires_at) VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
-        &[&hash(&state), &s.user.id, &verifier, &FLOW_SECS],
+        "INSERT INTO hackatime_flows (state_hash, user_id, verifier, expires_at, project, next)
+         VALUES ($1, $2, $3, now() + make_interval(secs => $4), $5, $6)",
+        &[&hash(&state), &user_id, &verifier, &FLOW_SECS, &project, &next],
     )
     .await?;
     let mut url = reqwest::Url::parse(&format!("{}/oauth/authorize", st.config.hackatime_url)).map_err(anyhow::Error::from)?;
@@ -50,7 +58,14 @@ pub async fn connect(State(st): State<St>, SignedIn(s): SignedIn) -> Res<Respons
         .append_pair("state", &state)
         .append_pair("code_challenge", &oidc::challenge(&verifier))
         .append_pair("code_challenge_method", "S256");
-    Ok(Redirect::to(url.as_str()).into_response())
+    Ok(url.into())
+}
+
+pub async fn connect(State(st): State<St>, SignedIn(s): SignedIn) -> Res<Response> {
+    if !open_to(&st, &s) {
+        return Err(off());
+    }
+    Ok(Redirect::to(&begin(&st, s.user.id, None, None).await?).into_response())
 }
 
 #[derive(Deserialize)]
@@ -69,7 +84,7 @@ pub async fn callback(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Que
                 .get()
                 .await?
                 .query_opt(
-                    "DELETE FROM hackatime_flows WHERE state_hash = $1 AND user_id = $2 AND expires_at > now() RETURNING verifier",
+                    "DELETE FROM hackatime_flows WHERE state_hash = $1 AND user_id = $2 AND expires_at > now() RETURNING verifier, project, next",
                     &[&hash(state), &s.user.id],
                 )
                 .await?
@@ -77,7 +92,7 @@ pub async fn callback(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Que
         None => None,
     };
     let Some(flow) = flow else {
-        return bad(StatusCode::BAD_REQUEST, "That sign-in expired. Try Connect Hackatime again.").await;
+        return bad(StatusCode::BAD_REQUEST, "That sign-in expired. Try again.").await;
     };
     if q.error.is_some() {
         return bad(StatusCode::BAD_REQUEST, "Hackatime sign-in was cancelled.").await;
@@ -85,7 +100,7 @@ pub async fn callback(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Que
     let Some(code) = q.code.filter(|c| !c.is_empty() && c.len() <= 512) else {
         return bad(StatusCode::BAD_REQUEST, "Hackatime sign-in failed. Try again in a minute.").await;
     };
-    let verifier: String = flow.get(0);
+    let (verifier, project, next): (String, Option<String>, Option<String>) = (flow.get(0), flow.get(1), flow.get(2));
     let token = match sync::exchange(&st, &code, &verifier).await {
         Ok(t) => t,
         Err(e) => {
@@ -95,17 +110,25 @@ pub async fn callback(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Que
     };
     let hackatime_id = sync::me(&st, &token).await;
     let sealed = sync::seal(key, s.user.id, &token)?;
-    st.pool
-        .get()
-        .await?
-        .execute(
-            "INSERT INTO hackatime_links (user_id, token_enc, hackatime_user_id) VALUES ($1, $2, $3)
-             ON CONFLICT (user_id) DO UPDATE SET token_enc = EXCLUDED.token_enc, hackatime_user_id = EXCLUDED.hackatime_user_id,
-                linked_at = now(), broken_at = NULL, last_error = NULL, checked_at = NULL",
-            &[&s.user.id, &sealed, &hackatime_id],
-        )
-        .await?;
-    Ok(back("hackatime_connected"))
+    let mut c = st.pool.get().await?;
+    let tx = c.transaction().await?;
+    tx.execute(
+        "INSERT INTO hackatime_links (user_id, token_enc, hackatime_user_id) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO UPDATE SET token_enc = EXCLUDED.token_enc, hackatime_user_id = EXCLUDED.hackatime_user_id,
+            linked_at = now(), broken_at = NULL, last_error = NULL, checked_at = NULL",
+        &[&s.user.id, &sealed, &hackatime_id],
+    )
+    .await?;
+    if let Some(p) = &project {
+        if let Some(canonical) = known(&tx, s.user.id, p).await? {
+            set(&tx, s.user.id, &canonical, true).await?;
+        }
+    }
+    tx.commit().await?;
+    match next {
+        Some(n) => Ok(Redirect::to(&safe_next(Some(&n))).into_response()),
+        None => Ok(back("hackatime_connected")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -119,6 +142,36 @@ pub async fn disconnect(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Fo
     Ok(back("hackatime_disconnected"))
 }
 
+/// The project's id now, when it's one of the person's projects.
+async fn known(c: &impl GenericClient, user_id: i64, project: &str) -> Res<Option<String>> {
+    let map = aliases::map(c, user_id).await?;
+    let canonical = aliases::canonical(&map, project).to_string();
+    Ok(c.query_opt("SELECT 1 FROM projects WHERE user_id = $1 AND id = $2", &[&user_id, &canonical]).await?.map(|_| canonical))
+}
+
+/// The first time a project is turned on its Hackatime name is fixed; later this only flips `enabled` on every row that
+/// resolves to the project now.
+async fn set(c: &impl GenericClient, user_id: i64, canonical: &str, on: bool) -> Res<()> {
+    let map = aliases::map(c, user_id).await?;
+    let existing: Vec<String> = c
+        .query("SELECT project FROM hackatime_sync WHERE user_id = $1", &[&user_id])
+        .await?
+        .iter()
+        .map(|r| r.get::<_, String>(0))
+        .filter(|p| aliases::canonical(&map, p) == canonical)
+        .collect();
+    if on && existing.is_empty() {
+        c.execute(
+            "INSERT INTO hackatime_sync (user_id, project, name, enabled, enabled_at) VALUES ($1, $2, $3, TRUE, now())
+             ON CONFLICT (user_id, project) DO UPDATE SET enabled = TRUE",
+            &[&user_id, &canonical, &sync::name_for(canonical)],
+        )
+        .await?;
+    }
+    c.execute("UPDATE hackatime_sync SET enabled = $3 WHERE user_id = $1 AND project = ANY($2)", &[&user_id, &existing, &on]).await?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct ToggleForm {
     csrf: String,
@@ -128,58 +181,34 @@ pub struct ToggleForm {
     next: String,
 }
 
-/// The first time a project is turned on its Hackatime name is fixed; later this only flips `enabled`.
+/// Turning a project on without a working Hackatime sign-in signs in first and turns it on once that's done.
 pub async fn toggle(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form(f): Form<ToggleForm>) -> Res<Response> {
     s.check_csrf(&f.csrf)?;
     if !open_to(&st, &s) {
         return Err(off());
     }
-    let bad = |msg: &str| show(&st, &ctx, &s, StatusCode::BAD_REQUEST, None, Some(msg.to_string()), None);
     let on = f.on == "1";
-    if f.project.trim().is_empty() {
-        return bad("Only projects can be sent to Hackatime.").await;
-    }
+    let next = (!f.next.is_empty()).then(|| safe_next(Some(&f.next)));
     let mut c = st.pool.get().await?;
     let tx = c.transaction().await?;
-    let map = aliases::map(&tx, s.user.id).await?;
-    let canonical = aliases::canonical(&map, &f.project).to_string();
-    let known = tx.query_opt("SELECT 1 FROM projects WHERE user_id = $1 AND id = $2", &[&s.user.id, &canonical]).await?.is_some();
-    if !known {
+    let Some(canonical) = known(&tx, s.user.id, f.project.trim()).await? else {
         drop(tx);
         drop(c);
-        return bad("That project can't be sent to Hackatime.").await;
+        return show(&st, &ctx, &s, StatusCode::BAD_REQUEST, None, Some("That project can't be sent to Hackatime.".into()), None).await;
+    };
+    if on && !sync::link(&tx, s.user.id).await?.is_some_and(|l| !l.broken) {
+        drop(tx);
+        drop(c);
+        let to = begin(&st, s.user.id, Some(&canonical), Some(next.as_deref().unwrap_or("/settings#hackatime"))).await?;
+        // A page that moves on, not a redirect: Chrome holds a form's redirects to its form-action, which Hackatime is off.
+        let mut res = render(&Handoff { base: Base::new(&st, &ctx, "Hackatime · Kairos"), to })?;
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(res);
     }
-    let existing: Vec<String> = tx
-        .query("SELECT project FROM hackatime_sync WHERE user_id = $1", &[&s.user.id])
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .filter(|p| aliases::canonical(&map, p) == canonical)
-        .collect();
-    if on {
-        let working = match sync::link(&tx, s.user.id).await? {
-            Some(l) => !l.broken,
-            None => false,
-        };
-        if !working {
-            drop(tx);
-            drop(c);
-            return bad("Connect Hackatime first.").await;
-        }
-        if existing.is_empty() {
-            tx.execute(
-                "INSERT INTO hackatime_sync (user_id, project, name, enabled, enabled_at) VALUES ($1, $2, $3, TRUE, now())
-                 ON CONFLICT (user_id, project) DO UPDATE SET enabled = TRUE",
-                &[&s.user.id, &canonical, &sync::name_for(&canonical)],
-            )
-            .await?;
-        }
-    }
-    tx.execute("UPDATE hackatime_sync SET enabled = $3 WHERE user_id = $1 AND project = ANY($2)", &[&s.user.id, &existing, &on]).await?;
+    set(&tx, s.user.id, &canonical, on).await?;
     tx.commit().await?;
-    let what = if on { "hackatime_on" } else { "hackatime_off" };
-    if f.next.is_empty() {
-        return Ok(Redirect::to(&format!("/settings?done={what}#projects")).into_response());
+    match next {
+        Some(n) => Ok(Redirect::to(&n).into_response()),
+        None => Ok(Redirect::to(&format!("/settings?done={}#projects", if on { "hackatime_on" } else { "hackatime_off" })).into_response()),
     }
-    Ok(Redirect::to(&crate::auth::safe_next(Some(&f.next))).into_response())
 }

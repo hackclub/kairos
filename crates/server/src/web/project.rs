@@ -14,6 +14,7 @@ use crate::aliases::{self, canon_commits, canon_projects};
 use crate::api::events::repo_url;
 use crate::api::stats::{languages, load_spans, user_by_name};
 use crate::credit::{day_start, local_day};
+use crate::hackatime_sync;
 use crate::live::{self, Bar};
 use crate::tokens::{self, ProjectView};
 use crate::util::{err, human, now, short, Res};
@@ -25,6 +26,18 @@ const COMMITS: i64 = 15;
 pub struct Cell {
     pub level: u8,
     pub title: String,
+}
+
+/// The owner's Hackatime controls for this project.
+pub struct HackatimeView {
+    pub on: bool,
+    pub stopped: bool,
+    pub broken: bool,
+    pub catching_up: bool,
+    pub name: String,
+    pub sent: String,
+    /// How much isn't there yet, and about when it gets there.
+    pub waiting: Option<(String, String)>,
 }
 
 pub struct Commit {
@@ -65,6 +78,7 @@ struct Page {
     tools: Option<Vec<Row>>,
     tokens: Option<ProjectView>,
     commits: Vec<Commit>,
+    hackatime: Option<HackatimeView>,
 }
 
 #[derive(serde::Deserialize)]
@@ -272,7 +286,34 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
             }
         })
         .collect();
+    let open = ctx.session.as_ref().is_some_and(|s| own && super::hackatime_sync::open_to(&st, s));
+    let broken = open && hackatime_sync::link(&c, u.id).await?.is_some_and(|l| l.broken);
     drop(c);
+    let hackatime = if open {
+        let status = hackatime_sync::status(&st, u.id, &u.username, &project, t).await?;
+        Some(match status {
+            Some(h) => HackatimeView {
+                on: h.enabled,
+                stopped: !h.enabled,
+                broken: broken && h.enabled,
+                catching_up: h.enabled && !h.caught_up,
+                name: h.name,
+                sent: short(h.sent),
+                waiting: h.waiting.map(|(secs, at)| (short(secs), DateTime::from_timestamp(at, 0).map_or_else(String::new, |d| d.with_timezone(&tz).format("%H:%M").to_string()))),
+            },
+            None => HackatimeView {
+                on: false,
+                stopped: false,
+                broken: false,
+                catching_up: false,
+                name: hackatime_sync::name_for(&project),
+                sent: String::new(),
+                waiting: None,
+            },
+        })
+    } else {
+        None
+    };
 
     let name = u.display_name.clone().unwrap_or_else(|| u.username.clone());
     let description = format!("{name} has spent {} of focus time on {project} with Kairos, {} of it this week.", spoken(total), spoken(week));
@@ -303,6 +344,7 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
         tools,
         tokens: token_view,
         commits,
+        hackatime,
     })
 }
 

@@ -70,7 +70,6 @@ api_key = {{ k }}</pre>
                 {%- else -%}
                   {{ p.id }}
                 {%- endif -%}
-                {%- if let Some(t) = p.hackatime_sent %} <span class="muted small">{{ t }} sent to Hackatime</span>{% endif -%}
               </span>
               {% if merge_targets.len() > 1 %}
                 <form method="post" action="/settings/projects/merge" class="inline">
@@ -95,17 +94,6 @@ api_key = {{ k }}</pre>
                   <input type="hidden" name="hidden" value="1"><button class="btn light px">Hide</button>
                 {% endif %}
               </form>
-              {% if hackatime.available %}
-                <form method="post" action="/settings/projects/hackatime">
-                  <input type="hidden" name="csrf" value="{{ base.csrf }}">
-                  <input type="hidden" name="project" value="{{ p.id }}">
-                  {% if p.hackatime_on %}
-                    <input type="hidden" name="on" value="0"><button class="btn light px">Stop sending</button>
-                  {% else %}
-                    <input type="hidden" name="on" value="1"><button class="btn light px">Send to Hackatime</button>
-                  {% endif %}
-                </form>
-              {% endif %}
             </li>
             {% for m in p.merged %}
               <li class="sub">
@@ -126,7 +114,7 @@ api_key = {{ k }}</pre>
   <section id="hackatime">
     <h2>Hackatime</h2>
     <div class="card px">
-      <p class="muted">Send your focus time to Hackatime as its own project, like "kairos - myapp". Turn it on for each project above.</p>
+      <p class="muted">Send your focus time to Hackatime as its own project, like "kairos - myapp". Turn it on from a project's page.</p>
       {% if hackatime.connected %}
         {% if hackatime.broken %}
           <p>Hackatime needs you to sign in again.</p>
@@ -139,8 +127,6 @@ api_key = {{ k }}</pre>
           <button class="btn light px">Disconnect</button>
         </form>
         <p class="muted small">What's already sent stays on Hackatime.</p>
-      {% else %}
-        <a class="btn px" href="/settings/hackatime/connect">Connect Hackatime</a>
       {% endif %}
     </div>
   </section>

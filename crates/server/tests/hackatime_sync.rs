@@ -218,7 +218,7 @@ fn state_of(location: &str) -> String {
 async fn connecting_signs_in_to_hackatime_and_seals_the_token() {
     let (app, f) = setup().await;
     let (mut b, me) = signed_in(&app).await;
-    assert!(b.get("/settings").await.body.contains("Connect Hackatime"));
+    assert!(b.get("/settings").await.body.contains("Turn it on from a project's page."));
 
     let sign_ins = row_count(&app, "SELECT count(*) FROM auth_flows").await;
     let go = b.get("/settings/hackatime/connect").await;
@@ -303,48 +303,92 @@ async fn another_persons_state_an_old_one_and_a_cancelled_one_connect_nothing() 
     app.finish().await;
 }
 
+/// Where the page Kairos hands over to sends the person.
+fn handoff_to(body: &str) -> String {
+    body.split('"').find(|s| s.starts_with("http") && s.contains("/oauth/authorize?")).expect("a link to Hackatime").replace("&#38;", "&").replace("&amp;", "&")
+}
+
 #[tokio::test]
-async fn turning_a_project_on_needs_a_working_link() {
-    let (app, _f) = setup().await;
+async fn sending_a_project_signs_in_to_hackatime_first_when_needed() {
+    let (app, f) = setup().await;
     let (mut b, me) = signed_in(&app).await;
+    let name = username(&app, me.uid).await;
     project(&app, me.uid, "sam/game").await;
+    let page_path = format!("/@{name}/p/sam/game");
     let csrf = b.csrf().await;
-    let r = toggle(&mut b, &csrf, "sam/game", "1").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert!(r.body.contains("Connect Hackatime first."));
-    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_sync").await, 0);
+    for bad in ["", "nope/never"] {
+        let r = toggle(&mut b, &csrf, bad, "1").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_flows").await, 0);
 
-    link(&app, me.uid).await;
-    let r = toggle(&mut b, &csrf, "", "1").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = toggle(&mut b, &csrf, "nope/never", "1").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_sync").await, 0);
-
-    let r = toggle(&mut b, &csrf, "sam/game", "1").await;
-    assert_eq!((r.status, r.location().as_str()), (StatusCode::SEE_OTHER, "/settings?done=hackatime_on#projects"), "{}", r.body);
+    let r = b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/game"), ("on", "1"), ("next", &format!("{page_path}#hackatime"))]).await;
+    assert_eq!(r.status, StatusCode::OK, "a page that moves on to Hackatime, not a redirect: {}", r.body);
+    let url = handoff_to(&r.body);
+    assert!(url.starts_with(&format!("{}/oauth/authorize?", app.st.config.hackatime_url)), "{url}");
+    let q = query_of(&url);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_sync").await, 0, "nothing is on before the sign-in is done");
+    f.codes.lock().unwrap().insert("code-1".into(), q["code_challenge"].clone());
+    let back = b.get(&format!("/settings/hackatime/callback?code=code-1&state={}", q["state"])).await;
+    assert_eq!((back.status, back.location()), (StatusCode::SEE_OTHER, format!("{page_path}#hackatime")), "{}", back.body);
     let c = app.st.pool.get().await.unwrap();
     let row = c.query_one("SELECT project, name, enabled, enabled_at FROM hackatime_sync", &[]).await.unwrap();
     assert_eq!((row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, bool>(2)), ("sam/game".into(), "kairos - sam/game".into(), true));
     let at: std::time::SystemTime = row.get(3);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links WHERE broken_at IS NULL").await, 1);
+    assert!(b.get(&page_path).await.body.contains("Stop sending"));
 
-    let page = b.get("/settings").await;
-    assert!(page.body.contains("Stop sending"), "{}", page.body);
-    let r = toggle(&mut b, &csrf, "sam/game", "0").await;
-    assert_eq!(r.location(), "/settings?done=hackatime_off#projects");
-    assert!(b.get("/settings").await.body.contains("Send to Hackatime"));
+    let r = b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/game"), ("on", "0"), ("next", &page_path)]).await;
+    assert_eq!((r.status, r.location()), (StatusCode::SEE_OTHER, page_path.clone()));
+    let page = b.get(&page_path).await;
+    assert!(page.body.contains("Stopped. What's already sent stays on Hackatime."), "{}", page.body);
+    assert!(page.body.contains("Send to Hackatime"));
     let r = toggle(&mut b, &csrf, "sam/game", "1").await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "already signed in, so it just turns on");
     let rows = c.query("SELECT enabled, enabled_at FROM hackatime_sync", &[]).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].get::<_, bool>(0));
     assert_eq!(rows[0].get::<_, std::time::SystemTime>(1), at, "back on keeps the first time and the name");
 
     app.exec("UPDATE hackatime_links SET broken_at = now()").await;
+    assert!(b.get(&page_path).await.body.contains("Hackatime needs you to sign in again."));
     let r = toggle(&mut b, &csrf, "sam/game", "0").await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "turning off never needs a link");
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "turning off never needs a sign-in");
     let r = toggle(&mut b, &csrf, "sam/game", "1").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a broken link can't turn anything on");
+    assert_eq!(r.status, StatusCode::OK, "a broken sign-in signs in again first");
+    let q = query_of(&handoff_to(&r.body));
+    f.codes.lock().unwrap().insert("code-2".into(), q["code_challenge"].clone());
+    let back = b.get(&format!("/settings/hackatime/callback?code=code-2&state={}", q["state"])).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links WHERE broken_at IS NULL").await, 1);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_sync WHERE enabled").await, 1);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn the_project_page_says_how_much_is_on_hackatime_and_what_comes_next() {
+    let (app, _f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    let name = username(&app, me.uid).await;
+    project(&app, me.uid, "sam/game").await;
+    let page_path = format!("/@{name}/p/sam/game");
+    assert!(b.get(&page_path).await.body.contains("Send your focus time on this project to Hackatime as \"kairos - sam/game\"."));
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
+    assert!(b.get(&page_path).await.body.contains("Sending your past time to Hackatime. This takes a few minutes."));
+
+    sync::run(&app.st, NOW).await.unwrap();
+    let page = b.get(&page_path).await.body;
+    assert!(page.contains("On Hackatime as \"kairos - sam/game\": 18m."), "1200 s less the first two minutes: {page}");
+    assert!(!page.contains("more goes there"));
+
+    // Half an hour of work that ended half an hour ago hasn't settled yet. It comes after earlier beats, so all of it counts.
+    let ago = kairos_server::util::now() - D;
+    span(&app, &me, "editing", "sam/game", ago - 3600.0, ago - 1800.0).await;
+    let page = b.get(&page_path).await.body;
+    let hint = page.split("id=\"hackatime\"").nth(1).unwrap_or(&page);
+    assert!(hint.contains("30m more goes there around "), "{hint}");
     app.finish().await;
 }
 
@@ -361,7 +405,7 @@ async fn the_hackatime_name_does_not_follow_a_rename() {
 
     app.exec(&format!("INSERT INTO project_aliases (user_id, alias, canonical) VALUES ({}, 'sam/game', 'sam/renamed')", me.uid)).await;
     project(&app, me.uid, "sam/renamed").await;
-    let page = b.get("/settings").await;
+    let page = b.get(&format!("/@{name}/p/sam/renamed")).await;
     assert!(page.body.contains("Stop sending"), "the renamed project shows the state it had");
 
     b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/renamed"), ("on", "0")]).await;
@@ -664,7 +708,9 @@ async fn without_a_server_key_the_feature_is_off() {
     project(&app, me.uid, "sam/game").await;
     span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
     let page = b.get("/settings").await;
-    assert!(!page.body.contains("Hackatime") && !page.body.contains("Send to Hackatime"), "{}", page.body);
+    assert!(!page.body.contains("Hackatime"), "{}", page.body);
+    let name = username(&app, me.uid).await;
+    assert!(!b.get(&format!("/@{name}/p/sam/game")).await.body.contains("Hackatime"));
     assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::NOT_FOUND);
     let csrf = b.csrf().await;
     let r = b.post("/settings/projects/hackatime", &[("csrf", &csrf), ("project", "sam/game"), ("on", "1")]).await;
@@ -696,7 +742,9 @@ async fn only_admins_get_it_for_now() {
     project(&app, me.uid, "sam/game").await;
     app.exec("UPDATE users SET role = 'user'").await;
     let page = b.get("/settings").await;
-    assert!(!page.body.contains("Connect Hackatime") && !page.body.contains("Send to Hackatime"), "{}", page.body);
+    assert!(!page.body.contains("id=\"hackatime\""), "{}", page.body);
+    let name = username(&app, me.uid).await;
+    assert!(!b.get(&format!("/@{name}/p/sam/game")).await.body.contains("Send to Hackatime"));
     assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::NOT_FOUND);
     assert_eq!(b.get("/settings/hackatime/callback?code=x&state=y").await.status, StatusCode::NOT_FOUND);
     let csrf = b.csrf().await;

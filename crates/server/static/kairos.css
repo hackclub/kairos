@@ -1413,6 +1413,10 @@ p code {
   margin: 0;
 }
 
+.hint.owner + .hint.owner {
+  margin-top: 8px;
+}
+
 .repo {
   margin: 24px 0 0;
   font: 400 14px/1.4 'IBM Plex Mono',monospace;

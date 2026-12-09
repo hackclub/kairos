@@ -173,7 +173,9 @@ pub async fn link(c: &impl GenericClient, user_id: i64) -> Result<Option<Link>> 
 
 pub struct SyncRow {
     pub project: String,
+    pub name: String,
     pub enabled: bool,
+    pub caught_up: bool,
     pub sent: f64,
 }
 
@@ -181,7 +183,7 @@ pub struct SyncRow {
 pub async fn syncs(c: &impl GenericClient, user_id: i64) -> Result<Vec<SyncRow>> {
     let rows = c
         .query(
-            "SELECT s.project, s.enabled, COALESCE(b.secs, 0)::float8
+            "SELECT s.project, s.name, s.enabled, s.caught_up, COALESCE(b.secs, 0)::float8
              FROM hackatime_sync s LEFT JOIN (
                 SELECT project, sum(gap) AS secs FROM (
                     SELECT project, LEAST(COALESCE(ts - lag(ts) OVER (PARTITION BY project ORDER BY ts), 0), 120) AS gap
@@ -192,7 +194,42 @@ pub async fn syncs(c: &impl GenericClient, user_id: i64) -> Result<Vec<SyncRow>>
             &[&user_id],
         )
         .await?;
-    Ok(rows.iter().map(|r| SyncRow { project: r.get(0), enabled: r.get(1), sent: r.get(2) }).collect())
+    Ok(rows.iter().map(|r| SyncRow { project: r.get(0), name: r.get(1), enabled: r.get(2), caught_up: r.get(3), sent: r.get(4) }).collect())
+}
+
+/// What Hackatime credits `new` with next to `own`: the gap to the beat before each, at most 120 s.
+fn gained(own: &[i64], new: &[i64]) -> i64 {
+    let all: BTreeSet<i64> = own.iter().chain(new).copied().collect();
+    new.iter().map(|t| all.range(..*t).next_back().map_or(0, |p| (t - p).min(GAP))).sum()
+}
+
+pub struct Status {
+    pub name: String,
+    pub enabled: bool,
+    pub caught_up: bool,
+    pub sent: f64,
+    /// Seconds that aren't on Hackatime yet, and about when the last of them gets there.
+    pub waiting: Option<(f64, i64)>,
+}
+
+/// How a project stands on Hackatime, from the row that sends it (or the first one that did).
+pub async fn status(st: &St, user_id: i64, username: &str, canonical: &str, now: f64) -> Result<Option<Status>> {
+    let c = st.pool.get().await?;
+    let map = aliases::map(&c, user_id).await?;
+    let rows = syncs(&c, user_id).await?;
+    drop(c);
+    let mine: Vec<&SyncRow> = rows.iter().filter(|r| aliases::canonical(&map, &r.project) == canonical).collect();
+    let Some(row) = mine.iter().find(|r| r.enabled).or(mine.first()) else { return Ok(None) };
+    let mut waiting = None;
+    if row.enabled && row.caught_up {
+        let now = now.floor() as i64;
+        if let Some(p) = plan_user(st, user_id, username, now).await?.into_iter().find(|p| p.project == row.project && p.seconds > 0) {
+            // Each beat goes on the first pass after it settles.
+            let at = p.beats.last().map_or(now, |t| t + SETTLE).max(now) + 300;
+            waiting = Some((p.seconds as f64, at));
+        }
+    }
+    Ok(Some(Status { name: row.name.clone(), enabled: row.enabled, caught_up: row.caught_up, sent: row.sent, waiting }))
 }
 
 enum Fail {
@@ -280,6 +317,7 @@ struct Planned {
     entity: String,
     name: String,
     beats: Vec<i64>,
+    seconds: i64,
     caught_up: bool,
 }
 
@@ -346,7 +384,8 @@ async fn plan_user(st: &St, user_id: i64, username: &str, cutoff: i64) -> Result
         let beats = plan(&target_of(mine, w.since, cutoff), &w.own, &w.others);
         if !beats.is_empty() || !w.caught_up {
             let entity = format!("{}{}", st.config.public_url, project_path(username, &w.canonical));
-            out.push(Planned { project: w.project, entity, name: w.name, beats, caught_up: w.caught_up });
+            let seconds = gained(&w.own, &beats);
+            out.push(Planned { project: w.project, entity, name: w.name, beats, seconds, caught_up: w.caught_up });
         }
     }
     Ok(out)
@@ -542,6 +581,13 @@ mod tests {
     fn only_credit_whose_project_is_final_is_sent() {
         use kairos_core::credit::{FILL_SECS, TURN_MAX_SECS};
         assert!(SETTLE as f64 >= FILL_SECS.max(TURN_MAX_SECS) + crate::credit::SETTLE, "a beat sent can't move to another project");
+    }
+
+    #[test]
+    fn what_new_beats_add_follows_the_gap_to_the_one_before() {
+        assert_eq!(gained(&[], &[1120, 1180, 1240]), 120);
+        assert_eq!(gained(&[1000], &[1060, 1500]), 60 + 120);
+        assert_eq!(gained(&[1000, 2000], &[1500]), 120, "a beat before an old one counts only its own gap");
     }
 
     #[test]

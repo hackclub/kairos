@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block meta %}<meta http-equiv="refresh" content="0;url={{ to }}">{% endblock %}
+
+{% block body %}
+  <div class="solo">
+    <div class="card px">
+      <h1>Signing in to Hackatime</h1>
+      <p>Taking you to Hackatime. You'll come back here once you sign in.</p>
+      <p class="late">If nothing happened, click continue.</p>
+      <a class="btn px late" href="{{ to }}">Continue</a>
+    </div>
+  </div>
+{% endblock %}

@@ -49,6 +49,33 @@
         {% endif %}
       </form>
     </div>
+    {% if let Some(h) = hackatime %}
+      <div class="hint px owner" id="hackatime">
+        {% if h.broken %}
+          <p>Hackatime needs you to sign in again.</p>
+        {% else if h.catching_up %}
+          <p>Sending your past time to Hackatime. This takes a few minutes.</p>
+        {% else if h.on %}
+          <p>On Hackatime as "{{ h.name }}": {{ h.sent }}.{% if let Some(w) = h.waiting %} {{ w.0 }} more goes there around {{ w.1 }}.{% endif %}</p>
+        {% else if h.stopped %}
+          <p>Stopped. What's already sent stays on Hackatime.</p>
+        {% else %}
+          <p>Send your focus time on this project to Hackatime as "{{ h.name }}".</p>
+        {% endif %}
+        <form method="post" action="/settings/projects/hackatime">
+          <input type="hidden" name="csrf" value="{{ base.csrf }}">
+          <input type="hidden" name="project" value="{{ project }}">
+          <input type="hidden" name="next" value="{{ path }}#hackatime">
+          {% if h.broken %}
+            <input type="hidden" name="on" value="1"><button class="btn light px">Sign in again</button>
+          {% else if h.on %}
+            <input type="hidden" name="on" value="0"><button class="btn light px">Stop sending</button>
+          {% else %}
+            <input type="hidden" name="on" value="1"><button class="btn light px">Send to Hackatime</button>
+          {% endif %}
+        </form>
+      </div>
+    {% endif %}
   {% endif %}
   {% if let Some(r) = repo %}
     <p class="repo"><a href="{{ r }}" rel="noopener noreferrer nofollow">{{ r }}</a></p>

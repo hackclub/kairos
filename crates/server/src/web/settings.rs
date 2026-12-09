@@ -16,7 +16,7 @@ use crate::accounts::{self, check_username};
 use crate::aliases::{self, canon_projects};
 use crate::auth::{clear_session, Session, SignedIn};
 use crate::{audit, credit, hackatime_sync, labels, live, tokens};
-use crate::util::{clean, err, human, now, Res};
+use crate::util::{clean, err, now, Res};
 use crate::St;
 
 pub fn timezones() -> &'static [&'static str] {
@@ -45,8 +45,6 @@ pub struct ProjectRow {
     pub hidden: bool,
     pub repo_url: Option<String>,
     pub merged: Vec<String>,
-    pub hackatime_on: bool,
-    pub hackatime_sent: Option<String>,
 }
 
 pub struct HackatimeBox {
@@ -137,7 +135,6 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
     for (alias, canonical) in &alias_map {
         merged.entry(canonical.clone()).or_default().push(alias.clone());
     }
-    let syncs = hackatime_sync::syncs(&c, s.user.id).await?;
     let projects: Vec<ProjectRow> = c
         .query(&format!("SELECT id, hidden, repo_url FROM {} p ORDER BY last_seen DESC LIMIT 200", canon_projects!()), &[&s.user.id])
         .await?
@@ -146,16 +143,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
             let id: String = r.get(0);
             let mut merged = merged.remove(&id).unwrap_or_default();
             merged.sort();
-            let mine: Vec<&hackatime_sync::SyncRow> = syncs.iter().filter(|y| aliases::canonical(&alias_map, &y.project) == id).collect();
-            let sent: f64 = mine.iter().map(|y| y.sent).sum();
-            ProjectRow {
-                id,
-                hidden: r.get(1),
-                repo_url: r.get(2),
-                merged,
-                hackatime_on: mine.iter().any(|y| y.enabled),
-                hackatime_sent: (sent > 0.0).then(|| human(sent)),
-            }
+            ProjectRow { id, hidden: r.get(1), repo_url: r.get(2), merged }
         })
         .collect();
     let link = hackatime_sync::link(&c, s.user.id).await?;
