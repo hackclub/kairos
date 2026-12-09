@@ -318,13 +318,15 @@ fn vs_code(want: &str) -> Result<(String, String)> {
         "macos" => "darwin-universal",
         _ => "win32-x64-archive",
     };
+    if want != "latest" {
+        // The fragment only names the download, curl never sends it.
+        let ext = if OS == "linux" { "tar.gz" } else { "zip" };
+        return Ok((want.to_string(), format!("https://update.code.visualstudio.com/{want}/{system}/stable#VSCode-{system}.{ext}")));
+    }
     let api = format!("https://update.code.visualstudio.com/api/update/{system}/stable/latest");
     let latest: Value = serde_json::from_str(&output(Command::new("curl").args(["-fsSL", "--retry", "3", &api]))?).context("VS Code's update service")?;
     let version = latest["productVersion"].as_str().context("VS Code's update service named no version")?.to_string();
     let url = latest["url"].as_str().context("VS Code's update service gave no url")?.to_string();
-    if want != "latest" && want != version {
-        bail!("the lab only gets the newest VS Code, {version}, not {want}");
-    }
     Ok((version, url))
 }
 
@@ -438,7 +440,8 @@ pub struct Editor {
 impl Editor {
     /// The newest VS Code, before kairosd starts: downloading and unpacking it in the lab's terminal would show there.
     pub fn install(tools: &Path) -> Result<PathBuf> {
-        let (exe, version) = find("vscode").context("the lab has no VS Code")?.install("latest", tools)?;
+        let want = std::env::var("VSCODE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "latest".into());
+        let (exe, version) = find("vscode").context("the lab has no VS Code")?.install(&want, tools)?;
         eprintln!("lab: in VS Code {version}");
         Ok(exe)
     }
