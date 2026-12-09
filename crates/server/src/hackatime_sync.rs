@@ -24,6 +24,8 @@ use crate::web::pages::project_path;
 use crate::St;
 
 pub type Iv = (i64, i64);
+/// An interval in fractional seconds, the way Kairos credits time.
+pub type Span = (f64, f64);
 
 pub const SETTLE: i64 = 6 * 3600;
 const LATE: i64 = 7 * 86400;
@@ -110,14 +112,10 @@ fn minus(target: &[Iv], taken: &[Iv]) -> Vec<Iv> {
     out
 }
 
-/// Credited seconds of the spans inside [lo, hi], each interval rounded inward to whole seconds.
-pub fn target_of(spans: impl IntoIterator<Item = (f64, f64)>, lo: i64, hi: i64) -> Vec<Iv> {
+/// Credited time of the spans inside [lo, hi], fractions of a second kept.
+pub fn target_of(spans: impl IntoIterator<Item = Span>, lo: i64, hi: i64) -> Vec<Span> {
     let clipped = spans.into_iter().map(|(s, e)| (s.max(lo as f64), e.min(hi as f64))).filter(|(s, e)| e > s).collect();
     union(clipped)
-        .into_iter()
-        .map(|(s, e)| (s.ceil() as i64, e.floor() as i64))
-        .filter(|(s, e)| e > s)
-        .collect()
 }
 
 /// What each beat can at most be credited with: the gap to the one before it up to 120 s, the first beat counted as if
@@ -164,8 +162,9 @@ pub fn plan(target: &[Iv], own: &[i64], others: &[Iv]) -> Vec<i64> {
     out
 }
 
-fn total(iv: &[Iv]) -> i64 {
-    iv.iter().map(|(s, e)| e - s).sum()
+/// The whole seconds in `iv`.
+fn secs(iv: &[Span]) -> i64 {
+    iv.iter().map(|(s, e)| e - s).sum::<f64>().floor() as i64
 }
 
 /// The local day `t` falls in, as [start, end).
@@ -176,12 +175,12 @@ fn day_of(tz: Tz, t: i64) -> Iv {
 }
 
 /// `iv` cut where local days end, by day.
-pub fn split(tz: Tz, iv: &[Iv]) -> BTreeMap<Iv, Vec<Iv>> {
-    let mut out: BTreeMap<Iv, Vec<Iv>> = BTreeMap::new();
+pub fn split(tz: Tz, iv: &[Span]) -> BTreeMap<Iv, Vec<Span>> {
+    let mut out: BTreeMap<Iv, Vec<Span>> = BTreeMap::new();
     for &(mut s, e) in iv {
         while s < e {
-            let day = day_of(tz, s);
-            let cut = e.min(day.1);
+            let day = day_of(tz, s.floor() as i64);
+            let cut = e.min(day.1 as f64);
             out.entry(day).or_default().push((s, cut));
             s = cut;
         }
@@ -191,28 +190,44 @@ pub fn split(tz: Tz, iv: &[Iv]) -> BTreeMap<Iv, Vec<Iv>> {
 
 /// What `beats` cover each local day, by day start.
 pub fn covered_by_day(tz: Tz, beats: &[i64]) -> HashMap<i64, i64> {
-    split(tz, &cover(beats)).into_iter().map(|(day, list)| (day.0, total(&list))).collect()
+    let covers: Vec<Span> = cover(beats).into_iter().map(|(s, e)| (s as f64, e as f64)).collect();
+    split(tz, &covers).into_iter().map(|(day, list)| (day.0, secs(&list))).collect()
+}
+
+/// A block in whole seconds, from the whole second at or after its start less what rounding took off the blocks before it
+/// (`carry`) to the whole second at or below its end. Returns it and what rounding took off up to and including it.
+fn round((s, e): Span, carry: f64) -> (Iv, f64) {
+    let iv = ((s - carry).ceil() as i64, e.floor() as i64);
+    (iv, carry + (e - s) - (iv.1 - iv.0) as f64)
 }
 
 /// Where a day's credit goes on Hackatime, which can't credit less than two minutes that stand alone. Pieces add up as
 /// they come: one less than two minutes after the last block joins it, otherwise they go out once they reach two
 /// minutes, ending where the last of them ends. When the day is over, what's left joins its last block. Every block ends
 /// by the end of the pieces it holds.
-pub fn blocks(pieces: &[Iv], complete: bool) -> Vec<Iv> {
-    let mut out: Vec<Iv> = Vec::new();
-    let mut pool = 0;
+///
+/// Fractions of a second add up in the pool and are only rounded away on the blocks: each block hands what rounding took
+/// off it to the next one, which starts that much earlier (the blocks are at least two minutes apart). What rounding has
+/// taken off up to any block stays under two seconds, so a finished day's blocks add up to its credit less two seconds,
+/// and never to more. A block's start doesn't move as its last piece grows, only its end does.
+pub fn blocks(pieces: &[Span], complete: bool) -> Vec<Iv> {
+    let gap = GAP as f64;
+    let mut out: Vec<Span> = Vec::new();
+    let mut carry = 0.0;
+    let mut pool = 0.0;
     for &(s, e) in pieces {
         pool += e - s;
-        match out.last_mut() {
-            Some(last) if s - last.1 < GAP => {
-                last.1 += pool;
-                pool = 0;
-            }
-            _ if pool >= GAP => {
-                out.push((e - pool, e));
-                pool = 0;
-            }
-            _ => {}
+        if let Some(last) = out.last_mut().filter(|l| s - l.1 < gap) {
+            last.1 += pool;
+            pool = 0.0;
+            continue;
+        }
+        let next = out.last().map_or(0.0, |&b| round(b, carry).1);
+        let (start, end) = ((e - pool - next).ceil() as i64, e.floor() as i64);
+        if end - start >= GAP {
+            carry = next;
+            out.push((e - pool, e));
+            pool = 0.0;
         }
     }
     if complete {
@@ -220,21 +235,28 @@ pub fn blocks(pieces: &[Iv], complete: bool) -> Vec<Iv> {
             last.1 += pool;
         }
     }
-    out
+    let mut carry = 0.0;
+    out.into_iter()
+        .map(|b| {
+            let (iv, left) = round(b, carry);
+            carry = left;
+            iv
+        })
+        .collect()
 }
 
 /// A project's new beats, day by day (`days` are local days with Kairos's pieces in them). A day gets at most what Kairos
 /// credited it less what the project's names already cover there (`have`), and at most what the day has `left` across
 /// all of the person's synced projects, so time another project already sent (before an unmerge) doesn't go again.
 /// `others` is what the project's other names cover.
-pub fn plan_days(days: &[(Iv, Vec<Iv>)], cutoff: i64, own: &[i64], others: &[Iv], have: &HashMap<i64, i64>, left: &mut HashMap<i64, i64>) -> Vec<i64> {
+pub fn plan_days(days: &[(Iv, Vec<Span>)], cutoff: i64, own: &[i64], others: &[Iv], have: &HashMap<i64, i64>, left: &mut HashMap<i64, i64>) -> Vec<i64> {
     let mut known: BTreeSet<i64> = own.iter().copied().collect();
     let mut out = Vec::new();
     for (day, mine) in days {
         // Hackatime counts a beat on the day of its time, and a day's end is the next one's start.
-        let mine: Vec<Iv> = mine.iter().map(|&(s, e)| (s, e.min(day.1 - 1))).filter(|(s, e)| e > s).collect();
+        let mine: Vec<Span> = mine.iter().map(|&(s, e)| (s, e.min((day.1 - 1) as f64))).filter(|(s, e)| e > s).collect();
         let room = left.get(&day.0).copied().unwrap_or(0);
-        let mut budget = (total(&mine) - have.get(&day.0).copied().unwrap_or(0)).min(room);
+        let mut budget = (secs(&mine) - have.get(&day.0).copied().unwrap_or(0)).min(room);
         if budget <= 0 {
             continue;
         }
@@ -461,7 +483,7 @@ async fn plan_user(st: &St, user_id: i64, username: &str, tz: Tz, cutoff: i64) -
     }
     drop(c);
     let spans = load_carved(st, user_id, from as f64, cutoff as f64).await.map_err(|e| anyhow!("loading spans: {}", e.status))?;
-    let mut pieces: HashMap<String, Vec<(Iv, Vec<Iv>)>> = HashMap::new();
+    let mut pieces: HashMap<String, Vec<(Iv, Vec<Span>)>> = HashMap::new();
     for canon in rows.iter().map(|r| canonical(&r.0)).collect::<BTreeSet<_>>() {
         let mine = spans.iter().filter(|s| s.project.as_deref() == Some(canon.as_str())).map(|s| (s.start, s.end));
         let days = split(tz, &target_of(mine, from, cutoff)).into_iter().collect();
@@ -469,7 +491,7 @@ async fn plan_user(st: &St, user_id: i64, username: &str, tz: Tz, cutoff: i64) -
     }
     let mut left: HashMap<i64, i64> = HashMap::new();
     for (day, list) in pieces.values().flatten() {
-        *left.entry(day.0).or_default() += total(list);
+        *left.entry(day.0).or_default() += secs(list);
     }
     let mut covered: HashMap<&str, HashMap<i64, i64>> = HashMap::new();
     for r in &rows {
@@ -484,7 +506,7 @@ async fn plan_user(st: &St, user_id: i64, username: &str, tz: Tz, cutoff: i64) -
     let mut out = Vec::new();
     for (row, canon) in senders {
         let since = since_of(row.3);
-        let days: Vec<(Iv, Vec<Iv>)> = pieces[&canon].iter().filter(|(d, _)| d.0 >= since).cloned().collect();
+        let days: Vec<(Iv, Vec<Span>)> = pieces[&canon].iter().filter(|(d, _)| d.0 >= since).cloned().collect();
         let names: Vec<&str> = rows.iter().filter(|s| s.0 != row.0 && canonical(&s.0) == canon).map(|s| s.0.as_str()).collect();
         let others: Vec<Iv> = names.iter().flat_map(|n| cover(&beats[*n])).collect();
         let mut have = covered[row.0.as_str()].clone();
@@ -678,6 +700,15 @@ mod tests {
         sorted.windows(2).map(|w| (w[1] - (w[1] - w[0]).min(GAP), w[1])).collect()
     }
 
+    fn total(iv: &[Iv]) -> i64 {
+        iv.iter().map(|(s, e)| e - s).sum()
+    }
+
+    /// The old whole-second target: each merged interval rounded inward.
+    fn rounded_in(spans: &[Span], lo: i64, hi: i64) -> Vec<Iv> {
+        target_of(spans.iter().copied(), lo, hi).into_iter().map(|(s, e)| (s.ceil() as i64, e.floor() as i64)).filter(|(s, e)| e > s).collect()
+    }
+
     fn inside(target: &[Iv], (s, e): Iv) -> bool {
         e <= s || target.iter().any(|&(ts, te)| ts <= s && e <= te)
     }
@@ -728,12 +759,13 @@ mod tests {
     }
 
     #[test]
-    fn spans_round_inward_and_clip() {
-        assert_eq!(target_of([(100.4, 200.9), (200.9, 300.0)], 0, 1000), vec![(101, 300)]);
-        assert_eq!(target_of([(100.0, 200.0)], 150, 1000), vec![(150, 200)]);
-        assert_eq!(target_of([(100.0, 200.0)], 0, 150), vec![(100, 150)]);
-        assert_eq!(target_of([(100.2, 100.8)], 0, 1000), vec![]);
-        assert_eq!(target_of([(0.0, 10.4), (10.6, 20.0)], 0, 100), vec![(0, 10), (11, 20)]);
+    fn spans_merge_and_clip_and_keep_their_fractions() {
+        assert_eq!(target_of([(100.4, 200.9), (200.9, 300.0)], 0, 1000), vec![(100.4, 300.0)]);
+        assert_eq!(target_of([(100.0, 200.0)], 150, 1000), vec![(150.0, 200.0)]);
+        assert_eq!(target_of([(100.0, 200.0)], 0, 150), vec![(100.0, 150.0)]);
+        assert_eq!(target_of([(100.2, 100.8)], 0, 1000), vec![(100.2, 100.8)]);
+        assert_eq!(target_of([(0.0, 10.4), (10.6, 20.0)], 0, 100), vec![(0.0, 10.4), (10.6, 20.0)]);
+        assert_eq!(target_of([(100.0, 100.0), (50.0, 40.0)], 0, 1000), vec![]);
     }
 
     #[test]
@@ -803,7 +835,8 @@ mod tests {
                 if let Some(p) = sent.iter().copied().filter(|t| *t < since).max() {
                     own.insert(0, p);
                 }
-                let target = target_of(spans.iter().map(|&(s, e)| (s as f64, e as f64)), since, cutoff);
+                let all: Vec<Span> = spans.iter().map(|&(s, e)| (s as f64, e as f64)).collect();
+                let target = rounded_in(&all, since, cutoff);
                 let fresh = plan(&target, &own, &[]);
                 assert!(fresh.iter().all(|t| !sent.contains(t)), "seed {seed}: a beat was sent twice");
                 assert!(fresh.windows(2).all(|w| w[0] < w[1]), "seed {seed}: beats are ascending");
@@ -814,7 +847,7 @@ mod tests {
                 }
                 sent.extend(fresh);
                 sent.sort_unstable();
-                let whole = target_of(spans.iter().map(|&(s, e)| (s as f64, e as f64)), 0, cutoff);
+                let whole = rounded_in(&all, 0, cutoff);
                 let credits = credited(&sent);
                 assert!(credits.iter().all(|c| inside(&whole, *c)), "seed {seed}: credited {credits:?} outside {whole:?}");
                 assert!(total(&credits) <= total(&whole), "seed {seed}: more credited than Kairos has");
@@ -824,16 +857,16 @@ mod tests {
 
     #[test]
     fn small_pieces_add_up_into_blocks_that_stay_in_their_day() {
-        assert_eq!(blocks(&[(0, 60), (100, 160)], false), vec![(40, 160)]);
-        assert_eq!(blocks(&[(0, 60), (100, 160), (200, 210)], false), vec![(40, 170)], "a piece soon after a block joins it");
-        assert_eq!(blocks(&[(0, 150), (1000, 1010)], false), vec![(0, 150)], "a lone bit waits for the day to end");
-        assert_eq!(blocks(&[(0, 150), (1000, 1010)], true), vec![(0, 160)]);
-        assert_eq!(blocks(&[(0, 50), (1000, 1050)], true), vec![], "a day with less than two minutes in all sends nothing");
+        assert_eq!(blocks(&[(0.0, 60.0), (100.0, 160.0)], false), vec![(40, 160)]);
+        assert_eq!(blocks(&[(0.0, 60.0), (100.0, 160.0), (200.0, 210.0)], false), vec![(40, 170)], "a piece soon after a block joins it");
+        assert_eq!(blocks(&[(0.0, 150.0), (1000.0, 1010.0)], false), vec![(0, 150)], "a lone bit waits for the day to end");
+        assert_eq!(blocks(&[(0.0, 150.0), (1000.0, 1010.0)], true), vec![(0, 160)]);
+        assert_eq!(blocks(&[(0.0, 50.0), (1000.0, 1050.0)], true), vec![], "a day with less than two minutes in all sends nothing");
     }
 
     #[test]
     fn a_choppy_day_goes_out_whole_once_it_is_over() {
-        let pieces: Vec<Iv> = (0..60).map(|i| (1000 + i * 60, 1006 + i * 60)).collect();
+        let pieces: Vec<Span> = (0..60).map(|i| (1000.0 + i as f64 * 60.0, 1006.0 + i as f64 * 60.0)).collect();
         let days = vec![((0, 86_400), pieces.clone())];
         let mut left = HashMap::from([(0, 360)]);
         let sent = plan_days(&days, 86_400, &[], &[], &HashMap::new(), &mut left);
@@ -842,30 +875,32 @@ mod tests {
     }
 
     #[test]
-    fn a_day_on_hackatime_never_gets_more_than_kairos_credited_it() {
+    fn a_day_on_hackatime_gets_what_kairos_credited_it_to_within_a_few_seconds_and_never_more() {
         let base = 1_780_272_000;
+        let fraction = |rng: &mut Rng| rng.next(1000) as f64 / 1000.0;
         for seed in 1..150u64 {
             let tz = if seed % 2 == 0 { chrono_tz::UTC } else { chrono_tz::Asia::Kolkata };
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-            let mut spans: Vec<Iv> = Vec::new();
+            let mut spans: Vec<Span> = Vec::new();
             let mut t = base;
             while t < base + 4 * 86_400 {
                 let pause = if rng.next(6) == 0 { 6 * 3600 } else { 300 };
                 t += rng.next(pause) + 1;
                 let long = rng.next(8) == 0;
-                let len = rng.next(if long { 3600 } else { 40 }) + 1;
-                spans.push((t, t + len));
-                t += len;
+                let len = rng.next(if long { 3600 } else { 40 });
+                let start = t as f64 + fraction(&mut rng);
+                spans.push((start, start + len as f64 + fraction(&mut rng)));
+                t += len + 1;
             }
-            let pieces_at = |cutoff: i64| split(tz, &target_of(spans.iter().map(|&(s, e)| (s as f64, e as f64)), base, cutoff));
+            let pieces_at = |cutoff: i64| split(tz, &target_of(spans.iter().copied(), base, cutoff));
             let mut sent: Vec<i64> = Vec::new();
             let mut cutoff = base;
             for pass in 0.. {
                 let last = cutoff > base + 6 * 86_400;
                 cutoff += rng.next(4 * 3600) + 60;
-                let days: Vec<(Iv, Vec<Iv>)> = pieces_at(cutoff).into_iter().collect();
+                let days: Vec<(Iv, Vec<Span>)> = pieces_at(cutoff).into_iter().collect();
                 let have = covered_by_day(tz, &sent);
-                let mut left: HashMap<i64, i64> = days.iter().map(|(d, l)| (d.0, total(l) - have.get(&d.0).copied().unwrap_or(0))).collect();
+                let mut left: HashMap<i64, i64> = days.iter().map(|(d, l)| (d.0, secs(l) - have.get(&d.0).copied().unwrap_or(0))).collect();
                 let mut fresh = plan_days(&days, cutoff, &sent, &[], &have, &mut left);
                 assert!(fresh.iter().all(|t| *t <= cutoff && !sent.contains(t)), "seed {seed} pass {pass}: a beat sent twice or past the cutoff");
                 if !last && rng.next(3) == 0 {
@@ -873,7 +908,7 @@ mod tests {
                 }
                 sent.extend(fresh);
                 sent.sort_unstable();
-                let kairos: HashMap<i64, i64> = pieces_at(cutoff).into_iter().map(|(d, l)| (d.0, total(&l))).collect();
+                let kairos: HashMap<i64, f64> = pieces_at(cutoff).into_iter().map(|(d, l)| (d.0, l.iter().map(|(s, e)| e - s).sum())).collect();
                 let mut hackatime: HashMap<i64, i64> = HashMap::new();
                 for (s, e) in credited(&sent) {
                     let day = day_of(tz, e);
@@ -881,15 +916,58 @@ mod tests {
                     *hackatime.entry(day.0).or_default() += e - s;
                 }
                 for (day, secs) in &hackatime {
-                    assert!(*secs <= kairos.get(day).copied().unwrap_or(0), "seed {seed} pass {pass}: {secs} on Hackatime for a day Kairos credited {kairos:?}");
+                    let credit = kairos.get(day).copied().unwrap_or(0.0);
+                    assert!(*secs as f64 <= credit, "seed {seed} pass {pass}: {secs} on Hackatime for a day Kairos credited {credit} {kairos:?}");
                 }
                 if last {
-                    let whole: i64 = kairos.values().filter(|s| **s >= GAP).sum();
+                    let first = sent.first().map(|t| day_of(tz, *t).0);
+                    for (day, credit) in &kairos {
+                        // Under two minutes sends nothing, and a little over can still round to under.
+                        if *credit < (GAP + 3) as f64 {
+                            continue;
+                        }
+                        let short = credit - hackatime.get(day).copied().unwrap_or(0) as f64;
+                        let allowed = 3.0 + if Some(*day) == first { GAP as f64 } else { 0.0 };
+                        assert!(short < allowed, "seed {seed}: day {day} is {short} short of the {credit} Kairos credited it");
+                    }
+                    let whole: i64 = kairos.values().filter(|s| **s >= GAP as f64).map(|s| s.floor() as i64).sum();
                     let got: i64 = hackatime.values().sum();
                     assert!(got >= whole - GAP - kairos.len() as i64, "seed {seed}: {got} of {whole} went out");
                     break;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_choppy_day_of_fractions_loses_two_seconds_at_most() {
+        let base = 1_780_272_000;
+        let cutoff = base + 86_400;
+        let spans: Vec<(f64, f64)> = (0..600).map(|i| (base as f64 + 100.3 + i as f64 * 130.0, base as f64 + 107.9 + i as f64 * 130.0)).collect();
+        let days: Vec<_> = split(chrono_tz::UTC, &target_of(spans.iter().copied(), base, cutoff)).into_iter().collect();
+        let mut left = HashMap::from([(base, 4560)]);
+        let sent = plan_days(&days, cutoff, &[], &[], &HashMap::new(), &mut left);
+        let got = total(&cover(&sent));
+        assert!((4558..=4560).contains(&got), "{got} of 4560 went out");
+    }
+
+    #[test]
+    fn rounding_hands_what_it_takes_to_the_next_block() {
+        // Each block is 120.6 s: whole seconds alone would send 119 or 120 of it.
+        let day: Vec<Span> = (0..3).map(|i| (1000.4 + i as f64 * 1000.0, 1121.0 + i as f64 * 1000.0)).collect();
+        let got = blocks(&day, true);
+        assert_eq!(got.iter().map(|(s, e)| e - s).sum::<i64>(), 361);
+        assert!(got.windows(2).all(|w| w[0].1 < w[1].0), "blocks stay apart");
+    }
+
+    #[test]
+    fn a_blocks_start_stays_as_its_last_piece_grows() {
+        let more = |end: f64| blocks(&[(1000.3, 1040.2), (1100.0, 1100.0 + 80.0), (3000.5, end)], false);
+        let first = more(3010.7);
+        for end in [3030.1, 3050.9, 3100.4, 4000.0] {
+            let later = more(end);
+            assert_eq!(later[..first.len()].iter().map(|b| b.0).collect::<Vec<_>>(), first.iter().map(|b| b.0).collect::<Vec<_>>());
+            assert!(later.iter().zip(&first).all(|(l, f)| l.1 >= f.1));
         }
     }
 
