@@ -962,7 +962,8 @@ impl Page {
 /// T3 Code's first run: a welcome page, then a project from a folder on disk, then a thread's message box.
 fn t3_start(page: &mut Page, project: &Path, pick: Option<&Pick>) -> Result<()> {
     // Each run starts from a fresh home, so the welcome page always comes, sometimes a moment after the app's frame.
-    page.wait_for(&["Welcome to T3 Code"], Duration::from_secs(90))?;
+    // 0.1.15 dropped the welcome title, its page starts with the agents.
+    page.wait_for(&["Welcome to T3 Code", "Bring in your projects"], Duration::from_secs(90))?;
     if let Some(p) = pick.filter(|p| p.off) {
         // The list of agents comes once the app has looked for them, the ones it didn't find folded away below.
         let find = format!("document.querySelector('[aria-label=\"Turn on: {}\"]')", p.name);
