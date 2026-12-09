@@ -109,8 +109,11 @@ impl Turn {
     fn meta(&mut self, p: &Value) {
         let source = p.get("source");
         self.known = true;
+        // An object source is a subagent or Codex's own work, except ChatGPT's and Atlas's front ends, which Codex counts
+        // among people's sessions (rollout INTERACTIVE_SESSION_SOURCES).
+        let front_end = |s: &Value| matches!(s.get("custom").and_then(Value::as_str), Some("chatgpt" | "atlas"));
         self.skip = p.get("thread_source").and_then(Value::as_str).is_some_and(|s| s != "user")
-            || source.is_some_and(|s| s.is_object() || s.as_str() == Some("exec"));
+            || source.is_some_and(|s| (s.is_object() && !front_end(s)) || s.as_str() == Some("exec"));
         if let Some(id) = p.get("id").or_else(|| p.get("session_id")).and_then(Value::as_str) {
             self.session = id.to_string();
         }
@@ -745,6 +748,16 @@ mod tests {
             .replace(r#","thread_source":"user""#, "")
             .replace(r#""source":"cli""#, r#""source":{"subagent":{"other":"guardian"}}"#);
         assert!(run(&[&spawned, START, CTX, USER, TOOL, DONE]).is_empty());
+        let internal = META
+            .replace(r#","thread_source":"user""#, "")
+            .replace(r#""source":"cli""#, r#""source":{"internal":"memory_consolidation"}"#);
+        assert!(run(&[&internal, START, CTX, USER, TOOL, DONE]).is_empty());
+        for front in ["chatgpt", "atlas"] {
+            let custom = META.replace(r#""source":"cli""#, &format!(r#""source":{{"custom":"{front}"}}"#));
+            assert_eq!(names(&run(&[&custom, START, CTX, USER, SAY, TOOL, EDIT, FINAL, DONE])), ["prompt", "agent_start", "reply_done"], "{front}");
+        }
+        let scripted = META.replace(r#""source":"cli""#, r#""source":{"custom":"nightly-job"}"#);
+        assert!(names(&run(&[&scripted, START, CTX, USER, SAY, TOOL, EDIT, FINAL, DONE])).iter().all(|n| *n != "prompt"));
     }
 
     #[test]
