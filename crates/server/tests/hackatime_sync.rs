@@ -670,8 +670,28 @@ async fn a_long_history_is_sent_in_full_over_several_passes() {
     let week_later = now + 8.0 * 86_400.0;
     assert!(sync::run(&app.st, week_later).await.unwrap() > 0, "the rest still goes, though it is now older than a week");
     assert_eq!(sync::run(&app.st, week_later).await.unwrap(), 0);
-    assert_eq!(sent_seconds(&app, me.uid).await, hours - 120.0);
+    assert_eq!(sent_seconds(&app, me.uid).await, hours - 120.0 - 1.0, "all but the first two minutes ever and the last second before midnight");
     assert_eq!(times(&f).len(), times(&f).iter().collect::<BTreeSet<_>>().len());
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn bits_of_focus_time_go_out_together_once_the_day_is_over() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    for i in 0..60 {
+        let start = 1000.0 + i as f64 * 60.0;
+        span(&app, &me, "typing", "sam/game", start, start + 6.0).await;
+    }
+    sync::run(&app.st, NOW).await.unwrap();
+    let today = sent_seconds(&app, me.uid).await;
+    assert!(today < 360.0 - 120.0, "the last bits wait for the day to end: {today}");
+    sync::run(&app.st, D + 86_400.0 + sync::SETTLE as f64).await.unwrap();
+    assert_eq!(sent_seconds(&app, me.uid).await, 360.0 - 120.0, "six minutes in all, less the first two minutes ever");
+    let all = offsets(&times(&f));
+    assert!(all.iter().all(|t| (1000..=1000 + 59 * 60 + 6).contains(t)), "it stays where the work was: {all:?}");
     app.finish().await;
 }
 

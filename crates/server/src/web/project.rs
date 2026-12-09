@@ -290,7 +290,7 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
     let broken = open && hackatime_sync::link(&c, u.id).await?.is_some_and(|l| l.broken);
     drop(c);
     let hackatime = if open {
-        let status = hackatime_sync::status(&st, u.id, &u.username, &project, t).await?;
+        let status = hackatime_sync::status(&st, u.id, &u.username, tz, &project, t).await?;
         Some(match status {
             Some(h) => HackatimeView {
                 on: h.enabled,

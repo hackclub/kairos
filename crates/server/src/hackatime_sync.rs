@@ -1,11 +1,13 @@
 //! Sends a person's credited time for chosen projects into their own Hackatime account as heartbeats of a project
 //! named "kairos - <project>". Hackatime credits each project's beats on their own: the gap to the previous beat of
-//! that project, at most 120 s, and 0 for the first. Beats are placed so that what Hackatime credits for them never
-//! reaches outside time Kairos credited itself, so the total on Hackatime is never more than Kairos's own.
+//! that project, at most 120 s, and 0 for the first. So it can't credit a few seconds that stand alone: small pieces of
+//! credit add up and go out together close to where they were earned, inside the same local day. A day on Hackatime
+//! never gets more than Kairos credited it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, bail, Result};
+use chrono_tz::Tz;
 use deadpool_postgres::GenericClient;
 use kairos_core::union;
 use reqwest::{RequestBuilder, Response, StatusCode};
@@ -15,6 +17,7 @@ use serde_json::{json, Value};
 use crate::aliases;
 use crate::api::stats::load_carved;
 use crate::config::Config;
+use crate::credit::{day_start, local_day};
 use crate::util::{clean, random_bytes};
 use crate::web::pages::project_path;
 use crate::St;
@@ -160,6 +163,100 @@ pub fn plan(target: &[Iv], own: &[i64], others: &[Iv]) -> Vec<i64> {
     out
 }
 
+fn total(iv: &[Iv]) -> i64 {
+    iv.iter().map(|(s, e)| e - s).sum()
+}
+
+/// The local day `t` falls in, as [start, end).
+fn day_of(tz: Tz, t: i64) -> Iv {
+    let d = local_day(tz, t as f64);
+    let start = day_start(tz, d) as i64;
+    (start, d.succ_opt().map_or(start + 86_400, |n| day_start(tz, n) as i64))
+}
+
+/// `iv` cut where local days end, by day.
+pub fn split(tz: Tz, iv: &[Iv]) -> BTreeMap<Iv, Vec<Iv>> {
+    let mut out: BTreeMap<Iv, Vec<Iv>> = BTreeMap::new();
+    for &(mut s, e) in iv {
+        while s < e {
+            let day = day_of(tz, s);
+            let cut = e.min(day.1);
+            out.entry(day).or_default().push((s, cut));
+            s = cut;
+        }
+    }
+    out
+}
+
+/// What `beats` cover each local day, by day start.
+pub fn covered_by_day(tz: Tz, beats: &[i64]) -> HashMap<i64, i64> {
+    split(tz, &cover(beats)).into_iter().map(|(day, list)| (day.0, total(&list))).collect()
+}
+
+/// Where a day's credit goes on Hackatime, which can't credit less than two minutes that stand alone. Pieces add up as
+/// they come: one less than two minutes after the last block joins it, otherwise they go out once they reach two
+/// minutes, ending where the last of them ends. When the day is over, what's left joins its last block. Every block ends
+/// by the end of the pieces it holds.
+pub fn blocks(pieces: &[Iv], complete: bool) -> Vec<Iv> {
+    let mut out: Vec<Iv> = Vec::new();
+    let mut pool = 0;
+    for &(s, e) in pieces {
+        pool += e - s;
+        match out.last_mut() {
+            Some(last) if s - last.1 < GAP => {
+                last.1 += pool;
+                pool = 0;
+            }
+            _ if pool >= GAP => {
+                out.push((e - pool, e));
+                pool = 0;
+            }
+            _ => {}
+        }
+    }
+    if complete {
+        if let Some(last) = out.last_mut() {
+            last.1 += pool;
+        }
+    }
+    out
+}
+
+/// A project's new beats, day by day (`days` are local days with Kairos's pieces in them). A day gets at most what Kairos
+/// credited it less what the project's names already cover there (`have`), and at most what the day has `left` across
+/// all of the person's synced projects, so time another project already sent (before an unmerge) doesn't go again.
+/// `others` is what the project's other names cover.
+pub fn plan_days(days: &[(Iv, Vec<Iv>)], cutoff: i64, own: &[i64], others: &[Iv], have: &HashMap<i64, i64>, left: &mut HashMap<i64, i64>) -> Vec<i64> {
+    let mut known: BTreeSet<i64> = own.iter().copied().collect();
+    let mut out = Vec::new();
+    for (day, mine) in days {
+        // Hackatime counts a beat on the day of its time, and a day's end is the next one's start.
+        let mine: Vec<Iv> = mine.iter().map(|&(s, e)| (s, e.min(day.1 - 1))).filter(|(s, e)| e > s).collect();
+        let room = left.get(&day.0).copied().unwrap_or(0);
+        let mut budget = (total(&mine) - have.get(&day.0).copied().unwrap_or(0)).min(room);
+        if budget <= 0 {
+            continue;
+        }
+        let list: Vec<i64> = known.iter().copied().collect();
+        let mut spent = 0;
+        for t in plan(&blocks(&mine, day.1 <= cutoff), &list, others) {
+            let g = known.range(..t).next_back().map_or(GAP, |p| (t - p).min(GAP));
+            if g > budget {
+                break;
+            }
+            budget -= g;
+            spent += g;
+            known.insert(t);
+            out.push(t);
+        }
+        if let Some(l) = left.get_mut(&day.0) {
+            *l -= spent;
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 pub struct Link {
     pub hackatime_user_id: Option<i64>,
     pub broken: bool,
@@ -213,7 +310,7 @@ pub struct Status {
 }
 
 /// How a project stands on Hackatime, from the row that sends it (or the first one that did).
-pub async fn status(st: &St, user_id: i64, username: &str, canonical: &str, now: f64) -> Result<Option<Status>> {
+pub async fn status(st: &St, user_id: i64, username: &str, tz: Tz, canonical: &str, now: f64) -> Result<Option<Status>> {
     let c = st.pool.get().await?;
     let map = aliases::map(&c, user_id).await?;
     let rows = syncs(&c, user_id).await?;
@@ -223,9 +320,11 @@ pub async fn status(st: &St, user_id: i64, username: &str, canonical: &str, now:
     let mut waiting = None;
     if row.enabled && row.caught_up {
         let now = now.floor() as i64;
-        if let Some(p) = plan_user(st, user_id, username, now).await?.into_iter().find(|p| p.project == row.project && p.seconds > 0) {
-            // Each beat goes on the first pass after it settles.
-            let at = p.beats.last().map_or(now, |t| t + SETTLE).max(now) + 300;
+        if let Some(p) = plan_user(st, user_id, username, tz, now).await?.into_iter().find(|p| p.project == row.project && p.seconds > 0) {
+            // A beat goes on the first pass after it settles, and what a day has left once the day is over and settled.
+            let last = p.beats.last().copied().unwrap_or(now);
+            let day_end = day_of(tz, last).1;
+            let at = (if day_end <= now { day_end } else { last } + SETTLE).max(now) + 300;
             waiting = Some((p.seconds as f64, at));
         }
     }
@@ -335,7 +434,7 @@ async fn beats_since(c: &impl GenericClient, user_id: i64, project: &str, since:
 
 /// What to send for each project that is on. Of the on rows that resolve to one project now, only the earliest sends.
 /// A row sends everything it has until one pass gets through all of it, and after that the last week.
-async fn plan_user(st: &St, user_id: i64, username: &str, cutoff: i64) -> Result<Vec<Planned>> {
+async fn plan_user(st: &St, user_id: i64, username: &str, tz: Tz, cutoff: i64) -> Result<Vec<Planned>> {
     let c = st.pool.get().await?;
     let rows: Vec<(String, String, bool, bool)> = c
         .query("SELECT project, name, enabled, caught_up FROM hackatime_sync WHERE user_id = $1 ORDER BY enabled_at, project", &[&user_id])
@@ -352,47 +451,60 @@ async fn plan_user(st: &St, user_id: i64, username: &str, cutoff: i64) -> Result
             senders.push((r, canon));
         }
     }
-    struct Work {
-        project: String,
-        name: String,
-        canonical: String,
-        since: i64,
-        own: Vec<i64>,
-        others: Vec<Iv>,
-        caught_up: bool,
-    }
-    let mut work = Vec::new();
-    for (row, canon) in senders {
-        let since = (if row.3 { cutoff - LATE } else { 0 }).max(EPOCH_MIN);
-        if since >= cutoff {
-            continue;
-        }
-        let own = beats_since(&c, user_id, &row.0, since).await?;
-        let mut others = Vec::new();
-        // All of them, not only the ones that resolve here now: an unmerge moves time another one already sent.
-        for sib in rows.iter().filter(|s| s.0 != row.0) {
-            others.extend(cover(&beats_since(&c, user_id, &sib.0, since).await?));
-        }
-        work.push(Work { project: row.0.clone(), name: row.1.clone(), canonical: canon, since, own, others, caught_up: row.3 });
+    // Whole days, so a day's budget never splits.
+    let since_of = |caught_up: bool| (if caught_up { day_of(tz, cutoff - LATE).0 } else { 0 }).max(EPOCH_MIN);
+    let Some(from) = senders.iter().map(|(r, _)| since_of(r.3)).min().filter(|f| *f < cutoff) else { return Ok(Vec::new()) };
+    let mut beats: HashMap<String, Vec<i64>> = HashMap::new();
+    for r in &rows {
+        beats.insert(r.0.clone(), beats_since(&c, user_id, &r.0, from).await?);
     }
     drop(c);
-    let Some(from) = work.iter().map(|w| w.since).min() else { return Ok(Vec::new()) };
     let spans = load_carved(st, user_id, from as f64, cutoff as f64).await.map_err(|e| anyhow!("loading spans: {}", e.status))?;
+    let mut pieces: HashMap<String, Vec<(Iv, Vec<Iv>)>> = HashMap::new();
+    for canon in rows.iter().map(|r| canonical(&r.0)).collect::<BTreeSet<_>>() {
+        let mine = spans.iter().filter(|s| s.project.as_deref() == Some(canon.as_str())).map(|s| (s.start, s.end));
+        let days = split(tz, &target_of(mine, from, cutoff)).into_iter().collect();
+        pieces.insert(canon, days);
+    }
+    let mut left: HashMap<i64, i64> = HashMap::new();
+    for (day, list) in pieces.values().flatten() {
+        *left.entry(day.0).or_default() += total(list);
+    }
+    let mut covered: HashMap<&str, HashMap<i64, i64>> = HashMap::new();
+    for r in &rows {
+        let by_day = covered_by_day(tz, &beats[&r.0]);
+        for (day, secs) in &by_day {
+            if let Some(l) = left.get_mut(day) {
+                *l -= secs;
+            }
+        }
+        covered.insert(r.0.as_str(), by_day);
+    }
     let mut out = Vec::new();
-    for w in work {
-        let mine = spans.iter().filter(|s| s.project.as_deref() == Some(w.canonical.as_str())).map(|s| (s.start, s.end));
-        let beats = plan(&target_of(mine, w.since, cutoff), &w.own, &w.others);
-        if !beats.is_empty() || !w.caught_up {
-            let entity = format!("{}{}", st.config.public_url, project_path(username, &w.canonical));
-            let seconds = gained(&w.own, &beats);
-            out.push(Planned { project: w.project, entity, name: w.name, beats, seconds, caught_up: w.caught_up });
+    for (row, canon) in senders {
+        let since = since_of(row.3);
+        let days: Vec<(Iv, Vec<Iv>)> = pieces[&canon].iter().filter(|(d, _)| d.0 >= since).cloned().collect();
+        let names: Vec<&str> = rows.iter().filter(|s| s.0 != row.0 && canonical(&s.0) == canon).map(|s| s.0.as_str()).collect();
+        let others: Vec<Iv> = names.iter().flat_map(|n| cover(&beats[*n])).collect();
+        let mut have = covered[row.0.as_str()].clone();
+        for n in &names {
+            for (day, secs) in &covered[n] {
+                *have.entry(*day).or_default() += secs;
+            }
+        }
+        let own = &beats[&row.0];
+        let fresh = plan_days(&days, cutoff, own, &others, &have, &mut left);
+        if !fresh.is_empty() || !row.3 {
+            let entity = format!("{}{}", st.config.public_url, project_path(username, &canon));
+            let seconds = gained(own, &fresh);
+            out.push(Planned { project: row.0.clone(), entity, name: row.1.clone(), beats: fresh, seconds, caught_up: row.3 });
         }
     }
     Ok(out)
 }
 
-async fn send(st: &St, user_id: i64, username: &str, token: &str, cutoff: i64) -> Result<usize, Fail> {
-    let mut planned = plan_user(st, user_id, username, cutoff).await?;
+async fn send(st: &St, user_id: i64, username: &str, tz: Tz, token: &str, cutoff: i64) -> Result<usize, Fail> {
+    let mut planned = plan_user(st, user_id, username, tz, cutoff).await?;
     let mut left = PER_RUN;
     let mut finished = Vec::new();
     for p in &mut planned {
@@ -497,8 +609,8 @@ enum Step {
     Busy,
 }
 
-async fn sync_user(st: &St, user_id: i64, username: &str, token: &str, cutoff: i64) -> Result<Step> {
-    let sent = match send(st, user_id, username, token, cutoff).await {
+async fn sync_user(st: &St, user_id: i64, username: &str, tz: Tz, token: &str, cutoff: i64) -> Result<Step> {
+    let sent = match send(st, user_id, username, tz, token, cutoff).await {
         Ok(n) => n,
         Err(Fail::Refused(code)) => {
             broken(st, user_id, code).await?;
@@ -525,7 +637,7 @@ pub async fn run(st: &St, now: f64) -> Result<usize> {
         .get()
         .await?
         .query(
-            "SELECT l.user_id, l.token_enc, u.username FROM hackatime_links l JOIN users u ON u.id = l.user_id
+            "SELECT l.user_id, l.token_enc, u.username, u.timezone FROM hackatime_links l JOIN users u ON u.id = l.user_id
              WHERE l.broken_at IS NULL AND EXISTS (SELECT 1 FROM hackatime_sync s WHERE s.user_id = l.user_id AND s.enabled) ORDER BY l.user_id",
             &[],
         )
@@ -533,11 +645,12 @@ pub async fn run(st: &St, now: f64) -> Result<usize> {
     let mut sent = 0;
     for r in users {
         let (user_id, enc, username): (i64, Vec<u8>, String) = (r.get(0), r.get(1), r.get(2));
+        let tz: Tz = r.get::<_, String>(3).parse().unwrap_or(chrono_tz::UTC);
         let Ok(token) = open(key, user_id, &enc) else {
             tracing::warn!(user_id, "a stored hackatime token did not open");
             continue;
         };
-        match sync_user(st, user_id, &username, &token, cutoff).await {
+        match sync_user(st, user_id, &username, tz, &token, cutoff).await {
             Ok(Step::Done(n)) => sent += n,
             Ok(Step::Busy) => break,
             Err(e) => tracing::warn!(user_id, error = format!("{e:#}"), "hackatime sync failed"),
@@ -556,10 +669,6 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         sorted.windows(2).map(|w| (w[1] - (w[1] - w[0]).min(GAP), w[1])).collect()
-    }
-
-    fn total(iv: &[Iv]) -> i64 {
-        iv.iter().map(|(s, e)| e - s).sum()
     }
 
     fn inside(target: &[Iv], (s, e): Iv) -> bool {
@@ -702,6 +811,77 @@ mod tests {
                 let credits = credited(&sent);
                 assert!(credits.iter().all(|c| inside(&whole, *c)), "seed {seed}: credited {credits:?} outside {whole:?}");
                 assert!(total(&credits) <= total(&whole), "seed {seed}: more credited than Kairos has");
+            }
+        }
+    }
+
+    #[test]
+    fn small_pieces_add_up_into_blocks_that_stay_in_their_day() {
+        assert_eq!(blocks(&[(0, 60), (100, 160)], false), vec![(40, 160)]);
+        assert_eq!(blocks(&[(0, 60), (100, 160), (200, 210)], false), vec![(40, 170)], "a piece soon after a block joins it");
+        assert_eq!(blocks(&[(0, 150), (1000, 1010)], false), vec![(0, 150)], "a lone bit waits for the day to end");
+        assert_eq!(blocks(&[(0, 150), (1000, 1010)], true), vec![(0, 160)]);
+        assert_eq!(blocks(&[(0, 50), (1000, 1050)], true), vec![], "a day with less than two minutes in all sends nothing");
+    }
+
+    #[test]
+    fn a_choppy_day_goes_out_whole_once_it_is_over() {
+        let pieces: Vec<Iv> = (0..60).map(|i| (1000 + i * 60, 1006 + i * 60)).collect();
+        let days = vec![((0, 86_400), pieces.clone())];
+        let mut left = HashMap::from([(0, 360)]);
+        let sent = plan_days(&days, 86_400, &[], &[], &HashMap::new(), &mut left);
+        assert_eq!(total(&credited(&sent)), 360 - 120, "all of it but the first two minutes ever");
+        assert_eq!(left[&0], 0);
+    }
+
+    #[test]
+    fn a_day_on_hackatime_never_gets_more_than_kairos_credited_it() {
+        let base = 1_780_272_000;
+        for seed in 1..150u64 {
+            let tz = if seed % 2 == 0 { chrono_tz::UTC } else { chrono_tz::Asia::Kolkata };
+            let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15 | 1);
+            let mut spans: Vec<Iv> = Vec::new();
+            let mut t = base;
+            while t < base + 4 * 86_400 {
+                let pause = if rng.next(6) == 0 { 6 * 3600 } else { 300 };
+                t += rng.next(pause) + 1;
+                let long = rng.next(8) == 0;
+                let len = rng.next(if long { 3600 } else { 40 }) + 1;
+                spans.push((t, t + len));
+                t += len;
+            }
+            let pieces_at = |cutoff: i64| split(tz, &target_of(spans.iter().map(|&(s, e)| (s as f64, e as f64)), base, cutoff));
+            let mut sent: Vec<i64> = Vec::new();
+            let mut cutoff = base;
+            for pass in 0.. {
+                let last = cutoff > base + 6 * 86_400;
+                cutoff += rng.next(4 * 3600) + 60;
+                let days: Vec<(Iv, Vec<Iv>)> = pieces_at(cutoff).into_iter().collect();
+                let have = covered_by_day(tz, &sent);
+                let mut left: HashMap<i64, i64> = days.iter().map(|(d, l)| (d.0, total(l) - have.get(&d.0).copied().unwrap_or(0))).collect();
+                let mut fresh = plan_days(&days, cutoff, &sent, &[], &have, &mut left);
+                assert!(fresh.iter().all(|t| *t <= cutoff && !sent.contains(t)), "seed {seed} pass {pass}: a beat sent twice or past the cutoff");
+                if !last && rng.next(3) == 0 {
+                    fresh.truncate(rng.next(fresh.len() as i64 + 1) as usize);
+                }
+                sent.extend(fresh);
+                sent.sort_unstable();
+                let kairos: HashMap<i64, i64> = pieces_at(cutoff).into_iter().map(|(d, l)| (d.0, total(&l))).collect();
+                let mut hackatime: HashMap<i64, i64> = HashMap::new();
+                for (s, e) in credited(&sent) {
+                    let day = day_of(tz, e);
+                    assert!(s >= day.0, "seed {seed} pass {pass}: credit at {e} reaches into the day before");
+                    *hackatime.entry(day.0).or_default() += e - s;
+                }
+                for (day, secs) in &hackatime {
+                    assert!(*secs <= kairos.get(day).copied().unwrap_or(0), "seed {seed} pass {pass}: {secs} on Hackatime for a day Kairos credited {kairos:?}");
+                }
+                if last {
+                    let whole: i64 = kairos.values().filter(|s| **s >= GAP).sum();
+                    let got: i64 = hackatime.values().sum();
+                    assert!(got >= whole - GAP - kairos.len() as i64, "seed {seed}: {got} of {whole} went out");
+                    break;
+                }
             }
         }
     }
