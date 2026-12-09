@@ -718,6 +718,8 @@ mod tests {
         assert_eq!(get(&line(&format!("{typed},{opened}"))), plain);
         assert_eq!(get(&line(&format!("{typed},{selected}"))), plain);
         assert_eq!(get(&line(&format!("{opened},{typed},{selected}"))), plain);
+        let browser = r#"{"type":"text","text":"<browser_instruction>Use the browser tools to check the page the user has open.</browser_instruction>"}"#;
+        assert_eq!(get(&line(&format!("{browser},{typed}"))), plain);
     }
 
     #[test]
