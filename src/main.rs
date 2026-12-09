@@ -557,7 +557,24 @@ fn repo(project: &Path) -> Result<()> {
     Ok(())
 }
 
-fn daemon(args: &Args, p: &Place) -> Result<Child> {
+/// kairosd for one run. It stops when the run ends, also when the run ends early on an error: one left running keeps the
+/// local API port, and every run after it on that machine loses the editor's heartbeats.
+pub struct Daemon(Child);
+
+impl Daemon {
+    pub fn stop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn daemon(args: &Args, p: &Place) -> Result<Daemon> {
     let log = |name: &str| OpenOptions::new().create(true).append(true).open(p.run.join(name));
     let mut daemon = Command::new(&args.kairosd);
     daemon.env("HOME", &p.home).env("USERPROFILE", &p.home).env("KAIROS_DIR", &p.kd);
@@ -571,7 +588,7 @@ fn daemon(args: &Args, p: &Place) -> Result<Child> {
         let err = fs::read_to_string(p.run.join("kairosd.err")).unwrap_or_default();
         bail!("kairosd quit right away ({status}): {}", err.lines().last().unwrap_or_default());
     }
-    Ok(child)
+    Ok(Daemon(child))
 }
 
 /// Copies what the harness wrote next to the run, so a wrong event can be traced to the line it came from.
@@ -888,8 +905,7 @@ fn run() -> Result<bool> {
         open(&launch.resume, "pty2.raw")
     };
     let mut restart = || -> Result<()> {
-        let _ = daemon.kill();
-        let _ = daemon.wait();
+        daemon.stop();
         daemon = start()?;
         Ok(())
     };
@@ -923,8 +939,7 @@ fn run() -> Result<bool> {
         }
         let _ = stop.output();
     }
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    daemon.stop();
     // Once kairosd is gone: with VS Code closed the lab's own window is in front, in the lab's checkout.
     drop(editor.take());
     // Codex leaves a server running from the run's own home.

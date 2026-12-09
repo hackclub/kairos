@@ -195,15 +195,6 @@ fn front(all: &[Value], shown: &[Shown]) -> Vec<String> {
 }
 
 /// kairosd for the run, stopped however the run ends: one left running holds the socket the next run's needs.
-struct Daemon(std::process::Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 pub fn run(h: &'static Harness, args: &Args) -> Result<bool> {
     if !args.window {
         bail!("the two scenario switches windows, so it needs --window");
@@ -227,7 +218,7 @@ pub fn run(h: &'static Harness, args: &Args) -> Result<bool> {
     // Until the agent starts, the person's own window sits outside any project, like the second one: the lab's folder
     // is a project of its own, and on Windows kairosd runs in this window's process tree.
     std::env::set_current_dir(&away)?;
-    let daemon = Daemon(daemon(args, &p)?);
+    let daemon = daemon(args, &p)?;
     sleep(Duration::from_secs(2));
     let launch = (h.prepare)(&p.home, &p.project, &url, &version)?;
     let launch_b = (h.prepare)(&p.home, &second, &url, &version)?;

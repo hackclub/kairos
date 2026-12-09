@@ -1328,8 +1328,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut child = cmd.spawn().with_context(|| format!("starting {}", exe.display()))?;
 
     let mut restart = || -> Result<()> {
-        let _ = daemon.kill();
-        let _ = daemon.wait();
+        daemon.stop();
         daemon = crate::daemon(args, &p)?;
         Ok(())
     };
@@ -1423,8 +1422,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         // The app's server outlives its window, like the CLI's.
         let _ = Command::new(&cli).args(&launch.after).current_dir(&p.project).env("HOME", &p.home).env("USERPROFILE", &p.home).stdin(Stdio::null()).output();
     }
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    daemon.stop();
     let requests: String = model.requests().iter().map(|r| format!("{r}\n")).collect();
     fs::write(p.run.join("requests.jsonl"), requests)?;
     crate::keep(&p, app.stores)?;
