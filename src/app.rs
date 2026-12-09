@@ -407,14 +407,18 @@ fn vscode_start(port: u16) -> Result<Page> {
     page.wait_for(&["Continue without Signing In"], Duration::from_secs(90))?;
     page.press("Continue without Signing In", "Get Started")?;
     page.click("Get Started")?;
+    // The welcome is still fading out.
+    sleep(Duration::from_secs(2));
+    page.widen_chat()?;
     let picked = |page: &mut Page| -> Result<bool> { Ok(page.ax()?.iter().any(|(_, n, _)| n == "Models, Lab Model")) };
     let until = Instant::now() + Duration::from_secs(60);
     let mut looked = false;
     while !picked(&mut page)? {
         if Instant::now() > until {
-            // The page's text alone came back empty once on a Mac.
+            // Indented, so the CI's result.txt keeps the lines.
             let names: Vec<String> = page.ax()?.into_iter().map(|(r, n, _)| format!("{r}: {n}")).take(80).collect();
-            bail!("the chat never offered the lab's model. Page:\n{}\nAccessibility names:\n{}", page.text()?, names.join("\n"));
+            let indent = |s: &str| s.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
+            bail!("the chat never offered the lab's model. Page:\n{}\nAccessibility names:\n{}", indent(&page.text()?), indent(&names.join("\n")));
         }
         // Until the person opens the list of models once, the chat shows a note about adding one.
         if !looked && page.text()?.contains("Add Models") {
@@ -903,6 +907,27 @@ impl Page {
             }
         }
         bail!("clicking {label:?} never brought up {next:?}. Page:\n{}", self.text()?)
+    }
+
+    /// VS Code folds the chat's model picker into a menu once the chat is narrow, which a small window makes it (1.150
+    /// at a window 800 pixels wide, 1.149 at 640). Drags the sash beside the chat to the left to give it room back.
+    fn widen_chat(&mut self) -> Result<()> {
+        let at = self.eval(
+            "(() => { const i = document.querySelector('.interactive-input-part'), a = document.querySelector('.part.auxiliarybar'); \
+               if (!i || !a || i.getBoundingClientRect().width >= 200) return null; \
+               const l = a.getBoundingClientRect().left; \
+               const s = [...document.querySelectorAll('.monaco-sash.vertical')].map(e => e.getBoundingClientRect()).filter(r => r.height > 100) \
+                 .sort((p, q) => Math.abs(p.x + p.width / 2 - l) - Math.abs(q.x + q.width / 2 - l))[0]; \
+               return s ? [s.x + s.width / 2, s.y + s.height / 2] : null; })()",
+        )?;
+        let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else { return Ok(()) };
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }))?;
+        for dx in (10..=200).step_by(10) {
+            self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x - f64::from(dx), "y": y, "buttons": 1 }))?;
+        }
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x - 200.0, "y": y, "button": "left", "clickCount": 1 }))?;
+        Ok(())
     }
 
     /// What the page shows a screen reader: role and name of each named node, with its node for clicking.
