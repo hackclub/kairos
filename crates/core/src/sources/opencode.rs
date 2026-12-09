@@ -18,6 +18,8 @@ const SHELL_TOOLS: [&str; 2] = ["bash", "shell"];
 // Read at least this often (seconds) even when the files look unchanged: SQLite rewrites its log in place, and Windows can
 // leave a file's time as it was while OpenCode holds it open.
 const READ_ANYWAY: f64 = 15.0;
+// The longest a prompt sent while the agent works is believed to have waited in OpenCode's queue.
+const QUEUED_MAX_MS: i64 = 3_600_000;
 
 fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
@@ -339,6 +341,7 @@ struct Msg {
     // Sent from OpenCode's own app (desktop, or `opencode web`): only its composer gives a message `metadata`, the TUI never does.
     app: bool,
     created: i64,
+    sent: i64,
     text: String,
     completed: Option<i64>,
     finish: Option<String>,
@@ -357,6 +360,19 @@ fn patch_files(text: &str, files: &mut BTreeSet<String>) {
     }
 }
 
+// OpenCode names a message when the person sends it: "msg_", then 12 hex digits holding the low 48 bits of milliseconds
+// times 0x1000 plus a counter. A prompt sent while the agent works waits in a queue and its row is written when it's
+// delivered, so only the name says when it was sent.
+fn sent_at(id: &str, created: i64) -> Option<i64> {
+    let hex = id.strip_prefix("msg_")?.get(..12)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let low = i64::from_str_radix(hex, 16).ok()? >> 12;
+    let sent = created - (created - low).rem_euclid(1 << 36);
+    (created - sent <= QUEUED_MAX_MS).then_some(sent)
+}
+
 fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
     let mut index = HashMap::new();
     let mut msgs: Vec<Msg> = Vec::new();
@@ -364,11 +380,13 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
         if r.agent.as_deref() == Some("compaction") {
             continue;
         }
+        let sent = if r.user { sent_at(&r.id, r.created).unwrap_or(r.created) } else { r.created };
         index.insert(r.id, msgs.len());
         msgs.push(Msg {
             user: r.user,
             app: r.app,
             created: r.created,
+            sent,
             text: r.text.unwrap_or_default(),
             completed: r.completed,
             finish: r.finish,
@@ -530,7 +548,7 @@ impl OpenCode {
                 *st = Progress { u: u.created, w: st.w, wid: std::mem::take(&mut st.wid), ..Progress::default() };
                 let (words, pasted) = prompt_stats(&u.text);
                 out.push(Found {
-                    ts: secs(u.created),
+                    ts: secs(u.sent),
                     cwd: cwd.clone(),
                     kind: Kind::Prompt {
                         words,
@@ -998,6 +1016,48 @@ mod tests {
         assert!(src.poll().is_empty());
         db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
         assert!(names(&src.poll()).contains(&"prompt"));
+    }
+
+    fn msg_id(ms: i64, n: i64) -> String {
+        format!("msg_{:012x}ABCDEFGHIJKLMN", (ms * 0x1000 + n) & 0xffff_ffff_ffff)
+    }
+
+    #[test]
+    fn a_message_name_says_when_it_was_sent() {
+        // OpenCode's own fixture: 1717171717000 ms, counter 1.
+        assert_eq!(sent_at("msg_fcf690388001ABCDEFGHIJKLMN", 1_717_171_717_150), Some(1_717_171_717_000));
+        let at = 1_796_000_000_000;
+        assert_eq!(sent_at(&msg_id(at - 40_000, 3), at), Some(at - 40_000));
+        assert_eq!(sent_at(&msg_id(at + 5, 1), at), None, "named after it was written");
+        assert_eq!(sent_at(&msg_id(at - 2 * QUEUED_MAX_MS, 1), at), None, "named too long before");
+        assert_eq!(sent_at("m3", at), None);
+        assert_eq!(sent_at("msg_+cf690388001ABCDEFGHIJKLMN", at), None);
+    }
+
+    #[test]
+    fn prompts_sent_while_the_agent_works_have_the_time_they_were_sent() {
+        let db = Db::new("queued", true);
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        src.poll();
+        let t = 2_000_000;
+        db.user("s1", &msg_id(t, 1), t, "please fix the failing parser test now");
+        db.assistant("s1", "a1", t + 100, None);
+        db.tool("s1", "a1", 1, t + 5_000, "bash", None);
+        db.finish("a1", t + 100, t + 60_000, "stop");
+        // Sent 30 s and 40 s into the turn, written when it ended.
+        db.user("s1", &msg_id(t + 30_000, 1), t + 60_001, "then add a test for the empty input case");
+        db.user("s1", &msg_id(t + 40_000, 1), t + 60_004, "and update the changelog after that please");
+        let got: Vec<(&str, f64)> = src.poll().iter().map(|f| (f.kind.name(), f.ts)).collect();
+        let want = [
+            ("prompt", secs(t)),
+            ("agent_start", secs(t + 5_000)),
+            ("prompt", secs(t + 30_000)),
+            ("prompt", secs(t + 40_000)),
+            ("reply_done", secs(t + 60_000)),
+            ("reply_done", secs(t + 60_001)),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]
