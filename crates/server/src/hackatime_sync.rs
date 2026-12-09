@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn what_hackatime_credits_never_leaves_the_target() {
         for seed in 1..200u64 {
-            let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15 | 1);
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let mut spans: Vec<(i64, i64)> = Vec::new();
             let mut sent: Vec<i64> = Vec::new();
             let mut cutoff = 1_700_000_000;
@@ -839,7 +839,7 @@ mod tests {
         let base = 1_780_272_000;
         for seed in 1..150u64 {
             let tz = if seed % 2 == 0 { chrono_tz::UTC } else { chrono_tz::Asia::Kolkata };
-            let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15 | 1);
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let mut spans: Vec<Iv> = Vec::new();
             let mut t = base;
             while t < base + 4 * 86_400 {
