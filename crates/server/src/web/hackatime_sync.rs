@@ -10,6 +10,7 @@ use super::settings::show;
 use super::{render, Base, Ctx};
 use crate::aliases;
 use crate::auth::{oidc, safe_next, Session, SignedIn};
+use crate::flags::{self, Flag};
 use crate::hackatime_sync as sync;
 use crate::util::{b64url, err, hash, random_bytes, Res};
 use crate::St;
@@ -21,9 +22,8 @@ fn off() -> crate::util::AppError {
     err(StatusCode::NOT_FOUND, "not found")
 }
 
-// Admins only until the first real run against Hackatime.
-pub fn open_to(st: &St, s: &Session) -> bool {
-    st.hackatime_key.is_some() && s.user.is_admin()
+pub async fn open_to(st: &St, s: &Session) -> Res<bool> {
+    Ok(st.hackatime_key.is_some() && flags::enabled_for(&st.pool, Flag::HackatimeSync, &s.user).await?)
 }
 
 fn back(what: &str) -> Response {
@@ -62,7 +62,7 @@ async fn begin(st: &St, user_id: i64, project: Option<&str>, next: Option<&str>)
 }
 
 pub async fn connect(State(st): State<St>, SignedIn(s): SignedIn) -> Res<Response> {
-    if !open_to(&st, &s) {
+    if !open_to(&st, &s).await? {
         return Err(off());
     }
     Ok(Redirect::to(&begin(&st, s.user.id, None, None).await?).into_response())
@@ -76,7 +76,10 @@ pub struct CallbackQ {
 }
 
 pub async fn callback(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q): Query<CallbackQ>) -> Res<Response> {
-    let Some(key) = st.hackatime_key.as_ref().filter(|_| open_to(&st, &s)) else { return Err(off()) };
+    let key = match st.hackatime_key.as_ref() {
+        Some(key) if open_to(&st, &s).await? => key,
+        _ => return Err(off()),
+    };
     let bad = |status: StatusCode, msg: &str| show(&st, &ctx, &s, status, None, Some(msg.to_string()), None);
     let flow = match q.state.as_deref().filter(|v| !v.is_empty() && v.len() <= 128) {
         Some(state) => {
@@ -184,7 +187,7 @@ pub struct ToggleForm {
 /// Turning a project on without a working Hackatime sign-in signs in first and turns it on once that's done.
 pub async fn toggle(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form(f): Form<ToggleForm>) -> Res<Response> {
     s.check_csrf(&f.csrf)?;
-    if !open_to(&st, &s) {
+    if !open_to(&st, &s).await? {
         return Err(off());
     }
     let on = f.on == "1";

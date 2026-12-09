@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use crate::config::Config;
 use crate::{accounts, db, jobs, programs, router, App};
 
-pub const USAGE: &str = "usage: kairos-server [serve | migrate | grant <username> <user|reviewer|admin> | program create <slug> <name> | program key <slug> [--name <name>] | program revoke <key-prefix> | program list | rebuild [<username>] | delete <username>]";
+pub const USAGE: &str = "usage: kairos-server [serve | migrate | grant <username> <user|reviewer|admin|superadmin> | program create <slug> <name> | program key <slug> [--name <name>] | program revoke <key-prefix> | program list | rebuild [<username>] | delete <username>]";
 
 pub enum Command {
     Serve,

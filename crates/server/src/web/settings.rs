@@ -148,7 +148,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
         .collect();
     let link = hackatime_sync::link(&c, s.user.id).await?;
     let hackatime = HackatimeBox {
-        available: super::hackatime_sync::open_to(st, s),
+        available: super::hackatime_sync::open_to(st, s).await?,
         connected: link.is_some(),
         broken: link.as_ref().is_some_and(|l| l.broken),
     };

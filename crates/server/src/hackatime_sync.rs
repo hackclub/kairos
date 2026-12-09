@@ -18,6 +18,7 @@ use crate::aliases;
 use crate::api::stats::load_carved;
 use crate::config::Config;
 use crate::credit::{day_start, local_day};
+use crate::flags::{self, Audience, Flag};
 use crate::util::{clean, random_bytes};
 use crate::web::pages::project_path;
 use crate::St;
@@ -631,6 +632,11 @@ async fn sync_user(st: &St, user_id: i64, username: &str, tz: Tz, token: &str, c
 /// One pass over everyone signed in to Hackatime, sending what has settled by `now`. Returns the beats sent.
 pub async fn run(st: &St, now: f64) -> Result<usize> {
     let Some(key) = st.hackatime_key.as_ref() else { return Ok(0) };
+    let audience = flags::audience(&st.pool, Flag::HackatimeSync).await?;
+    if audience == Audience::Off {
+        return Ok(0);
+    }
+    let everyone = audience == Audience::Everyone;
     let cutoff = now.floor() as i64 - SETTLE;
     let users = st
         .pool
@@ -638,8 +644,9 @@ pub async fn run(st: &St, now: f64) -> Result<usize> {
         .await?
         .query(
             "SELECT l.user_id, l.token_enc, u.username, u.timezone FROM hackatime_links l JOIN users u ON u.id = l.user_id
-             WHERE l.broken_at IS NULL AND EXISTS (SELECT 1 FROM hackatime_sync s WHERE s.user_id = l.user_id AND s.enabled) ORDER BY l.user_id",
-            &[],
+             WHERE l.broken_at IS NULL AND EXISTS (SELECT 1 FROM hackatime_sync s WHERE s.user_id = l.user_id AND s.enabled)
+               AND ($1 OR u.role IN ('admin', 'superadmin')) ORDER BY l.user_id",
+            &[&everyone],
         )
         .await?;
     let mut sent = 0;

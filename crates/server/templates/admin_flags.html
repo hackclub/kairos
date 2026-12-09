@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block head %}
+  <div class="head">
+    <div>
+      <h1>Flags</h1>
+      <p class="sub">Changes take effect right away and are written to the audit log. <a href="/admin">Admin</a></p>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body %}
+  <section>
+    <div class="card px">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Flag</th>
+            <th>Audience</th>
+            <th>Last changed (UTC)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for f in flags %}
+            <tr>
+              <td>{{ f.flag.label() }}</td>
+              <td>
+                <form method="post" action="/admin/flags" class="inline">
+                  <input type="hidden" name="csrf" value="{{ base.csrf }}">
+                  <input type="hidden" name="name" value="{{ f.flag.name() }}">
+                  <select name="audience" aria-label="Audience for {{ f.flag.label() }}">
+                    {% for a in audiences %}
+                      <option value="{{ a.name() }}"{% if *a == f.audience %} selected{% endif %}>{{ a.label() }}</option>
+                    {% endfor %}
+                  </select><button class="btn light px">Save</button>
+                </form>
+              </td>
+              <td>
+                {% if let Some(at) = f.at %}
+                  {{ at }}{% if let Some(by) = f.by %} by {{ by }}{% endif %}
+                {% else %}
+                  default
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endblock %}

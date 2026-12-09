@@ -10,6 +10,7 @@ pub mod config;
 pub mod credit;
 pub mod db;
 pub mod downloads;
+pub mod flags;
 pub mod github;
 pub mod hackatime;
 pub mod hackatime_sync;
@@ -146,6 +147,7 @@ pub fn router(st: St) -> Router {
         .route("/settings/labels", post(web::settings::labels))
         .route("/admin", get(web::admin::page))
         .route("/admin/role", post(web::admin::role))
+        .route("/admin/flags", get(web::admin::flags_page).post(web::admin::set_flag))
         .route("/admin/programs", post(web::admin::create_program))
         .route("/admin/programs/key", post(web::admin::create_key))
         .route("/admin/programs/revoke", post(web::admin::revoke_key))

@@ -558,6 +558,7 @@ async fn hackatime_being_busy_or_down_stops_the_whole_pass() {
     let (_b, me) = signed_in(&app).await;
     let mut other = app.browser();
     other.sign_in("Grace Hopper", "grace@example.com").await;
+    app.exec("UPDATE users SET role = 'admin'").await;
     let grace: i64 = app.st.pool.get().await.unwrap().query_one("SELECT id FROM users WHERE id <> $1", &[&me.uid]).await.unwrap().get(0);
     let dev: i64 = app
         .st
@@ -769,5 +770,76 @@ async fn only_admins_get_it_for_now() {
     assert_eq!(b.get("/settings/hackatime/callback?code=x&state=y").await.status, StatusCode::NOT_FOUND);
     let csrf = b.csrf().await;
     assert_eq!(toggle(&mut b, &csrf, "sam/game", "1").await.status, StatusCode::NOT_FOUND);
+    app.finish().await;
+}
+
+async fn set_flag(app: &TestApp, audience: &str) {
+    app.exec(&format!(
+        "INSERT INTO flags (name, audience) VALUES ('hackatime_sync', '{audience}') ON CONFLICT (name) DO UPDATE SET audience = EXCLUDED.audience"
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn the_flag_decides_who_gets_the_controls() {
+    let (app, _f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    project(&app, me.uid, "sam/game").await;
+    let name = username(&app, me.uid).await;
+    let project_page = format!("/@{name}/p/sam/game");
+    let has = |body: &str| body.contains("id=\"hackatime\"");
+
+    assert!(has(&b.get("/settings").await.body), "an admin has it with no flag row");
+    assert!(b.get(&project_page).await.body.contains("Send to Hackatime"));
+    app.exec("UPDATE users SET role = 'user'").await;
+    assert!(!has(&b.get("/settings").await.body), "a plain user does not, by default");
+    assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::NOT_FOUND);
+
+    set_flag(&app, "everyone").await;
+    assert!(has(&b.get("/settings").await.body));
+    assert!(b.get(&project_page).await.body.contains("Send to Hackatime"));
+    assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::SEE_OTHER);
+
+    set_flag(&app, "off").await;
+    app.exec("UPDATE users SET role = 'admin'").await;
+    assert!(!has(&b.get("/settings").await.body), "off is off for admins too");
+    assert!(!b.get(&project_page).await.body.contains("Send to Hackatime"));
+    assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::NOT_FOUND);
+    let csrf = b.csrf().await;
+    assert_eq!(toggle(&mut b, &csrf, "sam/game", "1").await.status, StatusCode::NOT_FOUND);
+
+    set_flag(&app, "admins").await;
+    app.exec("UPDATE users SET role = 'superadmin'").await;
+    assert!(has(&b.get("/settings").await.body), "superadmins count as admins");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn the_sender_holds_time_while_the_flag_keeps_someone_out() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 3600.0).await;
+
+    set_flag(&app, "off").await;
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0);
+    assert_eq!(f.bulk_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_beats").await, 0);
+
+    set_flag(&app, "admins").await;
+    app.exec("UPDATE users SET role = 'user'").await;
+    assert_eq!(sync::run(&app.st, NOW).await.unwrap(), 0, "a plain user waits while only admins are in");
+    assert_eq!(f.bulk_calls.load(Ordering::SeqCst), 0);
+
+    app.exec("UPDATE users SET role = 'superadmin'").await;
+    let n = sync::run(&app.st, NOW).await.unwrap();
+    assert_eq!(n, 59, "what was held goes out once the flag allows it");
+    assert_eq!(times(&f).len(), 59);
+
+    span(&app, &me, "editing", "sam/game", 5000.0, 5600.0).await;
+    app.exec("UPDATE users SET role = 'user'").await;
+    set_flag(&app, "everyone").await;
+    assert!(sync::run(&app.st, NOW).await.unwrap() > 0, "everyone means everyone");
     app.finish().await;
 }

@@ -286,7 +286,10 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
             }
         })
         .collect();
-    let open = ctx.session.as_ref().is_some_and(|s| own && super::hackatime_sync::open_to(&st, s));
+    let open = match ctx.session.as_ref() {
+        Some(s) if own => super::hackatime_sync::open_to(&st, s).await?,
+        _ => false,
+    };
     let broken = open && hackatime_sync::link(&c, u.id).await?.is_some_and(|l| l.broken);
     drop(c);
     let hackatime = if open {

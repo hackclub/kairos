@@ -50,11 +50,15 @@ impl User {
     }
 
     pub fn is_admin(&self) -> bool {
-        self.role == "admin"
+        self.role == "admin" || self.is_superadmin()
+    }
+
+    pub fn is_superadmin(&self) -> bool {
+        self.role == "superadmin"
     }
 
     pub fn is_staff(&self) -> bool {
-        self.role == "reviewer" || self.role == "admin"
+        self.role == "reviewer" || self.is_admin()
     }
 }
 

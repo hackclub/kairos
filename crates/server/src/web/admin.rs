@@ -8,11 +8,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{render, Base, Ctx};
-use crate::accounts::{self, ROLES};
+use crate::accounts::{self, WEB_ROLES};
 use crate::audit;
 use crate::auth::{Session, SignedIn};
+use crate::flags::{self, Audience, Flag, FlagRow};
 use crate::programs::{self, ProgramInfo};
-use crate::util::{clean, err, refused_or_internal, Res};
+use crate::util::{clean, err, refused_or_internal, Refused, Res};
 use crate::St;
 
 pub struct UserRow {
@@ -44,6 +45,15 @@ struct AdminPage {
     roles: &'static [&'static str],
     me: i64,
     programs: Vec<ProgramInfo>,
+    superadmin: bool,
+}
+
+#[derive(Template)]
+#[template(path = "admin_flags.html")]
+struct FlagsPage {
+    base: Base,
+    flags: Vec<FlagRow>,
+    audiences: [Audience; 3],
 }
 
 #[derive(Template)]
@@ -57,6 +67,14 @@ struct KeyPage {
 
 fn admin(s: &Session) -> Res<()> {
     if s.user.is_admin() {
+        Ok(())
+    } else {
+        Err(err(StatusCode::NOT_FOUND, "not found"))
+    }
+}
+
+fn superadmin(s: &Session) -> Res<()> {
+    if s.user.is_superadmin() {
         Ok(())
     } else {
         Err(err(StatusCode::NOT_FOUND, "not found"))
@@ -130,7 +148,7 @@ pub async fn page(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(s
             k.last_used_at.iter_mut().chain(k.revoked_at.iter_mut()).for_each(to_minute);
         }
     }
-    render(&AdminPage { base: Base::new(&st, &ctx, "Admin · Kairos"), q, users, staff, audit, roles: ROLES, me: s.user.id, programs })
+    render(&AdminPage { base: Base::new(&st, &ctx, "Admin · Kairos"), q, users, staff, audit, roles: WEB_ROLES, me: s.user.id, programs, superadmin: s.user.is_superadmin() })
 }
 
 fn to_minute(stamp: &mut String) {
@@ -154,9 +172,34 @@ pub async fn role(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<Rol
     }
     accounts::grant(&st.pool, Some(s.user.id), &f.username, &f.role, "admin").await.map_err(|e| {
         tracing::info!(error = format!("{e:#}"), "role change refused");
-        err(StatusCode::BAD_REQUEST, "unknown user or role")
+        match e.downcast_ref::<Refused>() {
+            Some(r) => err(StatusCode::BAD_REQUEST, &r.0),
+            None => err(StatusCode::BAD_REQUEST, "unknown user or role"),
+        }
     })?;
     Ok(Redirect::to(&format!("/admin?q={}", crate::util::urlenc(&f.username))).into_response())
+}
+
+pub async fn flags_page(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn) -> Res<Response> {
+    superadmin(&s)?;
+    render(&FlagsPage { base: Base::new(&st, &ctx, "Flags · Kairos"), flags: flags::all(&st.pool).await?, audiences: Audience::ALL })
+}
+
+#[derive(Deserialize)]
+pub struct FlagForm {
+    csrf: String,
+    name: String,
+    audience: String,
+}
+
+pub async fn set_flag(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<FlagForm>) -> Res<Response> {
+    superadmin(&s)?;
+    s.check_csrf(&f.csrf)?;
+    let (Some(flag), Some(audience)) = (Flag::parse(&f.name), Audience::parse(&f.audience)) else {
+        return Err(err(StatusCode::BAD_REQUEST, "unknown flag or audience"));
+    };
+    flags::set(&st.pool, &s.user, flag, audience).await.map_err(refused_or_internal)?;
+    Ok(Redirect::to("/admin/flags").into_response())
 }
 
 #[derive(Deserialize)]

@@ -9,7 +9,8 @@ use crate::auth::User;
 use crate::util::{clean, err, hash, random_bytes, random_uuid, Refused, Res};
 use crate::St;
 
-pub const ROLES: &[&str] = &["user", "reviewer", "admin"];
+pub const ROLES: &[&str] = &["user", "reviewer", "admin", "superadmin"];
+pub const WEB_ROLES: &[&str] = &["user", "reviewer", "admin"];
 pub const TRUST: &[&str] = &["unscored", "trusted", "suspicious", "banned"];
 pub const TRUST_REASON_MAX: usize = 500;
 
@@ -215,7 +216,7 @@ pub async fn delete(pool: &Pool, user_id: i64) -> Result<()> {
 
 pub fn may_set_trust(role: &str, from: &str, to: &str) -> bool {
     match role {
-        "admin" => true,
+        "admin" | "superadmin" => true,
         "reviewer" => from != "banned" && to != "banned",
         _ => false,
     }
@@ -263,6 +264,9 @@ pub async fn grant(pool: &Pool, actor: Option<i64>, username: &str, role: &str, 
         bail!("no user named {username}");
     };
     let (id, old): (i64, String) = (r.get(0), r.get(1));
+    if actor.is_some() && (role == "superadmin" || old == "superadmin") {
+        bail!(Refused("superadmin is only granted and removed with kairos-server grant".into()));
+    }
     if old != role {
         tx.execute("UPDATE users SET role = $2 WHERE id = $1", &[&id, &role]).await?;
         audit::log(&tx, actor, "role.change", Some(id), json!({ "from": old, "to": role, "via": via })).await?;

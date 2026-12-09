@@ -22,7 +22,7 @@
           <td>{{ u.trust }}</td>
           <td>{{ u.created }}</td>
           <td>
-            {% if u.id == me %}
+            {% if u.id == me || u.role == "superadmin" %}
               {{ u.role }}
             {% else %}
               <form method="post" action="/admin/role" class="inline">
@@ -46,7 +46,7 @@
   <div class="head">
     <div>
       <h1>Admin</h1>
-      <p class="sub">Every view and change here is written to the audit log.</p>
+      <p class="sub">Every view and change here is written to the audit log.{% if superadmin %} <a href="/admin/flags">Flags</a>{% endif %}</p>
     </div>
   </div>
 {% endblock %}
