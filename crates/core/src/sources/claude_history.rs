@@ -85,6 +85,11 @@ impl History {
         }
     }
 
+    /// Only Claude Code's own prompt box writes here, so a prompt found here was typed.
+    pub fn typed(&self, session: &str, ts: f64) -> bool {
+        self.entries.iter().any(|e| e.session == session && (e.ts - ts).abs() <= MATCH_SECS)
+    }
+
     fn shape_of(&self, session: &str, ts: f64, words: usize) -> Option<Shape> {
         let e = self
             .entries

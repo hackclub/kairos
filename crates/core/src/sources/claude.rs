@@ -64,6 +64,10 @@ fn other_config_dir_in(home: &Path, usual: &Path, session: &str) -> Option<PathB
 const SHOWN_CAP: usize = 2000;
 const SEEN_CAP: usize = 2000;
 const COWORK: &str = "local-agent-mode-sessions";
+// history.jsonl gets a typed prompt about 40 ms after the transcript does.
+const PROOF_WAIT: f64 = 10.0;
+// An API error can be the last line of a turn. Agents were seen carrying on after one (after `/login`, say) within 40 s.
+const ERROR_WAIT: f64 = 60.0;
 
 pub(crate) fn skip(p: &Path) -> bool {
     let has = |name: &str| p.components().any(|c| c.as_os_str() == name);
@@ -112,6 +116,8 @@ struct Turn {
     restoring: HashMap<String, ()>,
     asks: HashMap<String, (f64, Option<Ask>, usize)>,
     t3_prompt: Option<f64>,
+    error_at: Option<f64>,
+    errored: bool,
 }
 
 impl Turn {
@@ -122,7 +128,7 @@ impl Turn {
     fn save(&self) -> Value {
         json!({
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
-            "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model,
+            "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
         })
     }
 
@@ -137,6 +143,7 @@ impl Turn {
             tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
             files: v.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
             model: v.get("model").and_then(Value::as_str).map(str::to_string),
+            error_at: v.get("error_at").and_then(Value::as_f64),
             ..Turn::new(path)
         }
     }
@@ -149,7 +156,25 @@ impl Turn {
         Some(start.unwrap_or(cwd).to_path_buf())
     }
 
+    // An open turn that keeps what belongs to the log rather than the turn.
+    fn next(&mut self, session: String) -> Turn {
+        Turn {
+            session,
+            cwd: self.cwd.take(),
+            folder: self.folder.take(),
+            started: self.started.take(),
+            commands: std::mem::take(&mut self.commands),
+            restoring: std::mem::take(&mut self.restoring),
+            asks: std::mem::take(&mut self.asks),
+            t3_prompt: self.t3_prompt,
+            open: true,
+            ..Turn::default()
+        }
+    }
+
     fn close(&mut self, ts: f64, out: &mut Vec<Found>) {
+        let ts = self.error_at.take().map_or(ts, |at| at.min(ts));
+        self.errored = false;
         if !self.open {
             return;
         }
@@ -194,6 +219,8 @@ impl Seen {
 pub struct Claude {
     tail: Tail,
     turns: HashMap<PathBuf, Turn>,
+    // A log's lines from an sdk prompt on, until history.jsonl shows whether a person typed it.
+    held: HashMap<PathBuf, VecDeque<Value>>,
     history: History,
     t3: T3Code,
     seen: Seen,
@@ -210,8 +237,94 @@ impl Claude {
     }
 
     fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Claude {
-        Claude { history: History::new(&roots), tail: Tail::new(roots, "jsonl", skip), turns: HashMap::new(), t3, seen: Seen::default() }
+        Claude {
+            history: History::new(&roots),
+            tail: Tail::new(roots, "jsonl", skip),
+            turns: HashMap::new(),
+            held: HashMap::new(),
+            t3,
+            seen: Seen::default(),
+        }
     }
+
+    fn poll_at(&mut self, now: f64) -> Vec<Found> {
+        let mut out = Vec::new();
+        let (turns, held, t3, seen) = (&mut self.turns, &mut self.held, &mut self.t3, &mut self.seen);
+        self.tail.poll(|path, line| {
+            let Ok(e) = serde_json::from_str::<Value>(line) else { return };
+            // `/branch` copies a session's lines into a new one, each saying what it was forked from. Skipping them
+            // also covers copies of lines reported too long ago to still be in `seen`.
+            if e.get("forkedFrom").is_some() {
+                return;
+            }
+            let turn = turns.entry(path.to_path_buf()).or_insert_with(|| Turn::new(path));
+            if let Some(lines) = held.get_mut(path) {
+                lines.push_back(e);
+            } else if sdk_prompt(turn, &e).is_some() {
+                held.insert(path.to_path_buf(), VecDeque::from([e]));
+            } else {
+                read(turn, &e, false, t3, seen, &mut out);
+            }
+        });
+        self.turns.retain(|p, _| p.exists());
+        self.held.retain(|p, _| p.exists());
+        // After the transcripts, so a prompt just read finds its history line.
+        self.history.refresh();
+        let (turns, history, t3, seen) = (&mut self.turns, &self.history, &mut self.t3, &mut self.seen);
+        for (path, lines) in &mut self.held {
+            let turn = turns.entry(path.clone()).or_insert_with(|| Turn::new(path));
+            while let Some(e) = lines.pop_front() {
+                let typed = match sdk_prompt(turn, &e) {
+                    Some((session, ts)) => match history.typed(session, ts) {
+                        false if now - ts < PROOF_WAIT => {
+                            lines.push_front(e);
+                            break;
+                        }
+                        typed => typed,
+                    },
+                    None => false,
+                };
+                read(turn, &e, typed, t3, seen, &mut out);
+            }
+        }
+        self.held.retain(|_, lines| !lines.is_empty());
+        for turn in self.turns.values_mut() {
+            if let Some(at) = turn.error_at.filter(|at| now - at >= ERROR_WAIT) {
+                turn.close(at, &mut out);
+                turn.errored = true;
+            }
+        }
+        self.history.attach(&mut out);
+        out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        out
+    }
+}
+
+fn read(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, seen: &mut Seen, out: &mut Vec<Found>) {
+    let id = e.get("uuid").and_then(Value::as_str);
+    let from = out.len();
+    feed(turn, e, typed, t3, out);
+    match id {
+        Some(id) if seen.ids.contains(id) => out.truncate(from),
+        Some(id) if out.len() > from => seen.add(id),
+        _ => {}
+    }
+}
+
+fn sdk(e: &Value) -> bool {
+    e.get("entrypoint").and_then(Value::as_str).is_some_and(|p| p.starts_with("sdk"))
+}
+
+// sdk-cli (`claude -p`), sdk-ts and sdk-py mark sessions programs drive, but a person can set `CLAUDE_CODE_ENTRYPOINT`
+// on a session they type in.
+fn sdk_prompt<'a>(turn: &Turn, e: &'a Value) -> Option<(&'a str, f64)> {
+    if !sdk(e) || turn.sub || e.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if !matches!(user_line(e), UserLine::Prompt(_)) {
+        return None;
+    }
+    Some((e.get("sessionId").and_then(Value::as_str).unwrap_or_default(), timestamp(e)?))
 }
 
 // A prompt T3 Code handed to Claude Code that its own store says nobody typed in the app. What the store does not show
@@ -281,7 +394,7 @@ fn agent_work(turn: &mut Turn, e: &Value, ts: f64, cwd: Option<&Path>, out: &mut
 // The person answering the agent: the tool_use is the ask, the tool_result with its id is the answer. Questions and plans are
 // asks themselves; any other tool call counts only if the person was shown a permission prompt for it (`config` decided it).
 fn answered(turn: &mut Turn, e: &Value, ts: f64, out: &mut Vec<Found>) {
-    if e.get("entrypoint").and_then(Value::as_str).is_some_and(|p| p.starts_with("sdk")) {
+    if sdk(e) && !turn.open {
         return;
     }
     let ty = e.get("type").and_then(Value::as_str);
@@ -348,7 +461,7 @@ fn result_text(block: &Value) -> Option<String> {
     }
 }
 
-fn feed(turn: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
+fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<Found>) {
     let sidechain = turn.sub || e.get("isSidechain").and_then(Value::as_bool) == Some(true);
     let Some(ts) = timestamp(e) else { return };
     let cwd = match e.get("cwd").and_then(Value::as_str) {
@@ -366,8 +479,7 @@ fn feed(turn: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
         UserLine::Prompt(text) => {
             let last = turn.last_ts;
             turn.close(last.min(ts), out);
-            // sdk-cli (`claude -p`), sdk-ts and sdk-py sessions are driven by programs, not typed.
-            if e.get("entrypoint").and_then(Value::as_str).is_some_and(|p| p.starts_with("sdk")) {
+            if sdk(e) && !typed {
                 return;
             }
             if sent_by_t3(turn, e, ts, t3) {
@@ -377,20 +489,7 @@ fn feed(turn: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
             let (words, pasted) = prompt_stats(&text);
             let shape = Some(prompt_shape(&text));
             let text_hash = prompt_hash(&session, &text);
-            *turn = Turn {
-                session: session.clone(),
-                cwd: turn.cwd.take(),
-                folder: turn.folder.take(),
-                started: turn.started.take(),
-                commands: std::mem::take(&mut turn.commands),
-                restoring: std::mem::take(&mut turn.restoring),
-                asks: std::mem::take(&mut turn.asks),
-                t3_prompt: turn.t3_prompt,
-                armed: true,
-                open: true,
-                last_ts: ts,
-                ..Turn::default()
-            };
+            *turn = Turn { armed: true, last_ts: ts, ..turn.next(session.clone()) };
             out.push(Found {
                 ts,
                 cwd: turn.start(),
@@ -418,12 +517,23 @@ fn feed(turn: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
         }
         return;
     }
+    let error = e.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
+    if ty == "assistant" && !error && turn.errored && !turn.open {
+        let session = std::mem::take(&mut turn.session);
+        *turn = turn.next(session);
+        out.push(Found { ts, cwd: turn.start(), kind: Kind::AgentStart { session: turn.session.clone() } });
+    }
     if !turn.open {
         return;
     }
     match ty {
         "assistant" => {
             turn.last_ts = ts;
+            if error {
+                turn.error_at = Some(ts);
+                return;
+            }
+            turn.error_at = None;
             let msg = e.get("message");
             if let Some(m) = msg.and_then(|m| m.get("model")).and_then(Value::as_str) {
                 if !m.is_empty() && m != "<synthetic>" {
@@ -524,33 +634,7 @@ impl Source for Claude {
     }
 
     fn poll(&mut self) -> Vec<Found> {
-        let mut out = Vec::new();
-        let (turns, t3, seen) = (&mut self.turns, &mut self.t3, &mut self.seen);
-        self.tail.poll(|path, line| {
-            let Ok(e) = serde_json::from_str::<Value>(line) else { return };
-            // `/branch` copies a session's lines into a new one, each saying what it was forked from. Skipping them
-            // also covers copies of lines reported too long ago to still be in `seen`.
-            if e.get("forkedFrom").is_some() {
-                return;
-            }
-            let turn = turns
-                .entry(path.to_path_buf())
-                .or_insert_with(|| Turn::new(path));
-            let id = e.get("uuid").and_then(Value::as_str);
-            let from = out.len();
-            feed(turn, &e, t3, &mut out);
-            match id {
-                Some(id) if seen.ids.contains(id) => out.truncate(from),
-                Some(id) if out.len() > from => seen.add(id),
-                _ => {}
-            }
-        });
-        self.turns.retain(|p, _| p.exists());
-        // After the transcripts, so a prompt just read finds its history line.
-        self.history.refresh();
-        self.history.attach(&mut out);
-        out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
-        out
+        self.poll_at(super::tail::now())
     }
 
     fn state(&self) -> Value {
@@ -585,7 +669,7 @@ mod tests {
         let mut t = Turn::default();
         let mut out = Vec::new();
         for l in lines {
-            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &mut out);
+            feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut T3Code::new(Vec::new()), &mut out);
         }
         out
     }
@@ -956,7 +1040,7 @@ mod tests {
             let mut t3 = T3Code::new(vec![s.path.clone()]);
             let (mut t, mut out) = (Turn::default(), Vec::new());
             for l in &lines {
-                feed(&mut t, &serde_json::from_str(l).unwrap(), &mut t3, &mut out);
+                feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
             }
             assert_eq!(out.iter().map(|f| f.kind.name()).collect::<Vec<_>>(), kinds, "{first} {second}");
         }
@@ -964,7 +1048,7 @@ mod tests {
         let s = super::super::t3code::tests::store("claude-other");
         let mut t3 = T3Code::new(vec![s.path.clone()]);
         let (mut t, mut out) = (Turn::default(), Vec::new());
-        feed(&mut t, &serde_json::from_str(&lines[0]).unwrap(), &mut t3, &mut out);
+        feed(&mut t, &serde_json::from_str(&lines[0]).unwrap(), false, &mut t3, &mut out);
         assert_eq!(out.len(), 1);
     }
 
@@ -1167,7 +1251,7 @@ mod tests {
         let mut t = Turn { sub: true, ..Turn::default() };
         let mut out = Vec::new();
         for l in [P, TOOL, &result("e1", patch), DONE] {
-            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &mut out);
+            feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut T3Code::new(Vec::new()), &mut out);
         }
         assert_eq!(out.len(), 1);
         assert_eq!(edits(&out).len(), 1);
@@ -1251,19 +1335,133 @@ mod tests {
     }
 
     #[test]
-    fn answers_in_sidechains_and_sdk_sessions_are_skipped() {
+    fn answers_in_sidechains_and_untyped_sdk_sessions_are_skipped() {
         let side = |l: &str| {
             l.replace(r#""type":"user","#, r#""type":"user","isSidechain":true,"#)
                 .replace(r#""type":"assistant","#, r#""type":"assistant","isSidechain":true,"#)
         };
         assert!(answers(&run(&[P, TOOL, &side(ASK), &side(ANSWER), DONE])).is_empty());
-        let sdk = |l: &str| {
-            l.replace(r#""type":"user","#, r#""type":"user","entrypoint":"sdk-cli","#)
-                .replace(r#""type":"assistant","#, r#""type":"assistant","entrypoint":"sdk-cli","#)
-        };
-        assert!(answers(&run(&[P, TOOL, &sdk(ASK), &sdk(ANSWER), DONE])).is_empty());
+        assert!(answers(&run(&[&sdk(P), &sdk(TOOL), &sdk(ASK), &sdk(ANSWER), &sdk(DONE)])).is_empty());
         let call = sdk(&bash("p1", "ls"));
-        assert!(answers(&run(&[P, TOOL, &call, &sdk(&decided(bash_result("p1", "ok", false), "user_temporary")), DONE])).is_empty());
+        assert!(answers(&run(&[&sdk(P), &call, &sdk(&decided(bash_result("p1", "ok", false), "user_temporary")), &sdk(DONE)])).is_empty());
+    }
+
+    fn sdk(line: &str) -> String {
+        line.replacen(r#"{"type":"#, r#"{"entrypoint":"sdk-cli","type":"#, 1)
+    }
+
+    const ERR: &str = r#"{"type":"assistant","timestamp":"2026-11-19T10:00:10Z","isApiErrorMessage":true,"error":"billing_error","message":{"model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"Credit balance is too low"}]}}"#;
+
+    // A source reading `<dir>/projects`, with Claude Code's history.jsonl next to it.
+    fn source(name: &str) -> (PathBuf, PathBuf, Claude) {
+        let dir = std::env::temp_dir().join(format!("kairos-claude-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("projects/-w-p")).unwrap();
+        let f = dir.join("projects/-w-p/s1.jsonl");
+        std::fs::write(&f, "").unwrap();
+        let mut src = Claude::without_t3(vec![dir.join("projects")]);
+        assert!(src.poll_at(0.0).is_empty());
+        (dir, f, src)
+    }
+
+    fn at(out: &[Found]) -> Vec<(&'static str, f64)> {
+        out.iter().map(|f| (f.kind.name(), f.ts)).collect()
+    }
+
+    fn typed_at(dir: &Path, ts: f64) {
+        let line = json!({"display": "please fix the failing parser test now", "pastedContents": {}, "timestamp": (ts * 1000.0) as u64 + 40, "project": "/w/p", "sessionId": "s1"});
+        append(&dir.join("history.jsonl"), &[line.to_string()]);
+    }
+
+    #[test]
+    fn a_turn_that_ends_in_an_api_error_closes_at_the_error_a_minute_later() {
+        let (dir, f, mut src) = source("api-error");
+        append(&f, &[P, TOOL, RES, ERR].map(String::from));
+        assert_eq!(at(&src.poll_at(base("10:00:30"))), [("prompt", base("10:00:00")), ("agent_start", base("10:00:05"))]);
+        let state = src.state();
+        let mut src = Claude::without_t3(vec![dir.join("projects")]);
+        src.restore(&state);
+        assert!(src.poll_at(base("10:01:09")).is_empty());
+        let out = src.poll_at(base("10:01:10"));
+        assert_eq!(at(&out), [("reply_done", base("10:00:10"))]);
+        let Kind::ReplyDone { reply_words, tools, model, .. } = &out[0].kind else { panic!() };
+        assert_eq!((*reply_words, *tools, model.as_deref()), (0, 1, Some("claude-opus-5-5")), "the error is not the reply");
+        assert!(src.poll_at(base("10:05:00")).is_empty());
+        append(&f, &[sdk(&P.replace("10:00:00", "10:06:00")), DONE.replace("10:01:00", "10:06:30")]);
+        assert!(src.poll_at(base("10:06:40")).is_empty(), "a prompt nobody typed doesn't let the agent run again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_that_carries_on_after_an_api_error_keeps_its_turn() {
+        let later = TOOL.replace("10:00:05", "10:00:40");
+        let out = run(&[P, TOOL, RES, ERR, RES, &later, DONE]);
+        assert_eq!(at(&out), [("prompt", base("10:00:00")), ("agent_start", base("10:00:05")), ("reply_done", base("10:01:00"))]);
+        let Kind::ReplyDone { reply_words, tools, .. } = &out[2].kind else { panic!() };
+        assert_eq!((*reply_words, *tools), (4, 2));
+    }
+
+    #[test]
+    fn an_api_error_ends_the_turn_at_the_error_whatever_closes_it() {
+        let res = RES.replace("10:00:06", "10:00:20");
+        let next = P.replace("10:00:00", "10:05:00");
+        let done = |out: Vec<Found>| at(&out).into_iter().find(|(k, _)| *k == "reply_done");
+        assert_eq!(done(run(&[P, TOOL, ERR, &res, &next])), Some(("reply_done", base("10:00:10"))));
+        assert_eq!(done(run(&[P, TOOL, ERR, DUR])), Some(("reply_done", base("10:00:10"))));
+        let esc = r#"{"type":"user","timestamp":"2026-11-19T10:00:30Z","message":{"role":"user","content":"[Request interrupted by user]"}}"#;
+        assert_eq!(done(run(&[P, TOOL, ERR, esc])), Some(("reply_done", base("10:00:10"))));
+    }
+
+    #[test]
+    fn an_agent_that_carries_on_long_after_an_api_error_runs_again() {
+        let (dir, f, mut src) = source("api-error-late");
+        append(&f, &[P, TOOL, RES, ERR].map(String::from));
+        src.poll_at(base("10:00:30"));
+        assert_eq!(at(&src.poll_at(base("10:01:30"))), [("reply_done", base("10:00:10"))]);
+        let edit = TOOL.replace("10:00:05", "10:02:00").replace("/w/p/a.rs", "/w/p/b.rs");
+        let done = DONE.replace("10:01:00", "10:03:00");
+        append(&f, &[edit, RES.replace("10:00:06", "10:02:01"), done]);
+        let out = src.poll_at(base("10:03:05"));
+        assert_eq!(at(&out), [("agent_start", base("10:02:00")), ("reply_done", base("10:03:00"))]);
+        let Kind::ReplyDone { reply_words, tools, files_changed, .. } = &out[1].kind else { panic!() };
+        assert_eq!((*reply_words, *tools, *files_changed), (4, 1, 1));
+        append(&f, &[DONE.replace("10:01:00", "10:04:00")]);
+        assert!(src.poll_at(base("10:04:05")).is_empty(), "runs again once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_marked_sdk_counts_once_history_shows_it_was_typed() {
+        let (dir, f, mut src) = source("sdk-typed");
+        append(&f, &[sdk(P), sdk(TOOL), sdk(ASK)]);
+        assert!(src.poll_at(base("10:00:03")).is_empty(), "held until history shows the prompt");
+        typed_at(&dir, base("10:00:00"));
+        append(&f, &[sdk(ANSWER), sdk(DONE)]);
+        let out = src.poll_at(base("10:01:02"));
+        assert_eq!(names(&out).iter().map(|n| n.0).collect::<Vec<_>>(), ["prompt", "agent_start", "answered", "reply_done"]);
+        assert!(matches!(&out[0].kind, Kind::Prompt { shape: Some(s), .. } if s.marked.is_some()), "{out:?}");
+
+        let next = P.replace("10:00:00", "10:05:00");
+        append(&f, &[sdk(&next)]);
+        typed_at(&dir, base("10:05:00"));
+        assert_eq!(at(&src.poll_at(base("10:05:01"))), [("prompt", base("10:05:00"))], "a prompt and its history line read together");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_a_program_drives_reports_only_its_edits() {
+        let (dir, f, mut src) = source("sdk-script");
+        let patch = r#"{"filePath":"/w/p/a.rs","structuredPatch":[{"lines":["+x"]}]}"#;
+        append(&f, &[sdk(P), sdk(TOOL), sdk(&result("e1", patch)), sdk(ASK), sdk(ANSWER), sdk(DONE)]);
+        assert!(src.poll_at(base("10:00:05")).is_empty());
+        let out = src.poll_at(base("10:00:10"));
+        assert_eq!(edits(&out), [("/w/p/a.rs".into(), 1, 0)]);
+        assert_eq!(out.len(), 1);
+        let next = P.replace("10:00:00", "10:05:00");
+        append(&f, &[sdk(&next), sdk(&DONE.replace("10:01:00", "10:05:30"))]);
+        assert!(src.poll_at(base("10:05:09")).is_empty());
+        assert!(src.poll_at(base("10:05:40")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
