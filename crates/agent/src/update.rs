@@ -104,7 +104,7 @@ pub fn watch() {
     }
 }
 
-fn start(dir: &Path, exe: &Path, args: &[String]) -> std::io::Result<()> {
+pub fn start(dir: &Path, exe: &Path, args: &[String]) -> std::io::Result<()> {
     let mut cmd = Command::new(exe);
     cmd.args(args);
     #[cfg(unix)]

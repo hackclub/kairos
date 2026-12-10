@@ -31,6 +31,7 @@ mod update;
 mod upload;
 mod wakatime;
 mod watch;
+mod watchdog;
 mod wsl;
 
 use std::process::ExitCode;
@@ -103,6 +104,8 @@ fn run(replace: Option<u32>) -> Result<()> {
     if dir.is_absolute() {
         let _ = std::env::set_current_dir(&dir);
     }
+    watchdog::clear_quit(&dir);
+    watchdog::spawn(&dir);
     update::begin(&dir);
     if let Err(e) = kairos_core::secret::load(&dir) {
         diag!("kairosd: warning: prompts go without a hash: {e:#}");
@@ -187,6 +190,10 @@ fn main() -> ExitCode {
     }
     if std::env::args().nth(1).as_deref() == Some("--watch-update") {
         update::watch();
+        return ExitCode::SUCCESS;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--watchdog") {
+        watchdog::run();
         return ExitCode::SUCCESS;
     }
     match run(replaces()) {

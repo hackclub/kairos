@@ -18,7 +18,7 @@ pub fn update(args: &[String]) -> Result<()> {
     let dir = install::install_dir()?;
     let daemon = dir.join(&release::binaries(target)[1]);
     if !daemon.is_file() {
-        bail!("Kairos is not installed in {}, run the install command from the website first", dir.display());
+        bail!("Kairos isn't installed yet. Get it from the website first.");
     }
     let installed = release::installed_version(&daemon)
         .map(|v| v.to_string())

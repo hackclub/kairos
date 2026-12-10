@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 pub const SYSTEMD_UNIT: &str = "kairosd.service";
 pub const LAUNCHD_LABEL: &str = "dev.obayy.kairos";
 pub const API_PORT: u16 = 24816;
+/// In the data folder: while it exists, the Windows watchdog leaves kairosd off. kairosd removes it when it starts.
+pub const QUIT_MARKER: &str = "kairosd.quit";
 
 /// Local on Windows, so roaming profiles never sync it.
 pub fn data_dir() -> PathBuf {

@@ -1,5 +1,6 @@
 
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::{Local, TimeZone};
@@ -56,6 +57,24 @@ struct Live {
 
 fn live() -> Option<Live> {
     client().ok()?.get(url("/v1/status")).send().ok()?.error_for_status().ok()?.json().ok()
+}
+
+/// A backend name kairosd reports, as opposed to "none".
+pub fn found(name: &str) -> bool {
+    !name.is_empty() && name != "none"
+}
+
+/// The focus and presence backends kairosd reports, once it answers. Waits up to `wait` for it to have found both, and
+/// returns what it last said (None when it never answered).
+pub fn watching(wait: Duration) -> Option<(String, String)> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let seen = live().map(|s| (s.focus, s.idle));
+        if seen.as_ref().is_some_and(|(f, i)| found(f) && found(i)) || Instant::now() >= deadline {
+            return seen;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 pub fn focus_time(secs: f64) -> String {

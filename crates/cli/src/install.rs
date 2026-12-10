@@ -492,9 +492,18 @@ mod os {
     use super::gen::{self, RegValue};
     use super::*;
 
+    /// The watchdog is a kairosd.exe too, so this ends it as well. The marker covers the moment between the two kills.
     pub fn stop() {
+        let data = paths::data_dir();
+        let _ = fs::create_dir_all(&data);
+        let _ = fs::write(data.join(paths::QUIT_MARKER), "");
         run("taskkill", &["/IM", "kairosd.exe", "/F"]);
         thread::sleep(Duration::from_millis(500));
+    }
+
+    pub fn start_daemon(daemon: &Path) -> Result<()> {
+        let _ = fs::remove_file(paths::data_dir().join(paths::QUIT_MARKER));
+        start(daemon, &[])
     }
 
     pub fn enable(daemon: &Path) -> Result<()> {
@@ -630,6 +639,19 @@ mod os {
         }
     }
 
+    pub fn start_daemon(daemon: &Path) -> Result<()> {
+        let service = service();
+        if run("launchctl", &["print", &service]) && run("launchctl", &["kickstart", &service]) {
+            return Ok(());
+        }
+        let plist = plist_path()?;
+        let domain = service.rsplit_once('/').map_or("", |(d, _)| d);
+        if plist.is_file() && run("launchctl", &["bootstrap", domain, &plist.display().to_string()]) {
+            return Ok(());
+        }
+        start(daemon, &[])
+    }
+
     pub fn restart(daemon: &Path, pid: u32) -> Result<&'static str> {
         if run("launchctl", &["print", &service()]) && run("launchctl", &["kickstart", "-k", &service()]) {
             return Ok("launchd restarted it");
@@ -722,6 +744,13 @@ mod os {
             Ok(p) if p.is_file() => format!("XDG autostart entry {}", p.display()),
             _ => "not registered".into(),
         }
+    }
+
+    pub fn start_daemon(daemon: &Path) -> Result<()> {
+        if unit_path().is_ok_and(|p| p.is_file()) && systemd_user() && run("systemctl", &["--user", "start", UNIT]) {
+            return Ok(());
+        }
+        start(daemon, &[])
     }
 
     pub fn restart(daemon: &Path, pid: u32) -> Result<&'static str> {
@@ -845,6 +874,79 @@ mod onpath {
 
 pub use os::{autostart, restart};
 
+/// `kairos start`: starts kairosd the way this device normally runs it, unless it already runs.
+pub fn start_now(args: &[String]) -> Result<()> {
+    if !args.is_empty() {
+        bail!("usage: kairos start");
+    }
+    if daemon_running() {
+        println!("Kairos is already running.");
+        return Ok(());
+    }
+    let dir = install_dir()?;
+    let daemon = dir.join(exe("kairosd"));
+    if !daemon.is_file() {
+        bail!("Kairos isn't installed yet. Get it from the website first.");
+    }
+    os::start_daemon(&daemon)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !daemon_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+    }
+    if !daemon_running() {
+        bail!("Kairos didn't start. Run kairos doctor to see why.");
+    }
+    println!("Kairos is running.");
+    Ok(())
+}
+
+struct Here {
+    wsl: bool,
+    gnome: bool,
+    desktop: bool,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_wsl(proc_version: Option<&str>, distro: Option<&str>) -> bool {
+    distro.is_some_and(|d| !d.is_empty()) || proc_version.is_some_and(|v| v.to_ascii_lowercase().contains("microsoft"))
+}
+
+#[cfg(target_os = "linux")]
+fn here() -> Here {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    Here {
+        wsl: is_wsl(fs::read_to_string("/proc/version").ok().as_deref(), std::env::var("WSL_DISTRO_NAME").ok().as_deref()),
+        gnome: kairos_core::gnome_extension::is_gnome_session(),
+        desktop: set("DISPLAY") || set("WAYLAND_DISPLAY"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn here() -> Here {
+    Here { wsl: false, gnome: false, desktop: true }
+}
+
+/// What to tell the person when kairosd found nothing to watch, or None when it found both a focus and a presence
+/// backend. `seen` is their names from kairosd, or None when it never answered.
+fn tracking_note(seen: Option<(&str, &str)>, here: &Here, site: &str) -> Option<String> {
+    use crate::daemon::found;
+    let Some((focus, idle)) = seen else {
+        return Some("Kairos is still starting. Run kairos status in a minute to check.".into());
+    };
+    if found(focus) && found(idle) {
+        return None;
+    }
+    Some(if here.wsl {
+        format!("Kairos tracks WSL from Windows. Run this in PowerShell: irm {}/install.ps1 | iex", site.trim_end_matches('/'))
+    } else if here.gnome && !found(focus) {
+        "Log out and back in once to finish setting up Kairos.".into()
+    } else if !here.desktop {
+        "Install Kairos on the device you work on to track your time.".into()
+    } else {
+        "Kairos is still starting. Run kairos status in a minute to check.".into()
+    })
+}
+
 pub fn refresh_entry(version: &str) -> Result<()> {
     os::refresh_entry(version)
 }
@@ -946,14 +1048,18 @@ pub fn install(args: &[String]) -> Result<()> {
     // sign-in page shouldn't wait for that.
     let plugins = add_plugins.then(|| thread::spawn(crate::editors::add_missing));
     let kairos = dir.join(exe("kairos"));
+    let site = server.clone().unwrap_or_else(kairos_core::pairing::default_server);
     let connected = connect_account(&data, config.as_deref(), oauth.as_ref(), server, sign_in, browser, &kairos);
     if let Some(p) = plugins {
         let _ = p.join();
     }
     // No editor plugin may ever bring wakatime-cli, and kairosd tries again by itself if this fails.
     let _ = kairos_core::wakatime_cli::install(&data);
-    if connected {
-        println!("All set, Kairos is tracking in the background.");
+    let seen = crate::daemon::watching(Duration::from_secs(10));
+    match tracking_note(seen.as_ref().map(|(f, i)| (f.as_str(), i.as_str())), &here(), &site) {
+        None if connected => println!("All set, Kairos is tracking in the background."),
+        None => {}
+        Some(note) => println!("{note}"),
     }
     Ok(())
 }
@@ -1079,6 +1185,44 @@ pub fn uninstall(args: &[String]) -> Result<()> {
 mod tests {
     use super::gen::*;
     use std::path::Path;
+
+    fn tracking(seen: Option<(&str, &str)>, wsl: bool, gnome: bool, desktop: bool) -> Option<String> {
+        super::tracking_note(seen, &super::Here { wsl, gnome, desktop }, "https://kairos.example/")
+    }
+
+    #[test]
+    fn install_is_all_set_only_when_both_backends_were_found() {
+        assert_eq!(tracking(Some(("hyprland", "wayland-idle")), false, false, true), None);
+        assert_eq!(tracking(Some(("GetForegroundWindow", "GetLastInputInfo")), true, true, false), None);
+        assert!(tracking(Some(("none", "none")), false, false, true).is_some());
+        assert!(tracking(Some(("x11", "none")), false, false, true).is_some());
+        assert!(tracking(Some(("", "")), false, false, true).is_some());
+    }
+
+    #[test]
+    fn install_says_what_to_do_when_nothing_can_be_watched() {
+        let none = Some(("none", "none"));
+        assert_eq!(
+            tracking(none, true, false, false).unwrap(),
+            "Kairos tracks WSL from Windows. Run this in PowerShell: irm https://kairos.example/install.ps1 | iex"
+        );
+        assert!(tracking(none, false, true, true).unwrap().starts_with("Log out and back in"));
+        assert!(tracking(none, false, false, false).unwrap().contains("device you work on"));
+        assert!(tracking(None, false, false, true).unwrap().contains("still starting"));
+        assert!(tracking(none, false, false, true).unwrap().contains("kairos status"));
+        // WSL wins over a desktop the session variables point at, and GNOME only matters when the focus is what is missing.
+        assert!(tracking(none, true, true, true).unwrap().contains("PowerShell"));
+        assert!(!tracking(Some(("gnome", "none")), false, true, true).unwrap().starts_with("Log out"));
+    }
+
+    #[test]
+    fn wsl_is_told_by_the_distro_name_or_the_kernel() {
+        assert!(super::is_wsl(None, Some("Ubuntu")));
+        assert!(super::is_wsl(Some("Linux version 5.15.90.1-microsoft-standard-WSL2"), None));
+        assert!(super::is_wsl(Some("Linux version 4.4.0-19041-Microsoft"), Some("")));
+        assert!(!super::is_wsl(Some("Linux version 6.8.0-arch1-1"), None));
+        assert!(!super::is_wsl(None, Some("")));
+    }
 
     #[test]
     fn a_failed_swap_keeps_the_installed_file() {

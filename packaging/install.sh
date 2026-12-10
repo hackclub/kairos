@@ -10,6 +10,12 @@ fail() {
     exit 1
 }
 
+if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; then
+    echo "Kairos tracks WSL from Windows. Run this in PowerShell:"
+    echo "  irm $server/install.ps1 | iex"
+    exit 0
+fi
+
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64 | Linux-amd64) target=linux-x86_64 ;;
     Linux-aarch64 | Linux-arm64) target=linux-aarch64 ;;
