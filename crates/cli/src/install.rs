@@ -1029,13 +1029,21 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     if let Err(e) = onpath::remove(&dir) {
         println!("Could not take Kairos off your PATH ({e:#}).");
     }
-    crate::editors::remove_added();
     kairos_core::sources::amp::remove_plugin();
-    match crate::wakatime::release() {
-        Ok(Some(line)) => println!("{line}"),
-        Ok(None) => {}
-        Err(e) => println!("Could not put back your WakaTime settings ({e:#})."),
-    }
+    let released = match crate::wakatime::release() {
+        Ok(line) => {
+            if let Some(line) = line {
+                println!("{line}");
+            }
+            true
+        }
+        Err(e) => {
+            println!("Could not put back your WakaTime settings ({e:#}).");
+            false
+        }
+    };
+    let on_hackatime = kairos_core::wakatime::config_path().is_some_and(|p| kairos_core::wakatime::on_hackatime(&paths::data_dir(), &p));
+    crate::editors::remove_added(released && on_hackatime);
     if let Ok(Some(_lock)) = update::lock(&paths::data_dir()) {
         update::cleanup(&dir);
     }

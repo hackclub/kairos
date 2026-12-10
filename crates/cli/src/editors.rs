@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -91,20 +91,72 @@ pub fn add_missing() {
     }
 }
 
-/// Takes out the plugins Kairos added and nothing else.
-pub fn remove_added() {
+/// Asks before taking out the plugins Kairos added, and never touches others. Enter (or no terminal) keeps them when the
+/// editors send to Hackatime, so leaving Kairos doesn't stop someone's Hackatime hours, and takes them out when they don't,
+/// since the plugin would then ask for a key at every start.
+pub fn remove_added(on_hackatime: bool) {
     let data = paths::data_dir();
-    for a in load(&data) {
-        let editor = match &a {
-            Added::Extension { editor, .. } | Added::Folder { editor, .. } => editor,
-        };
-        if take_out(&a) {
-            println!("Took Hackatime's plugin out of {editor}.");
-        } else {
-            println!("Could not take Hackatime's plugin out of {editor}. Remove it in the editor's plugin settings if you don't want it.");
+    let added = load(&data);
+    if added.is_empty() {
+        return;
+    }
+    let remove = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        print!("{}", question(&added, on_hackatime));
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let read = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
+        answer(if read == 0 { "" } else { &line }, !on_hackatime)
+    } else {
+        !on_hackatime
+    };
+    for line in forget_added(&data, remove) {
+        println!("{line}");
+    }
+}
+
+fn editor(added: &Added) -> &str {
+    match added {
+        Added::Extension { editor, .. } | Added::Folder { editor, .. } => editor,
+    }
+}
+
+fn question(added: &[Added], on_hackatime: bool) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for a in added {
+        if !names.contains(&editor(a)) {
+            names.push(editor(a));
+        }
+    }
+    let names = match names.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    format!("Kairos added Hackatime's plugin to {names}. Remove it? {} ", if on_hackatime { "[y/N]" } else { "[Y/n]" })
+}
+
+fn answer(line: &str, default: bool) -> bool {
+    match line.trim().to_lowercase().chars().next() {
+        Some('y') => true,
+        Some('n') => false,
+        _ => default,
+    }
+}
+
+fn forget_added(data: &Path, remove: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if remove {
+        for a in load(data) {
+            let editor = editor(&a);
+            out.push(if take_out(&a) {
+                format!("Took Hackatime's plugin out of {editor}.")
+            } else {
+                format!("Could not take Hackatime's plugin out of {editor}. Remove it in the editor's plugin settings if you don't want it.")
+            });
         }
     }
     let _ = fs::remove_file(data.join(ADDED));
+    out
 }
 
 fn take_out(added: &Added) -> bool {
@@ -460,5 +512,33 @@ mod tests {
         assert!(load(&data).iter().all(take_out));
         assert_eq!(fs::read_to_string(&log).unwrap(), format!("--install-extension {EXTENSION}\n--uninstall-extension {EXTENSION}\n"));
         assert!(!folder.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn added_plugins_stay_unless_the_person_says_remove() {
+        let t = Temp::new("kept");
+        let data = t.0.join("data");
+        let log = t.0.join("log");
+        let cli = t.0.join("code");
+        script(&cli, &format!("case $1 in --list-extensions) echo {EXTENSION} ;; *) echo \"$@\" >> '{}' ;; esac", log.display()));
+        record(&data, add_extension("VS Code", &cli).unwrap()).unwrap();
+        let folder = t.0.join("plugins").join("WakaTime");
+        fs::create_dir_all(&folder).unwrap();
+        record(&data, Added::Folder { editor: "PyCharm".into(), path: folder.clone() }).unwrap();
+
+        assert_eq!(question(&load(&data), true), "Kairos added Hackatime's plugin to VS Code and PyCharm. Remove it? [y/N] ");
+        assert_eq!(question(&load(&data), false), "Kairos added Hackatime's plugin to VS Code and PyCharm. Remove it? [Y/n] ");
+        assert!(forget_added(&data, false).is_empty());
+        assert_eq!(fs::read_to_string(&log).unwrap(), format!("--install-extension {EXTENSION}\n"));
+        assert!(folder.exists());
+        assert!(load(&data).is_empty());
+    }
+
+    #[test]
+    fn enter_takes_the_default() {
+        for (line, default, remove) in [("\n", false, false), ("", true, true), ("y\n", false, true), (" Yes\n", false, true), ("n\n", true, false), ("maybe\n", false, false)] {
+            assert_eq!(answer(line, default), remove, "{line:?} {default}");
+        }
     }
 }
