@@ -37,7 +37,6 @@ const AGENT_APPS: &[&str] = &[
     // OpenCode's desktop app: `ai.opencode` on Linux (window class `ai.opencode.desktop`, the Mac bundle id too),
     // OpenCode.exe on Windows. Its CLI never owns a window, the terminal does.
     "opencode", "ai.opencode",
-    // On a Mac the Antigravity IDE's program is `Electron`, so only its bundle id `com.google.antigravity-ide` names it.
     "com.google.antigravity",
 ];
 // Languages and engines that run a project's code from its folder, so a testing window they show is the project running.
@@ -54,6 +53,9 @@ const EDITORS: &[&str] = &[
     "webstorm64", "rustrover64", "clion64", "goland64", "phpstorm64", "rider64", "datagrip64",
     "notepad++", "devenv", "xcode", "com.apple.dt.xcode", "com.microsoft.vscode", "com.microsoft.vscodeinsiders",
     "com.vscodium", "com.exafunction.windsurf", "com.google.android.studio",
+    // An editor with Google's agent in a side panel, like VS Code with an agent extension. On a Mac its program is
+    // `Electron`, so only its bundle id names it. The Antigravity app (`antigravity`) stays an agent app.
+    "antigravity-ide", "com.google.antigravity-ide",
 ];
 
 /// Lowercase, without `.exe`, spaces as dashes the way the name lists write them (`T3 Code (Beta).exe`).
@@ -131,7 +133,7 @@ pub fn agent_app(name: &str, wclass: &str) -> Option<App> {
 }
 
 fn is_agent_app(name: &str, wclass: &str) -> bool {
-    is_one_of(AGENT_APPS, name) || is_one_of(AGENT_APPS, wclass) || wclass == "claude"
+    !is_editor_app(name, wclass) && (is_one_of(AGENT_APPS, name) || is_one_of(AGENT_APPS, wclass) || wclass == "claude")
 }
 
 pub fn is_agent_title(title: &str) -> bool {
@@ -654,11 +656,18 @@ mod tests {
         assert!(is_agent_app("codex", "com.openai.codex"));
         assert!(is_agent_app("ai.opencode", "ai.opencode.desktop"));
         assert!(is_agent_app("electron", "ai.opencode.desktop"));
-        assert!(is_agent_app("electron", "com.google.antigravity-ide"));
-        assert!(is_agent_app(&normalize("Antigravity IDE.exe"), ""));
         assert!(is_agent_app(&normalize("OpenCode.exe"), ""));
         assert!(!is_agent_app("claude", "kitty"));
         assert!(!is_agent_app("code", "code"));
+    }
+
+    #[test]
+    fn the_antigravity_ide_is_an_editor_and_the_app_an_agent_app() {
+        for (name, wclass) in [("electron", "com.google.antigravity-ide"), (&normalize("Antigravity IDE.exe") as &str, ""), ("antigravity-ide", "")] {
+            assert!(is_editor_app(name, wclass) && !is_agent_app(name, wclass), "{name} {wclass}");
+        }
+        assert!(is_agent_app("antigravity", "") && !is_editor_app("antigravity", ""));
+        assert!(is_agent_app("electron", "com.google.antigravity") && !is_editor_app("electron", "com.google.antigravity"));
     }
 
     #[test]
