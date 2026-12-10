@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/cli", "crates/agent", "crates/server", "crates/release", "crates/sim"]
 
 [workspace.package]
-version = "0.1.45"
+version = "0.1.46"
 
 [profile.dev]
 debug = 0
