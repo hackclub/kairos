@@ -1042,8 +1042,6 @@ pub fn uninstall(args: &[String]) -> Result<()> {
             false
         }
     };
-    let on_hackatime = kairos_core::wakatime::config_path().is_some_and(|p| kairos_core::wakatime::on_hackatime(&paths::data_dir(), &p));
-    crate::editors::remove_added(released && on_hackatime);
     if let Ok(Some(_lock)) = update::lock(&paths::data_dir()) {
         update::cleanup(&dir);
     }
@@ -1054,6 +1052,10 @@ pub fn uninstall(args: &[String]) -> Result<()> {
             busy.push(path);
         }
     }
+    // Asked once the rest is done, so closing the window here leaves only the plugin (and Windows' kairos.exe), but
+    // before remove_later, whose retries would run out while someone reads.
+    let on_hackatime = kairos_core::wakatime::config_path().is_some_and(|p| kairos_core::wakatime::on_hackatime(&paths::data_dir(), &p));
+    crate::editors::remove_added(released && on_hackatime);
     if busy.is_empty() {
         let _ = fs::remove_dir(&dir);
     } else {
