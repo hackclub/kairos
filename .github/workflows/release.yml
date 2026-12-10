@@ -150,6 +150,8 @@ jobs:
       always() && needs.linux.result == 'success' && needs.windows.result == 'success' &&
       (needs.macos.result == 'success' || (needs.macos.result == 'skipped' && needs.version.outputs.dry == 'true'))
     runs-on: ubuntu-latest
+    # The signing key lives only in the release environment: v* tags, and the owner approves each run.
+    environment: ${{ needs.version.outputs.dry == 'false' && 'release' || '' }}
     permissions:
       contents: write
     env:

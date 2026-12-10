@@ -10,4 +10,5 @@ permissions:
 jobs:
   lab:
     uses: hackclub/kairos/.github/workflows/lab.yml@lab
-    secrets: inherit
+    secrets:
+      LAB_SLACK_WEBHOOK: ${{ secrets.LAB_SLACK_WEBHOOK }}
