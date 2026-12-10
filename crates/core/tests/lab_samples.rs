@@ -38,7 +38,7 @@ fn source(harness: &str, store: &Path) -> Option<Box<dyn Source>> {
     })
 }
 
-const NEWER: &[&str] = &["permissions"];
+const NEWER: &[&str] = &["permissions", "sent"];
 
 fn ms(ts: f64) -> i64 {
     (ts * 1000.0).round() as i64

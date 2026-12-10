@@ -208,7 +208,7 @@ mod tests {
 
     fn prompt(ts: f64, text: &str) -> Event {
         let shape = Shape { labels: labels::label(text), ..Shape::default() };
-        let kind = Kind::Prompt { words: 1, pasted: false, model: None, session: "s".into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None };
+        let kind = Kind::Prompt { words: 1, pasted: false, model: None, session: "s".into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None, sent: None };
         let mut e = Event::new(ts, Some("p1".into()), kind);
         e.harness = Some("claude".into());
         e

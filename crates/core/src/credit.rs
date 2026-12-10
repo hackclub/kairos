@@ -84,7 +84,7 @@ impl CreditClass {
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 12;
+pub const REVISION: i32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -99,10 +99,11 @@ pub enum Rule {
     V10,
     V11,
     V12,
+    V13,
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V12;
+    pub const CURRENT: Rule = Rule::V13;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -117,6 +118,7 @@ impl Rule {
             Rule::V10 => "credit_v10",
             Rule::V11 => "credit_v11",
             Rule::V12 => "credit_v12",
+            Rule::V13 => "credit_v13",
         }
     }
 
@@ -133,6 +135,7 @@ impl Rule {
             "v10" => Some(Rule::V10),
             "v11" => Some(Rule::V11),
             "v12" => Some(Rule::V12),
+            "v13" => Some(Rule::V13),
             _ => None,
         }
     }
@@ -150,6 +153,7 @@ impl Rule {
             Rule::V10 => credit_v10(events),
             Rule::V11 => credit_v11(events),
             Rule::V12 => credit_v12(events),
+            Rule::V13 => credit_v13(events),
         }
     }
 }
@@ -271,7 +275,7 @@ pub fn credit_v6(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v6_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, false, false, false, false, false, false)
+    credit_with(events, params, false, false, false, false, false, false, false)
 }
 
 /// credit_v6 made causal, so credit at a time depends only on events shortly after it and a bounded time before: a turn
@@ -283,7 +287,7 @@ pub fn credit_v7(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v7_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, false, false, false, false, false)
+    credit_with(events, params, true, false, false, false, false, false, false)
 }
 
 /// credit_v7 with what proves the person edited by hand while an agent runs taken from their editor: a file it saved (the
@@ -298,7 +302,7 @@ pub fn credit_v8(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v8_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, false, false, false, false)
+    credit_with(events, params, true, true, false, false, false, false, false)
 }
 
 /// credit_v8 where an agent app window that shows many projects fits the prompts typed in it: one whose log says the person
@@ -309,7 +313,7 @@ pub fn credit_v9(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v9_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, false, false, false)
+    credit_with(events, params, true, true, true, false, false, false, false)
 }
 
 /// credit_v9 where watching the agent work earns nothing in a terminal or test window either: while a turn runs in the
@@ -320,7 +324,7 @@ pub fn credit_v10(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v10_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, false, false)
+    credit_with(events, params, true, true, true, true, false, false, false)
 }
 
 /// credit_v10 with the typing, answering and reading of an agent event that names no project labeled with the one its
@@ -332,7 +336,7 @@ pub fn credit_v11(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, false)
+    credit_with(events, params, true, true, true, true, true, false, false)
 }
 
 /// credit_v11 where an agent turn that names no project runs in every project, so an agent started outside the folder it
@@ -343,10 +347,21 @@ pub fn credit_v12(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v12_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true)
+    credit_with(events, params, true, true, true, true, true, true, false)
 }
 
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool) -> Vec<Credit> {
+/// credit_v12 where a prompt's typing window ends when the person sent it, not when the harness wrote it, for a harness whose
+/// log says (a prompt sent while the agent works can wait in a queue and be written long after). A window still starts no
+/// earlier than the previous prompt's of its session, so a burst of queued prompts gets a window each.
+pub fn credit_v13(events: &[Event]) -> Vec<Credit> {
+    credit_v13_with(events, &V6Params::default())
+}
+
+pub fn credit_v13_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
+    credit_with(events, params, true, true, true, true, true, true, true)
+}
+
+fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
@@ -364,7 +379,7 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let evidence = if v8 { editor_evidence(&ev, &turns, params, v12) } else { edit_evidence(&ev, &turns, params, v7) };
     let v5 = presence_credits(&focus, &presence, class_v5);
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
-    let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &labels, &spans, &input, &typed, params, v7), filled);
+    let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &labels, &spans, &input, &typed, params, v7, v13), filled);
     let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &labels, &spans, &presence, &typed, params, v7), filled);
     let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10), filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
@@ -722,18 +737,24 @@ fn latest(list: &[Interval], budget: f64) -> Vec<Interval> {
     out
 }
 
-fn typing_credits_v6<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Span], base: &[Interval], typed: &Typed, params: &V6Params, v7: bool) -> Labeled<'a> {
-    let mut last: HashMap<&str, f64> = HashMap::new();
+fn typing_credits_v6<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Span], base: &[Interval], typed: &Typed, params: &V6Params, v7: bool, v13: bool) -> Labeled<'a> {
+    let mut last: HashMap<&str, (f64, f64)> = HashMap::new();
     let mut out = Vec::new();
     for (i, e) in ev.iter().enumerate() {
-        let Kind::Prompt { session, words, pasted, .. } = &e.kind else { continue };
-        let previous = last.insert(session, e.ts);
+        let Kind::Prompt { session, words, pasted, sent, .. } = &e.kind else { continue };
+        let hi = sent.filter(|s| v13 && *s >= e.ts - params.lookback_secs && *s <= e.ts).unwrap_or(e.ts);
+        // From where the previous prompt arrived, or where it was sent when this one was sent before that (a burst of queued
+        // prompts): between sending a prompt and its arrival nobody types it.
+        let previous = last.insert(session, (e.ts, hi)).map(|(arrived, sent)| if arrived <= hi { arrived } else { sent });
         if *words < MIN_PROMPT_WORDS {
             continue;
         }
         let count = if *pasted { (*words).min(PASTE_TYPED_WORDS_CAP) } else { *words };
         let lo = (e.ts - params.lookback_secs).max(previous.unwrap_or(f64::MIN));
-        let seconds = in_front(spans, base, e.project.as_deref(), typed_app(typed, e), lo, e.ts, v7);
+        if hi < e.ts && hi <= lo {
+            continue;
+        }
+        let seconds = in_front(spans, base, e.project.as_deref(), typed_app(typed, e), lo, hi, v7);
         for (start, end) in latest(&seconds, 60.0 * count as f64 / params.type_wpm) {
             out.push((Credit { start, end, project: e.project.clone(), class: CreditClass::Typing }, labels[i]));
         }

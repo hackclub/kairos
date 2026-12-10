@@ -190,6 +190,7 @@ impl Turn {
                 via: (self.desktop && self.composer).then_some(App::CodexApp),
                 permissions: None,
                 text_hash: prompt_hash(&self.session, text),
+                sent: None,
             },
         });
     }

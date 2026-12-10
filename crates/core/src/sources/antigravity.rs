@@ -457,7 +457,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
         out.push(Found {
             ts,
             cwd: c.cwd.clone(),
-            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, req) },
+            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, req), sent: None },
         });
         return;
     }

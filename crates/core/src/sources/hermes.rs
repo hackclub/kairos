@@ -226,6 +226,7 @@ fn prompt(t: &mut Turn, r: &Row, out: &mut Vec<Found>) {
             via: None,
             permissions: None,
             text_hash: prompt_hash(&r.session, &text),
+            sent: None,
         },
     });
 }

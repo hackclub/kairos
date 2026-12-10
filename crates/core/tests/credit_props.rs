@@ -892,6 +892,46 @@ fn credit_v12_never_panics_or_hangs() {
     }
 }
 
+// No generated event says when it was sent, so credit_v13 is credit_v12.
+#[test]
+fn credit_v13_is_credit_v12_when_no_prompt_says_when_it_was_sent() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, FULL] {
+        let r = run_cases("v13_is_v12", 300, 400, p, |ev, _| {
+            let (old, new) = (run(ev, Rule::V12)?, run(ev, Rule::V13)?);
+            if old != new {
+                return Err(format!("credit_v13 {} credits, credit_v12 {}", new.len(), old.len()));
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}
+
+#[test]
+fn credit_v13_never_panics_or_hangs() {
+    for p in [PARENT, Profile { hostile: true, ..PARENT }, Profile { hostile: true, wild: true, ..PARENT }] {
+        let r = run_cases("v13_never_panics", 300, 400, p, |ev, _| {
+            let mut ev = ev.to_vec();
+            for (i, e) in ev.iter_mut().enumerate() {
+                if let Kind::Prompt { sent, .. } = &mut e.kind {
+                    *sent = [Some(e.ts - 30.0), Some(e.ts + 5.0), Some(f64::NAN), Some(f64::INFINITY), Some(e.ts - 1e9), None][i % 6];
+                }
+            }
+            for c in run(&ev, Rule::V13)? {
+                if !(c.start.is_finite() && c.end.is_finite() && c.end > c.start) {
+                    return Err(format!("bad credit {c:?}"));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            panic!("{e}");
+        }
+    }
+}
+
 #[test]
 fn the_generator_reaches_every_credit_path() {
     for rule in RULES {

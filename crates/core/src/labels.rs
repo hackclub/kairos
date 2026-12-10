@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn a_sealed_event_never_keeps_labels() {
         let shape = crate::shape::Shape { labels: label("why does the build fail?"), ..Default::default() };
-        let kind = crate::event::Kind::Prompt { words: 5, pasted: false, model: None, session: "s".into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None };
+        let kind = crate::event::Kind::Prompt { words: 5, pasted: false, model: None, session: "s".into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None, sent: None };
         let mut e = crate::event::Event::new(1.0, None, kind);
         e.seal("0");
         let json = serde_json::to_string(&e).unwrap();

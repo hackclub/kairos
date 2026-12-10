@@ -374,7 +374,7 @@ fn incremental_equals_full_for_a_long_turn_and_a_long_pause_uploaded_as_they_hap
     let mut batches = vec![
         vec![
             at(t0, p, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None }),
-            at(t0 + 10.0, p, Kind::Prompt { words: 12, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None }),
+            at(t0 + 10.0, p, Kind::Prompt { words: 12, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }),
             at(t0 + 20.0, p, Kind::AgentStart { session: "s1".into() }),
         ],
         vec![at(t0 + 2.0 * h, p, Kind::Focus { class: Class::Editor, app: None, testing: None })],
@@ -500,7 +500,7 @@ fn parent_folder_log(prompts: &[f64], edits: &[(f64, &str)], replies: &[f64]) ->
     let present = |ts: f64| Event::new(t0 + ts, None, Kind::Present { input: None, keys: None, injected: None });
     let mut events = vec![Event::new(t0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None })];
     for &p in prompts {
-        events.push(at(p, None, Kind::Prompt { words: 30, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None }));
+        events.push(at(p, None, Kind::Prompt { words: 30, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }));
         events.push(at(p + 5.0, None, Kind::AgentStart { session: "s1".into() }));
         events.extend([present(p - 60.0), present(p)]);
     }

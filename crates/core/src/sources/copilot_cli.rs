@@ -221,6 +221,7 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
                     via: None,
                     permissions: None,
                     text_hash: prompt_hash(&s.session, text),
+                    sent: None,
                 },
             });
         }

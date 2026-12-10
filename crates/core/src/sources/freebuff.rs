@@ -348,6 +348,7 @@ fn chat(msgs: &[Value], state: &Value, seen: f64, session: &str, cwd: &Path, ver
                 via: None,
                 permissions: None,
                 text_hash: prompt_hash(session, &text),
+                sent: None,
             };
             out.steered.push((ts, Found { ts: at, cwd: Some(cwd.to_path_buf()), kind }));
         }

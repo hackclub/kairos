@@ -493,7 +493,7 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
             out.push(Found {
                 ts,
                 cwd: turn.start(),
-                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/origin/kind"), permissions: permissions(e), text_hash },
+                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/origin/kind"), permissions: permissions(e), text_hash, sent: None },
             });
             return;
         }
@@ -517,7 +517,7 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
             out.push(Found {
                 ts,
                 cwd: turn.start(),
-                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/attachment/origin/kind"), permissions: permissions(e), text_hash },
+                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/attachment/origin/kind"), permissions: permissions(e), text_hash, sent: None },
             });
         }
         return;

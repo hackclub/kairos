@@ -110,6 +110,7 @@ impl Snapshots {
                         via: None,
                         permissions: None,
                         text_hash: t.digest.as_ref().and_then(|d| digest_hash(session, d)),
+                        sent: None,
                     },
                 ));
             }

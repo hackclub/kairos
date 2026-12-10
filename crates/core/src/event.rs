@@ -180,6 +180,10 @@ pub enum Kind {
         /// A keyed hash of the prompt's text that only this device can make. See `secret`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text_hash: Option<String>,
+        /// When the person sent it, where the harness's log says and it's earlier than `ts`: a prompt sent while the agent
+        /// works can wait in a queue and be written when it is delivered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent: Option<f64>,
     },
     AgentStart {
         session: String,

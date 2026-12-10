@@ -18,6 +18,10 @@ const SHELL_TOOLS: [&str; 2] = ["bash", "shell"];
 // Read at least this often (seconds) even when the files look unchanged: SQLite rewrites its log in place, and Windows can
 // leave a file's time as it was while OpenCode holds it open.
 const READ_ANYWAY: f64 = 15.0;
+// A prompt named less than SENT_MIN_MS or more than SENT_MAX_MS before it was written was not queued: the first is a
+// normal prompt, the second a name we can't trust.
+const SENT_MIN_MS: i64 = 1_000;
+const SENT_MAX_MS: i64 = 600_000;
 
 fn data_home() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
@@ -361,6 +365,7 @@ struct Msg {
     // Sent from OpenCode's own app (desktop, or `opencode web`): only its composer gives a message `metadata`, the TUI never does.
     app: bool,
     created: i64,
+    sent: Option<i64>,
     text: String,
     completed: Option<i64>,
     finish: Option<String>,
@@ -379,6 +384,19 @@ fn patch_files(text: &str, files: &mut BTreeSet<String>) {
     }
 }
 
+// OpenCode names a message when the person sends it: "msg_", then 12 hex digits holding the low 48 bits of milliseconds
+// times 0x1000 plus a counter. A prompt sent while the agent works waits in a queue and its row is written when it's
+// delivered, so only the name says when it was sent.
+fn sent_at(id: &str, created: i64) -> Option<i64> {
+    let hex = id.strip_prefix("msg_")?.get(..12)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let low = i64::from_str_radix(hex, 16).ok()? >> 12;
+    let sent = created - (created - low).rem_euclid(1 << 36);
+    (SENT_MIN_MS..=SENT_MAX_MS).contains(&(created - sent)).then_some(sent)
+}
+
 fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
     let mut index = HashMap::new();
     let mut msgs: Vec<Msg> = Vec::new();
@@ -386,11 +404,13 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
         if r.agent.as_deref() == Some("compaction") {
             continue;
         }
+        let sent = if r.user { sent_at(&r.id, r.created) } else { None };
         index.insert(r.id, msgs.len());
         msgs.push(Msg {
             user: r.user,
             app: r.app,
             created: r.created,
+            sent,
             text: r.text.unwrap_or_default(),
             completed: r.completed,
             finish: r.finish,
@@ -564,6 +584,7 @@ impl OpenCode {
                         via: (u.app && self.harness == "opencode").then_some(App::OpencodeDesktop),
                         permissions: None,
                         text_hash: prompt_hash(sid, &u.text),
+                        sent: u.sent.map(secs),
                     },
                 });
             }
@@ -1039,6 +1060,58 @@ mod tests {
         assert!(src.poll().is_empty());
         db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
         assert!(names(&src.poll()).contains(&"prompt"));
+    }
+
+    fn msg_id(ms: i64, n: i64) -> String {
+        format!("msg_{:012x}ABCDEFGHIJKLMN", (ms * 0x1000 + n) & 0xffff_ffff_ffff)
+    }
+
+    #[test]
+    fn a_message_name_says_when_it_was_sent() {
+        // OpenCode's own fixture: 1717171717000 ms, counter 1.
+        assert_eq!(sent_at("msg_fcf690388001ABCDEFGHIJKLMN", 1_717_171_717_150), None, "delivered at once");
+        assert_eq!(sent_at("msg_fcf690388001ABCDEFGHIJKLMN", 1_717_171_718_500), Some(1_717_171_717_000));
+        let at = 1_796_000_000_000;
+        assert_eq!(sent_at(&msg_id(at - 40_000, 3), at), Some(at - 40_000));
+        assert_eq!(sent_at(&msg_id(at - SENT_MIN_MS, 3), at), Some(at - SENT_MIN_MS));
+        assert_eq!(sent_at(&msg_id(at - SENT_MAX_MS, 3), at), Some(at - SENT_MAX_MS));
+        assert_eq!(sent_at(&msg_id(at - SENT_MIN_MS + 1, 3), at), None, "under a second before");
+        assert_eq!(sent_at(&msg_id(at + 5, 1), at), None, "named after it was written");
+        assert_eq!(sent_at(&msg_id(at - SENT_MAX_MS - 1, 1), at), None, "named too long before");
+        assert_eq!(sent_at("m3", at), None);
+        assert_eq!(sent_at("msg_+cf690388001ABCDEFGHIJKLMN", at), None);
+    }
+
+    #[test]
+    fn prompts_sent_while_the_agent_works_say_when_they_were_sent_and_keep_the_time_they_arrived() {
+        for v2 in [false, true] {
+            let db = Db::new(&format!("queued-{v2}"), v2);
+            history(&db);
+            let mut src = OpenCode::new(db.path.clone());
+            src.poll();
+            let t = 2_000_000;
+            db.user("s1", &msg_id(t, 1), t, "please fix the failing parser test now");
+            db.assistant("s1", "a1", t + 100, None);
+            db.tool("s1", "a1", 1, t + 5_000, "bash", None);
+            db.finish("a1", t + 100, t + 60_000, "stop");
+            // Typed 30 s and 40 s into the turn, written when it ended.
+            db.user("s1", &msg_id(t + 30_000, 1), t + 60_001, "then add a test for the empty input case");
+            db.user("s1", &msg_id(t + 40_000, 1), t + 60_004, "and update the changelog after that please");
+            let got: Vec<(&str, f64, Option<f64>)> = src
+                .poll()
+                .iter()
+                .map(|f| (f.kind.name(), f.ts, if let Kind::Prompt { sent, .. } = &f.kind { *sent } else { None }))
+                .collect();
+            let want = [
+                ("prompt", secs(t), None),
+                ("agent_start", secs(t + 5_000), None),
+                ("reply_done", secs(t + 60_000), None),
+                ("prompt", secs(t + 60_001), Some(secs(t + 30_000))),
+                ("reply_done", secs(t + 60_001), None),
+                ("prompt", secs(t + 60_004), Some(secs(t + 40_000))),
+            ];
+            assert_eq!(got, want, "v2 {v2}");
+        }
     }
 
     #[test]
