@@ -84,6 +84,12 @@ jobs:
           function Fail($m) { throw $m }
           function UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') }
           function OnUserPath { @((UserPath) -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir }).Count }
+          function Kairosd { @(Get-CimInstance Win32_Process -Filter "Name='kairosd.exe'" | Where-Object { $_.CommandLine -notmatch '--watchdog' }) }
+          function Watchdogs { @(Get-CimInstance Win32_Process -Filter "Name='kairosd.exe'" | Where-Object { $_.CommandLine -match '--watchdog' }).Count }
+          function Running($when) {
+            if ((Kairosd).Count -ne 1) { Fail "kairosd runs $((Kairosd).Count) times $when" }
+            if ((Watchdogs) -ne 1) { Fail "the watchdog runs $(Watchdogs) times $when" }
+          }
           $pathBefore = UserPath
 
           target/dist/kairos.exe install --no-login
@@ -93,7 +99,7 @@ jobs:
           $value = (Get-ItemProperty -Path $runKey).Kairos
           if ($value -ne ('"' + $dir + '\kairosd.exe"')) { Fail "unexpected Run value: $value" }
           if (-not (Test-Path "$dir\kairos.exe")) { Fail 'kairos.exe was not installed' }
-          if (@(Get-Process kairosd -ErrorAction SilentlyContinue).Count -ne 1) { Fail 'kairosd is not running once' }
+          Running 'after install'
           $entry = Get-ItemProperty -Path $entryKey
           if ($entry.DisplayName -ne 'Kairos') { Fail "unexpected DisplayName: $($entry.DisplayName)" }
           if ($entry.Publisher -ne 'Kairos') { Fail "unexpected Publisher: $($entry.Publisher)" }
@@ -104,15 +110,27 @@ jobs:
           & "$dir\kairos.exe" doctor
           if ($LASTEXITCODE -ne 0) { Fail 'doctor failed' }
 
+          Stop-Process -Id (Kairosd)[0].ProcessId -Force
+          $until = (Get-Date).AddSeconds(100)
+          while ((Get-Date) -lt $until -and (Kairosd).Count -ne 1) { Start-Sleep -Seconds 5 }
+          Running 'after kairosd was ended'
+
+          Get-Process kairosd | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          & "$dir\kairos.exe" start
+          if ($LASTEXITCODE -ne 0) { Fail 'kairos start failed' }
+          Start-Sleep -Seconds 3
+          Running 'after kairos start'
+
           target/dist/kairos.exe install --no-login
           if ($LASTEXITCODE -ne 0) { Fail 'second install failed' }
           Start-Sleep -Seconds 3
-          if (@(Get-Process kairosd -ErrorAction SilentlyContinue).Count -ne 1) { Fail 'kairosd is not running once after upgrade' }
+          Running 'after upgrade'
           if ((OnUserPath) -ne 1) { Fail "the install folder is on the user PATH $(OnUserPath) times after the second install: $(UserPath)" }
 
           Start-Process -FilePath "$dir\kairosd.exe"
           Start-Sleep -Seconds 3
-          if (@(Get-Process kairosd -ErrorAction SilentlyContinue).Count -ne 1) { Fail 'a second kairosd was started' }
+          Running 'after starting a second one'
           if (-not (Test-Path "$env:LOCALAPPDATA\Kairos\kairosd.log")) { Fail 'kairosd.log was not written' }
           Get-Content "$env:LOCALAPPDATA\Kairos\kairosd.log"
 
@@ -138,7 +156,7 @@ jobs:
           $built = Join-Path (Get-Location) 'target\release'
           function Fail($m) { throw $m }
           function Hash($p) { try { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash } catch { '' } }
-          function Daemons { @(Get-Process kairosd -ErrorAction SilentlyContinue).Count }
+          function Daemons { @(Get-CimInstance Win32_Process -Filter "Name='kairosd.exe'" | Where-Object { $_.CommandLine -notmatch '--watchdog' }).Count }
           function Skipped { if (Test-Path "$data\update-skip") { (Get-Content "$data\update-skip" -Raw).Trim() } else { '' } }
           # The state an update leaves: the built pair set aside as the version before, and a pair with extra bytes
           # at the end (so the two can be told apart) installed in its place.
