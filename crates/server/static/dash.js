@@ -26,9 +26,11 @@
     const timeEl = document.getElementById('dial-b');
     const captionEl = document.getElementById('dial-s');
     const defaultCaption = captionEl.textContent;
+    const icon = document.querySelector('link[rel="icon"]');
     let minuteKinds;
     let clockOffset;
     let hovering = false;
+    let iconHref;
 
     function addSvg(name, attrs) {
       const node = document.createElementNS(SVG_NS, name);
@@ -128,6 +130,38 @@
         height: 0.7,
         fill: '#fff',
       });
+      drawIcon(now);
+    }
+
+    function drawIcon(now) {
+      let cells = '';
+      for (let y = 0; y < 16; y++) {
+        for (let x = 0; x < 16; x++) {
+          const distance = Math.hypot(x - 7.5, y - 7.5);
+          if (distance > 7.9) continue;
+          let fill = distance > 6.9 ? '#3a33a3' : '#1d1633';
+          if (distance > 3.2 && distance <= 6.9) {
+            let angle = Math.atan2(x - 7.5, -(y - 7.5));
+            if (angle < 0) angle += Math.PI * 2;
+            const hour = (angle / (Math.PI * 2)) * 24;
+            const kind = dominantKind(hour, 0.3);
+            if (kind) fill = COLORS[kind] || '#e4e1f0';
+            else fill = hour > now ? '#2e2758' : '#4a4180';
+          }
+          cells += `<rect x="${x}" y="${y}" width="1" height="1" fill="${fill}"/>`;
+        }
+      }
+      const nowAngle = (Math.min(now, 23.99) / 24) * Math.PI * 2;
+      const dotX = Math.round(7.5 + Math.sin(nowAngle) * 7.4);
+      const dotY = Math.round(7.5 - Math.cos(nowAngle) * 7.4);
+      cells += `<rect x="${dotX}" y="${dotY}" width="1" height="1" fill="#fff"/>`;
+      const href = `data:image/svg+xml,${encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">${cells}</svg>`,
+      )}`;
+      if (href !== iconHref) {
+        iconHref = href;
+        icon.href = href;
+      }
     }
 
     function showHour(hour) {
