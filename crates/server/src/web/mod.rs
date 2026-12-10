@@ -8,7 +8,6 @@ pub mod hackatime_sync;
 pub mod leaderboards;
 pub mod pages;
 pub mod project;
-pub mod review;
 pub mod settings;
 
 use askama::Template;

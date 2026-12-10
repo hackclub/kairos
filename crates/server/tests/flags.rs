@@ -148,7 +148,6 @@ async fn a_superadmin_does_everything_an_admin_does() {
     let admin = ada.get("/admin").await;
     assert_eq!(admin.status, StatusCode::OK, "{}", admin.body);
     assert!(admin.body.contains("href=\"/admin\">Admin</a>"), "the nav shows Admin");
-    assert_eq!(ada.get("/review").await.status, StatusCode::OK);
     assert!(accounts::may_set_trust("superadmin", "banned", "trusted"));
     app.finish().await;
 }

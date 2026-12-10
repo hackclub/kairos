@@ -1,9 +1,12 @@
 mod common;
 
+use std::collections::HashMap;
+
 use axum::http::StatusCode;
+use chrono::NaiveDate;
 use common::{upload, user_id, Browser, Chain, TestApp};
 use kairos_core::event::{Class, FileChange, Kind, Via, GENESIS, MAX_CHANGES, MAX_PATH_LEN};
-use kairos_server::accounts;
+use kairos_server::{accounts, agent_work, signals};
 use serde_json::{json, Value};
 
 // 2026-06-01T00:00:00Z, a Monday.
@@ -223,53 +226,6 @@ async fn an_oversized_event_is_refused_before_anything_is_stored() {
 }
 
 #[tokio::test]
-async fn the_review_page_tags_how_a_commit_arrived_and_lists_its_files() {
-    let app = TestApp::new().await;
-    let mut ada = person(&app, "Ada", "user").await;
-    app.exec("UPDATE users SET timezone = 'Asia/Kolkata' WHERE username = 'ada'").await;
-    let token = ada.pair("ada-laptop").await;
-    let mut events = start(&mut Chain::default());
-    let t = D + 10.0 * H;
-    let file = |p: &str| json!({ "path": p, "added": 3, "removed": 1 });
-
-    let mut many = vec![file("src/<script>alert(1)</script>.js")];
-    many.extend((0..59).map(|i| file(&format!("src/f{i}.rs"))));
-    raw_commit(&mut events, t, &sha('a'), json!({ "via": "amend", "committed": D as i64 + 3 * DAY as i64 + 13 * 3600 + 420, "files": 70, "changes": many, "not_before": t }));
-    raw_commit(&mut events, t + 60.0, &sha('b'), json!({ "via": "commit", "committed": t as i64 + 1800, "not_before": t + 60.0 }));
-    raw_commit(&mut events, t + 120.0, &sha('c'), json!({ "via": "rebase", "committed": t as i64 + 120 - 3601, "not_before": t + 120.0 }));
-    raw_commit(&mut events, t + 180.0, &sha('d'), json!({ "via": "arrived", "committed": t as i64 - 5 * DAY as i64, "not_before": t + 180.0 }));
-    raw_commit(&mut events, t + 240.0, &sha('e'), json!({ "via": "cherry_pick", "committed": t as i64 + 240, "files": 2, "changes": [file("a.rs"), file("b.rs")], "not_before": t + 240.0 }));
-    raw_commit(&mut events, t + 300.0, &sha('f'), json!({ "via": "revert", "committed": t as i64 + 300 + 3601, "not_before": t + 300.0 }));
-    raw_commit(&mut events, t + 360.0, &sha('1'), json!({ "via": "unknown", "committed": t as i64 - 5 * DAY as i64, "not_before": t + 360.0 }));
-    raw_commit(&mut events, t + 420.0, &sha('2'), json!({}));
-    assert_eq!(upload(&app, &token, events).await.status, StatusCode::OK);
-
-    let mut rev = person(&app, "Rev", "reviewer").await;
-    let page = rev.get("/review/@ada?from=2026-06-01&to=2026-06-01").await;
-    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-    let body = &page.body;
-    let section = body.split("<section id=\"commits\">").nth(1).unwrap().split("</section>").next().unwrap();
-
-    for text in ["<span class=\"tag\">amended</span>", "<span class=\"tag\">rebased</span>", "<span class=\"tag\">cherry-picked</span>", "<span class=\"tag\">reverted</span>", "<span class=\"tag\">made elsewhere</span>"] {
-        assert_eq!(section.matches(text).count(), 1, "{text}");
-    }
-    assert!(!section.contains(">commit</span>") && !section.contains(">unknown</span>"));
-    assert_eq!(section.matches("<span class=\"tag\">").count(), 10, "five via tags and five git dates");
-    assert!(section.contains("<span class=\"tag\">git date Jun 4, 2026 18:37</span>"), "in the person's timezone");
-    assert!(section.contains("<span class=\"tag\">git date Jun 1, 2026 14:31</span>"));
-    assert_eq!(section.matches("git date ").count(), 5, "an hour is the line, and a missing date shows nothing");
-    assert!(section.contains("Mon Jun 1 15:30 · ada/site"), "the time stays when the device saw the commit");
-
-    assert_eq!(section.matches("<details class=\"files\">").count(), 2, "only commits with a file list have one");
-    assert_eq!(section.matches("<span class=\"path\">").count(), 52);
-    assert!(section.contains("<span class=\"path\">src/&#60;script&#62;alert(1)&#60;/script&#62;.js</span>"), "{section}");
-    assert!(!body.contains("<script>alert"));
-    assert!(section.contains("<p class=\"muted small\">20 more files</p>"), "70 files, 50 listed");
-    assert_eq!(section.matches("more files").count(), 1);
-    app.finish().await;
-}
-
-#[tokio::test]
 async fn the_commit_dates_signal_needs_a_local_commit_dated_outside_when_it_was_made() {
     let app = TestApp::new().await;
     let mut ada = person(&app, "Ada", "user").await;
@@ -297,26 +253,25 @@ async fn the_commit_dates_signal_needs_a_local_commit_dated_outside_when_it_was_
     raw_commit(&mut events, at(58.0), &sha('8'), json!({ "via": "commit", "committed": D as i64 - 5 * 3600, "not_before": D - 2.0 * H }));
     assert_eq!(upload(&app, &laptop, events).await.status, StatusCode::OK);
 
-    let mut rev = person(&app, "Rev", "reviewer").await;
-    let page = rev.get("/review/@ada?from=2026-06-01&to=2026-06-01").await;
-    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-    let signal = page.body.split("id=\"sig-commit_dates\"").nth(1).expect("the signal is shown").split("</ul>").next().unwrap();
-    assert!(signal.contains("notice"), "{signal}");
-    assert!(signal.contains("aaaaaaa in ada/site, not there at 10:04, seen 10:05, git date Jun 1, 2026 08:05"), "{signal}");
-    assert!(signal.contains("bbbbbbb in ada/site, not there at 10:05, seen 10:06, git date Jun 1, 2026 10:17"), "{signal}");
-    assert!(signal.contains("href=\"#d-2026-06-01\""));
-    assert!(signal.contains("4444444 in ada/site, not there at 10:10, seen 10:11, git date Jun 1, 2026 07:11"), "--date moves only the author date: {signal}");
-    assert!(signal.contains("6666666 in ada/site, not there at 08:50, seen 10:50, git date Jun 1, 2026 06:50"), "{signal}");
-    assert!(signal.contains("8888888 in ada/site, not there at May 31 22:00, seen 10:58, git date May 31, 2026 19:00"), "{signal}");
-    assert_eq!(signal.matches("<li>").count(), 5, "{signal}");
-    for quiet in ["ccccccc", "1111111", "ddddddd", "eeeeeee", "2222222", "5555555", "fffffff", "7777777"] {
-        assert!(!signal.contains(quiet), "{quiet} should not count: {signal}");
+    let uid = user_id(&app, "ada").await;
+    let found = signals::for_user(&app.st, uid, chrono_tz::UTC, (D, D + DAY)).await.unwrap();
+    let signal = found.iter().find(|s| s.id == "commit_dates").expect("the signal is raised");
+    assert_eq!(signal.level, signals::Level::Notice);
+    let lines: Vec<&str> = signal.evidence.iter().map(|e| e.text.as_str()).collect();
+    for want in [
+        "aaaaaaa in ada/site, not there at 10:04, seen 10:05, git date Jun 1, 2026 08:05",
+        "bbbbbbb in ada/site, not there at 10:05, seen 10:06, git date Jun 1, 2026 10:17",
+        "4444444 in ada/site, not there at 10:10, seen 10:11, git date Jun 1, 2026 07:11",
+        "6666666 in ada/site, not there at 08:50, seen 10:50, git date Jun 1, 2026 06:50",
+        "8888888 in ada/site, not there at May 31 22:00, seen 10:58, git date May 31, 2026 19:00",
+    ] {
+        assert!(lines.contains(&want), "{want} missing: {lines:?}");
     }
-
-    let section = page.body.split("<section id=\"commits\">").nth(1).unwrap().split("</section>").next().unwrap();
-    assert!(item(section, '6').contains("git date "), "{section}");
-    assert!(!item(section, 'f').contains("git date "), "made in its span, however late it was seen: {section}");
-    assert!(!item(section, '7').contains("git date "), "no span, nothing to compare: {section}");
+    assert_eq!(lines.len(), 5, "--date moves only the author date, and a commit made in its span counts however late it was seen: {lines:?}");
+    assert!(signal.evidence.iter().all(|e| e.day == NaiveDate::from_ymd_opt(2026, 6, 1)));
+    for quiet in ["ccccccc", "1111111", "ddddddd", "eeeeeee", "2222222", "5555555", "fffffff", "7777777"] {
+        assert!(!lines.iter().any(|l| l.contains(quiet)), "{quiet} should not count: {lines:?}");
+    }
     app.finish().await;
 }
 
@@ -375,15 +330,57 @@ fn commit(chain: &mut Chain, ts: f64, c: char, via: Via, changes: &[(&str, u32, 
     chain.push(ts, Some("ada/site"), kind);
 }
 
-fn item<'a>(section: &'a str, c: char) -> &'a str {
-    let short: String = sha(c).chars().take(7).collect();
-    let at = section.find(&format!("<code>{short}</code>")).unwrap_or_else(|| panic!("no commit {c}"));
-    let end = section[at + 1..].find("<code>").map_or(section.len(), |e| at + 1 + e);
-    &section[at..end]
+struct Seen {
+    device: Option<i64>,
+    project: String,
+    sha: String,
+    ts: f64,
+    committed: Option<i64>,
+    via: Option<String>,
+    files: Vec<(String, i64, i64)>,
+}
+
+/// What agent edits wrote into each commit, keyed by the first character of its sha.
+async fn work_of(app: &TestApp, uid: i64) -> HashMap<char, agent_work::Work> {
+    let c = app.st.pool.get().await.unwrap();
+    let file = |f: &Value| (f["path"].as_str().unwrap().to_string(), f["added"].as_i64().unwrap(), f["removed"].as_i64().unwrap());
+    let seen: Vec<Seen> = c
+        .query("SELECT device_id, project, sha, ts, committed_at, via, changes FROM commits WHERE user_id = $1 ORDER BY ts", &[&uid])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| Seen {
+            device: r.get(0),
+            project: r.get(1),
+            sha: r.get(2),
+            ts: r.get(3),
+            committed: r.get(4),
+            via: r.get(5),
+            files: r.get::<_, Option<Value>>(6).and_then(|v| v.as_array().map(|l| l.iter().map(file).collect())).unwrap_or_default(),
+        })
+        .collect();
+    let commits: Vec<agent_work::Commit> = seen
+        .iter()
+        .map(|s| agent_work::Commit {
+            device: s.device,
+            project: &s.project,
+            sha: &s.sha,
+            ts: s.ts,
+            committed: s.committed,
+            via: s.via.as_deref(),
+            files: s.files.iter().map(|(p, a, r)| (p.as_str(), *a, *r)).collect(),
+        })
+        .collect();
+    let work = agent_work::load(&c, uid, &commits).await.unwrap();
+    seen.iter().map(|s| s.sha.chars().next().unwrap()).zip(work).collect()
+}
+
+fn tools(w: &agent_work::Work) -> Vec<&str> {
+    w.tools.iter().map(String::as_str).collect()
 }
 
 #[tokio::test]
-async fn the_review_page_shows_what_agent_edits_wrote_into_each_commit() {
+async fn agent_edits_are_matched_to_the_commits_they_went_into() {
     let app = TestApp::new().await;
     let mut ada = person(&app, "Ada", "user").await;
     let laptop = ada.pair("ada-laptop").await;
@@ -410,32 +407,27 @@ async fn the_review_page_shows_what_agent_edits_wrote_into_each_commit() {
     edit(&mut other, t - 300.0, "ada/site", "claude-code", "src/lib.rs", 0, 1);
     assert_eq!(upload(&app, &desktop, other.take()).await.status, StatusCode::OK);
 
-    let mut rev = person(&app, "Rev", "reviewer").await;
-    let page = rev.get("/review/@ada?from=2026-06-01&to=2026-06-01").await;
-    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-    let section = page.body.split("<section id=\"commits\">").nth(1).unwrap().split("</section>").next().unwrap();
+    let work = work_of(&app, user_id(&app, "ada").await).await;
+    let a = &work[&'a'];
+    assert_eq!((a.added, a.removed, tools(a)), (14, 3, vec!["claude-code", "codex"]), "capped per file, other projects and devices left out");
+    assert_eq!((a.files.get("src/main.rs"), a.files.get("src/lib.rs")), (Some(&(10, 3)), Some(&(4, 0))));
+    assert!(!a.files.contains_key("Cargo.lock"), "Cargo.lock came from no agent edit");
+    assert_eq!(a.made_by, None);
 
-    let a = item(section, 'a');
-    assert!(a.contains("<span class=\"ag\">agent edits +14 -3, Claude Code, Codex</span>"), "capped per file, other projects and devices left out: {a}");
-    assert!(a.contains("<span class=\"ag\">agent +10 -3</span> <b class=\"add\">+10</b>"), "{a}");
-    assert!(a.contains("<span class=\"ag\">agent +4 -0</span> <b class=\"add\">+4</b>"), "{a}");
-    assert_eq!(a.matches("<span class=\"ag\">").count(), 3, "Cargo.lock came from no agent edit");
-    assert!(!a.contains("made by"));
+    let b = &work[&'b'];
+    assert_eq!((b.added, b.removed, tools(b)), (5, 5, vec!["claude-code"]), "only edits since the previous commit");
+    assert_eq!(b.made_by.as_deref(), Some("claude-code"), "the quiet agent commit is the one seen 5 s later");
 
-    let b = item(section, 'b');
-    assert!(b.contains("<span class=\"ag\">agent edits +5 -5, Claude Code</span>"), "only edits since the previous commit: {b}");
-    assert!(b.contains("<span class=\"tag made\">made by Claude Code</span>"), "the quiet agent commit is the one seen 5 s later: {b}");
+    let c = &work[&'c'];
+    assert_eq!((c.added, c.removed, tools(c)), (7, 5, vec!["claude-code"]), "an amend counts from before the commit it amended");
+    assert_eq!(c.made_by, None);
 
-    let c = item(section, 'c');
-    assert!(c.contains("<span class=\"ag\">agent edits +7 -5, Claude Code</span>"), "an amend counts from before the commit it amended: {c}");
-    assert!(!c.contains("made by"));
+    let d = &work[&'d'];
+    assert!(!d.compared && d.added + d.removed == 0, "a pulled commit isn't compared");
+    assert_eq!(d.made_by.as_deref(), Some("codex"), "an agent's own sha still marks it");
 
-    let d = item(section, 'd');
-    assert!(!d.contains("class=\"ag\""), "a pulled commit isn't compared: {d}");
-    assert!(d.contains("made by Codex"), "an agent's own sha still marks it: {d}");
-
-    assert!(section.contains("<span>From agent edits</span>") && section.contains("<b>39%</b>"), "26 of 66: {section}");
-    assert!(section.contains("<p>of lines added in 3 commits from their devices.</p>"), "{section}");
+    let compared: Vec<&agent_work::Work> = work.values().filter(|w| w.compared).collect();
+    assert_eq!((compared.len(), compared.iter().map(|w| w.added).sum::<i64>()), (3, 26), "26 of the 66 lines added in 3 commits");
     app.finish().await;
 }
 
@@ -469,11 +461,8 @@ async fn malformed_agent_events_count_nothing_and_break_nothing() {
     raw_commit(&mut events, t, &sha('a'), json!({ "via": "commit", "files": 1, "added": 10, "removed": 9, "changes": [{ "path": "a.rs", "added": 10, "removed": 9 }] }));
     assert_eq!(upload(&app, &token, events).await.status, StatusCode::OK);
 
-    let mut rev = person(&app, "Rev", "reviewer").await;
-    let page = rev.get("/review/@ada?from=2026-06-01&to=2026-06-01").await;
-    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
-    let section = page.body.split("<section id=\"commits\">").nth(1).unwrap().split("</section>").next().unwrap();
-    assert!(section.contains("<span class=\"ag\">agent edits +3 -9</span>"), "only numbers count, clamped to the commit: {section}");
-    assert!(!section.contains("made by"), "a sha that isn't one marks nothing, and isn't a quiet commit either");
+    let a = &work_of(&app, user_id(&app, "ada").await).await[&'a'];
+    assert_eq!((a.added, a.removed), (3, 9), "only numbers count, clamped to the commit");
+    assert_eq!(a.made_by, None, "a sha that isn't one marks nothing, and isn't a quiet commit either");
     app.finish().await;
 }

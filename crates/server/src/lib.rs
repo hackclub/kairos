@@ -151,13 +151,6 @@ pub fn router(st: St) -> Router {
         .route("/admin/programs", post(web::admin::create_program))
         .route("/admin/programs/key", post(web::admin::create_key))
         .route("/admin/programs/revoke", post(web::admin::revoke_key))
-        .route("/review", get(web::review::home))
-        .route("/review/@{username}", get(web::review::person_page))
-        .route("/review/@{username}/github", get(web::review::github_page))
-        .route("/review/@{username}/trust", post(web::review::set_trust))
-        // A 2000 character note can be four times that in UTF-8, and three times that again
-        // percent-encoded.
-        .route("/review/@{username}/notes", post(web::review::add_note).layer(DefaultBodyLimit::max(32 * KB)))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/logout-all", post(auth::logout_all))
         .merge(auth_routes);

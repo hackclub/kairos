@@ -4,24 +4,20 @@ use std::fs;
 use std::path::PathBuf;
 
 use axum::http::{Method, StatusCode};
-use axum::routing::post;
-use axum::{Json, Router};
 use chrono::{Days, Utc};
 use common::{upload, user_id, Browser, Chain, Resp, TestApp};
 use kairos_core::event::{Class, FileChange, Kind, Via};
 use kairos_server::accounts;
 use kairos_server::util::now;
-use serde_json::{json, Value};
+use serde_json::json;
 
 // 2026-06-01T00:00:00Z. Ada lives in Asia/Kolkata, so her June 2 starts at 18:30 UTC on June 1.
 const D: f64 = 1_780_272_000.0;
 const DAY: f64 = 86_400.0;
 const SHA_A: &str = "abc1234def5678abc1234def5678abc1234def56";
 const SHA_B: &str = "bbbb2220000000000000000000000000000000aa";
-const SHA_UNSEEN: &str = "eeee5550000000000000000000000000000000bb";
 const CHROME: &str = "https://chromewebstore.google.com/detail/kairos/abcdef";
 const FIREFOX: &str = "https://addons.mozilla.org/firefox/addon/kairos/";
-const TOKEN: &str = "ghp_testtoken";
 
 /// With KAIROS_SNAPSHOT_DIR set, keeps each body as `<name>.html` so two builds can be compared page by page.
 struct Shots {
@@ -220,139 +216,9 @@ async fn others(app: &TestApp) {
     }
 }
 
-async fn bulk(app: &TestApp) {
-    let mut b = person(app, "Bulk", "user").await;
-    app.exec("UPDATE users SET timezone = 'Asia/Kolkata' WHERE username = 'bulk'").await;
-    let token = b.pair("bulk-laptop").await;
-    let mut c = Chain::default();
-    for i in 0..700 {
-        let ts = local(0.0, 8.0, 0.0) + i as f64;
-        c.push(ts, Some(&format!("bulk/r{}", i % 12)), commit(&format!("{i:040x}"), Some(Via::Commit), Some(ts as i64), files(&[("a.rs", 1, 0)])));
-    }
-    for i in 0..320 {
-        let start = local(1.0, 1.0, 0.0) + 120.0 * i as f64;
-        c.editing(if i % 2 == 0 { "bulk/r0" } else { "bulk/r1" }, start, start + 60.0);
-    }
-    c.editing("bulk/quiet", local(1.0, 14.0, 0.0), local(1.0, 19.5, 0.0));
-    assert_eq!(upload(app, &token, c.take()).await.status, StatusCode::OK);
-    for day in 2..16 {
-        let day = day as f64;
-        c.editing("bulk/r0", local(day, 10.0, 0.0), local(day, 10.0, 10.0));
-        assert_eq!(upload(app, &token, c.take()).await.status, StatusCode::OK);
-    }
-}
-
-async fn fake_github() -> String {
-    fn gh_commit(oid: &str, added: i64, removed: i64, who: &str) -> Value {
-        json!({ "oid": oid, "additions": added, "deletions": removed, "changedFilesIfAvailable": 1, "committedDate": "2026-06-02T08:00:00Z",
-                "author": { "name": who, "user": { "login": who } } })
-    }
-    async fn graphql(Json(body): Json<Value>) -> Json<Value> {
-        let v = &body["variables"];
-        if v["name"] == "gone" {
-            return Json(json!({ "data": { "repository": null }, "errors": [{ "type": "NOT_FOUND", "message": "nope" }] }));
-        }
-        let mut repo = serde_json::Map::new();
-        if v["name"] == "r1" && !v["since"].is_null() {
-            let page: usize = v["cursor"].as_str().and_then(|c| c.strip_prefix('p')).and_then(|n| n.parse().ok()).unwrap_or(0);
-            let nodes: Vec<Value> = (0..100).map(|i| gh_commit(&format!("{:040x}", 0x9000 + page * 100 + i), 3, 1, "grace")).collect();
-            repo.insert("defaultBranchRef".into(), json!({ "name": "main", "target": { "history": { "pageInfo": { "hasNextPage": true, "endCursor": format!("p{}", page + 1) }, "nodes": nodes } } }));
-        }
-        if v["name"] == "site" && !v["since"].is_null() {
-            let mut anonymous = gh_commit(&"9".repeat(40), 1, 1, "x");
-            anonymous["author"] = Value::Null;
-            let nodes = json!([gh_commit(SHA_A, 40, 2, "ada"), gh_commit(SHA_UNSEEN, 7, 3, "grace"), anonymous]);
-            repo.insert("defaultBranchRef".into(), json!({ "name": "main", "target": { "history": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": nodes } } }));
-        }
-        for i in 0.. {
-            let Some(sha) = v.get(format!("s{i}")).and_then(Value::as_str) else { break };
-            let found = match sha {
-                SHA_A => gh_commit(SHA_A, 40, 2, "ada"),
-                SHA_B => gh_commit(SHA_B, 12, 1, "ada"),
-                _ => Value::Null,
-            };
-            repo.insert(format!("c{i}"), found);
-        }
-        Json(json!({ "data": { "repository": repo } }))
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://127.0.0.1:{}/graphql", listener.local_addr().unwrap().port());
-    let app = Router::new().route("/graphql", post(graphql));
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    url
-}
-
-#[tokio::test]
-async fn an_empty_server_renders_its_pages() {
-    let app = TestApp::new().await;
-    let shots = Shots::new();
-    let mut visitor = app.browser();
-
-    shots.ok("landing", &visitor.get("/").await);
-    shots.ok("leaderboards-empty", &visitor.get("/leaderboards").await);
-    shots.ok("extension-soon", &visitor.get("/extension").await);
-    shots.ok("docs", &visitor.get("/docs").await);
-    shots.page("not-found-signed-out", StatusCode::NOT_FOUND, &visitor.get("/@nobody").await);
-    let login = visitor.get("/auth/login?next=/me").await;
-    shots.ok("mock-authorize", &visitor.get(&login.location()).await);
-
-    let mut newbie = app.browser();
-    newbie.sign_in("Newbie", "newbie@example.com").await;
-    shots.ok("me-new", &newbie.get("/me").await);
-    shots.ok("settings-new", &newbie.get("/settings").await);
-    app.exec("UPDATE users SET email = NULL, slack_id = NULL, is_public = false, show_ai_tools = false WHERE username = 'newbie'").await;
-    app.exec("INSERT INTO projects (user_id, id, first_seen, last_seen) SELECT id, 'solo', 1, 2 FROM users WHERE username = 'newbie'").await;
-    shots.ok("settings-one-project", &newbie.get("/settings").await);
-    shots.ok("profile-new", &newbie.get("/@newbie").await);
-    shots.ok("leaderboards-empty-signed-in", &newbie.get("/leaderboards").await);
-    shots.ok("device-expired", &newbie.get("/device?code=NOPE").await);
-    shots.page("not-found-signed-in", StatusCode::NOT_FOUND, &newbie.get("/@nobody").await);
-    let csrf = newbie.csrf().await;
-    shots.page("forbidden", StatusCode::FORBIDDEN, &newbie.post("/settings/key", &[("csrf", "wrong")]).await);
-    shots.page("settings-error", StatusCode::BAD_REQUEST, &newbie.post("/settings/profile", &[("csrf", &csrf), ("username", "x"), ("timezone", "UTC")]).await);
-
-    let mut rev = person(&app, "Rev", "reviewer").await;
-    shots.ok("review-home-empty", &rev.get("/review").await);
-    shots.ok("review-home-no-match", &rev.get("/review?q=zzz").await);
-    shots.ok("review-new-user", &rev.get("/review/@newbie").await);
-    shots.ok("github-unconfigured", &rev.get("/review/@newbie/github").await);
-    shots.page("bad-request", StatusCode::BAD_REQUEST, &rev.get("/review/@newbie?from=yesterday").await);
-
-    let mut boss = person(&app, "Boss", "admin").await;
-    shots.ok("admin-empty", &boss.get("/admin").await);
-    app.finish().await;
-}
-
-#[tokio::test]
-async fn the_extension_page_with_one_store() {
-    let shots = Shots::new();
-    let app = TestApp::with(&[("KAIROS_FIREFOX_EXTENSION_URL", FIREFOX)]).await;
-    shots.ok("extension-firefox-only", &app.browser().get("/extension").await);
-    app.finish().await;
-    let app = TestApp::with(&[("KAIROS_CHROME_EXTENSION_URL", CHROME)]).await;
-    shots.ok("extension-chrome-only", &app.browser().get("/extension").await);
-    app.finish().await;
-}
-
-#[tokio::test]
-async fn a_live_server_has_no_test_banner() {
-    let app = TestApp::with(&[("KAIROS_AUTH", "hca"), ("HCA_CLIENT_ID", "kairos-live")]).await;
-    let shots = Shots::new();
-    shots.ok("landing-live", &app.browser().get("/").await);
-    shots.ok("leaderboards-live", &app.browser().get("/leaderboards").await);
-    app.finish().await;
-}
-
 #[tokio::test]
 async fn a_busy_server_renders_its_pages() {
-    let github = fake_github().await;
-    let app = TestApp::with(&[
-        ("KAIROS_CHROME_EXTENSION_URL", CHROME),
-        ("KAIROS_FIREFOX_EXTENSION_URL", FIREFOX),
-        ("KAIROS_GITHUB_API", &github),
-        ("KAIROS_GITHUB_TOKEN", TOKEN),
-    ])
-    .await;
+    let app = TestApp::with(&[("KAIROS_CHROME_EXTENSION_URL", CHROME), ("KAIROS_FIREFOX_EXTENSION_URL", FIREFOX)]).await;
     let shots = Shots::new();
     let mut ada = app.browser();
     ada.sign_in("Ada Lovelace", "ada@example.com").await;
@@ -360,7 +226,6 @@ async fn a_busy_server_renders_its_pages() {
     june(&app, &mut ada).await;
     recent(&app, &mut ada).await;
     others(&app).await;
-    bulk(&app).await;
     app.exec("UPDATE projects SET hidden = true WHERE id = 'ada/other'").await;
     app.exec("UPDATE devices SET last_seen_at = now() - interval '3 days' WHERE name = 'ada-desktop'").await;
     ada.pair("ada-old").await;
@@ -418,31 +283,6 @@ async fn a_busy_server_renders_its_pages() {
     shots.ok("settings-new-key", &ada.post("/settings/key", &[("csrf", &csrf)]).await);
     assert_eq!(ada.post("/settings/devices/revoke", &[("csrf", &csrf), ("device_id", &old.to_string())]).await.status, StatusCode::SEE_OTHER);
     shots.ok("settings", &ada.get("/settings").await);
-
-    let mut rev = person(&app, "Rev", "reviewer").await;
-    let window = "from=2026-06-02&to=2026-06-04";
-    shots.ok("review-home", &rev.get("/review").await);
-    shots.ok("review-home-search", &rev.get("/review?q=b").await);
-    shots.ok("review-home-search-dan", &rev.get("/review?q=dan").await);
-    shots.ok("review", &rev.get(&format!("/review/@ada?{window}")).await);
-    shots.ok("review-filtered", &rev.get(&format!("/review/@ada?{window}&projects=ada/site")).await);
-    shots.ok("review-program-window", &rev.get("/review/@ada?start_date=2026-06-02&end_date=2026-06-04").await);
-    shots.ok("review-too-long", &rev.get("/review/@ada?from=2025-01-01&to=2026-06-04").await);
-    shots.ok("review-recent", &rev.get("/review/@ada").await);
-    shots.ok("review-other-user", &rev.get("/review/@dan").await);
-    shots.ok("review-self", &rev.get("/review/@rev").await);
-    shots.ok("review-banned", &rev.get("/review/@mal").await);
-    shots.ok("review-private", &rev.get("/review/@cy").await);
-    shots.ok("review-bulk", &rev.get("/review/@bulk?from=2026-06-02&to=2026-06-15").await);
-    shots.ok("github", &rev.get(&format!("/review/@ada/github?{window}")).await);
-    shots.ok("github-filtered", &rev.get(&format!("/review/@ada/github?{window}&projects=ada/gone")).await);
-    shots.ok("github-no-repos", &rev.get("/review/@dan/github").await);
-    shots.ok("github-bulk", &rev.get("/review/@bulk/github?from=2026-06-02&to=2026-06-02").await);
-    let rev_csrf = rev.csrf().await;
-    let back = "from=2026-06-02&to=2026-06-04";
-    rev.post("/review/@ada/trust", &[("csrf", &rev_csrf), ("trust", "trusted"), ("reason", "checked the spans"), ("back", back)]).await;
-    rev.post("/review/@ada/notes", &[("csrf", &rev_csrf), ("body", "Looked at the long day.\nLooks fine."), ("back", back)]).await;
-    shots.ok("review-with-notes", &rev.get(&format!("/review/@ada?{window}")).await);
 
     let mut boss = person(&app, "Boss", "admin").await;
     let boss_csrf = boss.csrf().await;

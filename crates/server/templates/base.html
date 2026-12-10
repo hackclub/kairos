@@ -33,7 +33,6 @@
                 <a href="/me">Dashboard</a><a href="/leaderboards">Leaderboards</a>
                 {%- if u.is_public %}<a href="/@{{ u.username }}">Profile</a>{% endif -%}
                 <a href="/settings">Settings</a>
-                {%- if u.is_staff() %}<a href="/review">Review</a>{% endif %}
                 {%- if u.is_admin() %}<a href="/admin">Admin</a>{% endif %}
                 <form method="post" action="/auth/logout">
                   <input type="hidden" name="csrf" value="{{ base.csrf }}">
