@@ -817,8 +817,8 @@ fn run() -> Result<bool> {
     let mux = ["tmux", "screen"].into_iter().find(|m| args.scenario == *m);
     // Runs it in VS Code's own terminal, in VS Code's window.
     let in_editor = ["vscode", "vscode-plain"].contains(&args.scenario.as_str());
-    if !["basic", "plain"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
-        bail!("no scenario {:?}, the lab knows basic, plain, two, tmux, screen, vscode and vscode-plain", args.scenario);
+    if !["basic", "plain", "sdk"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
+        bail!("no scenario {:?}, the lab knows basic, plain, sdk, two, tmux, screen, vscode and vscode-plain", args.scenario);
     }
     if in_editor && !args.window {
         bail!("the vscode scenario runs the agent in VS Code's window, so it needs --window");
@@ -841,6 +841,9 @@ fn run() -> Result<bool> {
     if in_editor {
         scenario.name = if args.scenario == "vscode" { "vscode" } else { "vscode-plain" };
     }
+    if args.scenario == "sdk" {
+        scenario.name = "sdk";
+    }
     let scenario = Arc::new(scenario);
     let model = Model::start(scenario.clone(), project.clone())?.reads_first(h.reads_first).renames_calls(h.renames_calls);
     let url = format!("http://127.0.0.1:{}", model.port);
@@ -852,7 +855,11 @@ fn run() -> Result<bool> {
     let mut daemon = start()?;
     sleep(Duration::from_secs(2));
 
-    let launch = (h.prepare)(home, project, &url, &version)?;
+    let mut launch = (h.prepare)(home, project, &url, &version)?;
+    // Claude Code typed in, but marked as driven by a program, the way some people set it up (BUGS #143).
+    if args.scenario == "sdk" {
+        launch.env.push(("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-cli".into()));
+    }
     let panes = pane::Panes::listen()?;
     let mut editor = match &code {
         Some(exe) => Some(app::Editor::open(exe, &args, &p, &url, panes.port)?),
