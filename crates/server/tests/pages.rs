@@ -217,6 +217,60 @@ async fn others(app: &TestApp) {
 }
 
 #[tokio::test]
+async fn an_empty_server_renders_its_pages() {
+    let app = TestApp::new().await;
+    let shots = Shots::new();
+    let mut visitor = app.browser();
+
+    shots.ok("landing", &visitor.get("/").await);
+    shots.ok("leaderboards-empty", &visitor.get("/leaderboards").await);
+    shots.ok("extension-soon", &visitor.get("/extension").await);
+    shots.ok("docs", &visitor.get("/docs").await);
+    shots.page("not-found-signed-out", StatusCode::NOT_FOUND, &visitor.get("/@nobody").await);
+    let login = visitor.get("/auth/login?next=/me").await;
+    shots.ok("mock-authorize", &visitor.get(&login.location()).await);
+
+    let mut newbie = app.browser();
+    newbie.sign_in("Newbie", "newbie@example.com").await;
+    shots.ok("me-new", &newbie.get("/me").await);
+    shots.ok("settings-new", &newbie.get("/settings").await);
+    app.exec("UPDATE users SET email = NULL, slack_id = NULL, is_public = false, show_ai_tools = false WHERE username = 'newbie'").await;
+    app.exec("INSERT INTO projects (user_id, id, first_seen, last_seen) SELECT id, 'solo', 1, 2 FROM users WHERE username = 'newbie'").await;
+    shots.ok("settings-one-project", &newbie.get("/settings").await);
+    shots.ok("profile-new", &newbie.get("/@newbie").await);
+    shots.ok("leaderboards-empty-signed-in", &newbie.get("/leaderboards").await);
+    shots.ok("device-expired", &newbie.get("/device?code=NOPE").await);
+    shots.page("not-found-signed-in", StatusCode::NOT_FOUND, &newbie.get("/@nobody").await);
+    let csrf = newbie.csrf().await;
+    shots.page("forbidden", StatusCode::FORBIDDEN, &newbie.post("/settings/key", &[("csrf", "wrong")]).await);
+    shots.page("settings-error", StatusCode::BAD_REQUEST, &newbie.post("/settings/profile", &[("csrf", &csrf), ("username", "x"), ("timezone", "UTC")]).await);
+
+    let mut boss = person(&app, "Boss", "admin").await;
+    shots.ok("admin-empty", &boss.get("/admin").await);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn the_extension_page_with_one_store() {
+    let shots = Shots::new();
+    let app = TestApp::with(&[("KAIROS_FIREFOX_EXTENSION_URL", FIREFOX)]).await;
+    shots.ok("extension-firefox-only", &app.browser().get("/extension").await);
+    app.finish().await;
+    let app = TestApp::with(&[("KAIROS_CHROME_EXTENSION_URL", CHROME)]).await;
+    shots.ok("extension-chrome-only", &app.browser().get("/extension").await);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn a_live_server_has_no_test_banner() {
+    let app = TestApp::with(&[("KAIROS_AUTH", "hca"), ("HCA_CLIENT_ID", "kairos-live")]).await;
+    let shots = Shots::new();
+    shots.ok("landing-live", &app.browser().get("/").await);
+    shots.ok("leaderboards-live", &app.browser().get("/leaderboards").await);
+    app.finish().await;
+}
+
+#[tokio::test]
 async fn a_busy_server_renders_its_pages() {
     let app = TestApp::with(&[("KAIROS_CHROME_EXTENSION_URL", CHROME), ("KAIROS_FIREFOX_EXTENSION_URL", FIREFOX)]).await;
     let shots = Shots::new();
