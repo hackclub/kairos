@@ -67,6 +67,28 @@ pub fn desktop_folder(dirs: &[PathBuf]) -> Option<PathBuf> {
     found
 }
 
+/// The folder of the session the person last typed in from OpenCode's TUI. OpenCode 2's `/cd` moves a session to another
+/// folder while the TUI process stays in the one it started in, so a TUI window can't take its project from the process.
+/// Reads only the newest rows, and gives `None` when the newest prompt since `since_ms` came from OpenCode's own app.
+pub fn tui_folder(db: &Path, since_ms: i64) -> Option<PathBuf> {
+    let c = open(db)?;
+    let Some(Schema::V2 { .. }) = Schema::detect(&c) else {
+        return None;
+    };
+    let (dir, app): (Option<String>, i64) = c
+        .query_row(
+            "SELECT s.directory, COALESCE(json_type(m.data, '$.metadata') = 'object', 0)
+             FROM session_message m JOIN session_v2 s ON s.id = m.session_id
+             WHERE m.rowid > (SELECT MAX(rowid) FROM session_message) - 500 AND m.type = 'user' AND s.parent_id IS NULL
+               AND m.time_created >= ?1
+             ORDER BY m.time_created DESC LIMIT 1",
+            [since_ms],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    (app == 0).then(|| dir.map(PathBuf::from)).flatten()
+}
+
 // Only tabs on the app's own server: a folder on another machine says nothing about this one.
 fn window_folder(conn: &Connection, id: &str) -> Option<PathBuf> {
     let name = format!("opencode.window.{id}.dat");
@@ -693,6 +715,25 @@ impl Source for OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tui_folder_is_the_newest_typed_prompts_session() {
+        let db = Db::new("tui", true);
+        db.session("s1", None);
+        db.session("s2", None);
+        db.session("sub", Some("s2"));
+        db.c.execute("UPDATE session_v2 SET directory = '/w/moved' WHERE id = 's2'", []).unwrap();
+        assert_eq!(tui_folder(&db.path, 0), None, "no prompt yet");
+        db.msg("s1", "m1", 1_000, &json!({ "text": "a", "time": { "created": 1_000 } }).to_string());
+        db.msg("s2", "m2", 2_000, &json!({ "text": "b", "time": { "created": 2_000 } }).to_string());
+        db.msg("s1", "m3", 3_000, &json!({ "content": "reply" }).to_string());
+        db.msg("sub", "m4", 4_000, &json!({ "text": "a subagent's task", "time": { "created": 4_000 } }).to_string());
+        assert_eq!(tui_folder(&db.path, 0), Some(PathBuf::from("/w/moved")));
+        assert_eq!(tui_folder(&db.path, 2_001), None, "typed before the TUI was seen");
+        db.msg("s1", "m5", 5_000, &json!({ "text": "from the app", "metadata": {}, "time": { "created": 5_000 } }).to_string());
+        assert_eq!(tui_folder(&db.path, 0), None, "the newest prompt came from the app");
+        assert_eq!(tui_folder(&Db::new("tui-v1", false).path, 0), None);
+    }
 
     struct Db {
         path: PathBuf,

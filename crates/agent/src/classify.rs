@@ -109,6 +109,82 @@ fn t3_projects() -> Vec<(String, PathBuf)> {
 }
 
 const OPENCODE_DESKTOP: &[&str] = &["opencode", "ai.opencode"];
+const OPENCODE_TUI_FOR: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq)]
+enum OpenCode {
+    Tui,
+    /// The server a TUI starts for itself.
+    Service,
+    /// Run by something else (`serve`, `web`, `acp`, `run`), whose prompts land in the same database.
+    Other,
+}
+
+/// What an OpenCode process is. npm's `opencode` is a node script that starts the real binary, so one TUI can be two.
+fn opencode<P: Procs>(p: &P, pid: u32) -> Option<OpenCode> {
+    let (name, comm) = (p.name(pid), p.comm(pid));
+    let node = matches!(name.as_str(), "node" | "bun");
+    if !node && name != "opencode" && comm != "opencode" {
+        return None;
+    }
+    let args = p.cmdline(pid);
+    if node && !args.iter().take(3).any(|a| a.replace('\\', "/").contains("/opencode-ai/")) {
+        return None;
+    }
+    match args.iter().skip(1).take(3).find(|a| matches!(a.as_str(), "--service" | "serve" | "web" | "acp" | "run")) {
+        Some(a) if a == "--service" => Some(OpenCode::Service),
+        Some(_) => Some(OpenCode::Other),
+        None => Some(OpenCode::Tui),
+    }
+}
+
+/// Where an OpenCode TUI's session is when its own folder is no project (it was started in home and `/cd` moved the
+/// session). Only with one TUI running and nothing else writing prompts, since which session a TUI shows can't be told.
+/// `folder` gets the TUI's first process.
+fn moved_tui_folder<P: Procs>(p: &P, agent: u32, folder: impl FnOnce(u32) -> Option<PathBuf>) -> Option<PathBuf> {
+    if opencode(p, agent) != Some(OpenCode::Tui) {
+        return None;
+    }
+    let tree = p.tree();
+    let mut tuis = Vec::new();
+    for pid in tree.pids() {
+        match opencode(p, pid) {
+            Some(OpenCode::Other) => return None,
+            Some(OpenCode::Tui) if tree.parent(pid).and_then(|up| opencode(p, up)) != Some(OpenCode::Tui) => tuis.push(pid),
+            _ => {}
+        }
+    }
+    match tuis[..] {
+        [tui] => folder(tui),
+        _ => None,
+    }
+}
+
+fn opencode_tui_folder(tui: u32) -> Option<PathBuf> {
+    // A prompt from before kairosd first saw this TUI may be another one's, long closed.
+    static SEEN: Mutex<Option<(u32, i64)>> = Mutex::new(None);
+    static READ: Mutex<Option<(Instant, i64, Option<PathBuf>)>> = Mutex::new(None);
+    let since = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match *seen {
+            Some((pid, at)) if pid == tui => at,
+            _ => {
+                let now = chrono::Utc::now().timestamp_millis();
+                *seen = Some((tui, now));
+                now
+            }
+        }
+    };
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    match &*read {
+        Some((at, from, folder)) if *from == since && at.elapsed() < OPENCODE_TUI_FOR => folder.clone(),
+        _ => {
+            let folder = opencode::tui_folder(&opencode::default_db(), since);
+            *read = Some((Instant::now(), since, folder.clone()));
+            folder
+        }
+    }
+}
 
 pub fn is_opencode_desktop(name: &str, wclass: &str) -> bool {
     is_one_of(OPENCODE_DESKTOP, name) || is_one_of(OPENCODE_DESKTOP, &wclass.to_lowercase())
@@ -194,7 +270,6 @@ impl Tree {
         self.children.insert(owner, pids.iter().copied().filter(|p| *p != owner).collect());
     }
 
-    #[cfg(unix)]
     pub fn pids(&self) -> impl Iterator<Item = u32> + '_ {
         self.ppid.keys().copied()
     }
@@ -485,7 +560,8 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     desc.retain(|(c, _)| !is_console_host(&p.name(*c)));
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
-        return (Class::AgentTerminal, p.cwd(a).and_then(|c| g.project(&c)));
+        let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
+        return (Class::AgentTerminal, project);
     }
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
@@ -659,6 +735,33 @@ mod tests {
         assert!(is_agent_app(&normalize("OpenCode.exe"), ""));
         assert!(!is_agent_app("claude", "kitty"));
         assert!(!is_agent_app("code", "code"));
+    }
+
+    #[test]
+    fn a_tui_started_outside_a_project_takes_its_sessions_folder_when_it_is_the_only_one() {
+        let moved = |_| Some(PathBuf::from("/w/p"));
+        let one = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "opencode"), (13, 12, "opencode")])
+            .args(12, &["opencode"])
+            .args(13, &["opencode", "--service"]);
+        assert_eq!(moved_tui_folder(&one, 12, |tui| (tui == 12).then(|| PathBuf::from("/w/p"))), moved(0));
+        assert_eq!(moved_tui_folder(&one, 13, moved), None, "the server isn't a TUI");
+        let two = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "opencode"), (20, 1, "kitty"), (21, 20, "zsh"), (22, 21, "opencode")])
+            .args(12, &["opencode"])
+            .args(22, &["opencode"]);
+        assert_eq!(moved_tui_folder(&two, 12, moved), None, "two TUIs");
+        let claude = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "claude")]).args(12, &["claude"]);
+        assert_eq!(moved_tui_folder(&claude, 12, moved), None);
+        let npm = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "node"), (13, 12, "opencode.exe"), (14, 13, "opencode.exe")])
+            .args(12, &["node", r"C:\Users\a\AppData\Roaming\npm\node_modules\opencode-ai\bin\opencode"])
+            .args(13, &["opencode"])
+            .args(14, &["opencode", "--service"]);
+        for agent in [12, 13] {
+            assert_eq!(moved_tui_folder(&npm, agent, |tui| (tui == 12).then(|| PathBuf::from("/w/p"))), moved(0), "npm's node script and the binary it starts are one TUI");
+        }
+        let served = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "opencode"), (30, 1, "opencode")])
+            .args(12, &["opencode"])
+            .args(30, &["opencode", "serve", "--port", "4096"]);
+        assert_eq!(moved_tui_folder(&served, 12, moved), None, "another client's prompts land in the same database");
     }
 
     #[test]
