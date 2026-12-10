@@ -504,7 +504,12 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         UserLine::Other => {}
     }
     if ty == "attachment" {
-        if let Some(text) = queued_prompt(e).filter(|_| !sent_by_t3(turn, e, ts, t3)).map(unwrap_pastes) {
+        if let Some(text) = queued_prompt(e) {
+            if sent_by_t3(turn, e, ts, t3) {
+                turn.errored = false;
+                return;
+            }
+            let text = unwrap_pastes(text);
             let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
             let (words, pasted) = prompt_stats(&text);
             let shape = Some(prompt_shape(&text));
@@ -518,7 +523,8 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         return;
     }
     let error = e.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
-    if ty == "assistant" && !error && turn.errored && !turn.open {
+    let synthetic = e.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>");
+    if ty == "assistant" && !error && !synthetic && turn.errored && !turn.open {
         let session = std::mem::take(&mut turn.session);
         *turn = turn.next(session);
         out.push(Found { ts, cwd: turn.start(), kind: Kind::AgentStart { session: turn.session.clone() } });
@@ -582,7 +588,10 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         "user" => turn.last_ts = ts,
         "system" => {
             if matches!(e.get("subtype").and_then(Value::as_str), Some("turn_duration" | "stop_hook_summary")) {
+                // Claude Code often ends a turn right after an API error, and the agent can still carry on (after `/login`).
+                let errored = turn.error_at.is_some();
                 turn.close(ts, out);
+                turn.errored = errored;
             }
         }
         _ => {}
@@ -1410,6 +1419,42 @@ mod tests {
         assert_eq!(done(run(&[P, TOOL, ERR, DUR])), Some(("reply_done", base("10:00:10"))));
         let esc = r#"{"type":"user","timestamp":"2026-11-19T10:00:30Z","message":{"role":"user","content":"[Request interrupted by user]"}}"#;
         assert_eq!(done(run(&[P, TOOL, ERR, esc])), Some(("reply_done", base("10:00:10"))));
+    }
+
+    #[test]
+    fn an_agent_that_carries_on_after_an_api_error_and_turn_duration_runs_again() {
+        let dur = DUR.replace("10:01:01", "10:00:11");
+        let later = TOOL.replace("10:00:05", "10:00:50");
+        let out = run(&[P, TOOL, RES, ERR, &dur, &later, DONE]);
+        let start = [("prompt", base("10:00:00")), ("agent_start", base("10:00:05")), ("reply_done", base("10:00:10"))];
+        assert_eq!(at(&out), [&start[..], &[("agent_start", base("10:00:50")), ("reply_done", base("10:01:00"))]].concat());
+        let synthetic = r#"{"type":"assistant","timestamp":"2026-11-19T10:00:50Z","message":{"model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"No response requested."}]}}"#;
+        assert_eq!(at(&run(&[P, TOOL, RES, ERR, &dur, synthetic])), start, "a line Claude Code writes itself is not the agent");
+    }
+
+    #[test]
+    fn a_queued_prompt_t3_code_sent_after_an_api_error_does_not_let_the_agent_run_again() {
+        let mut s = super::super::t3code::tests::store("claude-error");
+        s.thread("p1", "s1");
+        s.message("p1", 10, "user", "web", "");
+        s.message("p1", 40, "agent", "mcp", "");
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        let day = |l: &str| l.replace("2026-11-19T10:", "2026-11-07T05:");
+        let from_t3 = |l: &str| l.replacen(r#"{"type":"#, r#"{"entrypoint":"t3-code","type":"#, 1);
+        let q = r#"{"type":"attachment","sessionId":"s1","timestamp":"2026-11-19T10:00:41Z","attachment":{"type":"queued_command","prompt":"also update the docs please","commandMode":"prompt","origin":{"kind":"human"}}}"#;
+        let lines = [
+            from_t3(&day(&P.replace("10:00:00", "10:00:11"))),
+            day(&TOOL.replace("10:00:05", "10:00:12")),
+            day(&ERR.replace("10:00:10", "10:00:15")),
+            day(&DUR.replace("10:01:01", "10:00:16")),
+            from_t3(&day(q)),
+            day(&TOOL.replace("10:00:05", "10:00:45")),
+        ];
+        let (mut t, mut out) = (Turn::default(), Vec::new());
+        for l in &lines {
+            feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
+        }
+        assert_eq!(out.iter().map(|f| f.kind.name()).collect::<Vec<_>>(), ["prompt", "agent_start", "reply_done"]);
     }
 
     #[test]
