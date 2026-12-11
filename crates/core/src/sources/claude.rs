@@ -498,7 +498,7 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
             out.push(Found {
                 ts,
                 cwd: turn.start(),
-                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/origin/kind"), permissions: permissions(e), text_hash, sent: None },
+                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/origin/kind"), permissions: permissions(e), text_hash, sent: sent_at(e, ts) },
             });
             return;
         }
@@ -619,6 +619,11 @@ fn permissions(e: &Value) -> Option<Permissions> {
 
 fn version(e: &Value) -> Option<String> {
     e.get("version").and_then(Value::as_str).map(str::to_string)
+}
+
+// A prompt typed while the agent works waits in Claude Code's queue and is logged when it's delivered, with when it was sent.
+fn sent_at(e: &Value, ts: f64) -> Option<f64> {
+    e.get("sentAtMs").and_then(Value::as_f64).map(|ms| ms / 1000.0).filter(|&s| s < ts)
 }
 
 // Claude desktop names itself in `entrypoint` (`-3p` when it runs on a gateway) and marks what a person typed with origin "human".
@@ -1087,6 +1092,19 @@ mod tests {
         let (mut t, mut out) = (Turn::default(), Vec::new());
         feed(&mut t, &serde_json::from_str(&lines[0]).unwrap(), false, &mut t3, &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_queued_prompt_says_when_it_was_sent() {
+        let sent = |extra: &str| -> Option<f64> {
+            let line = P.replace(r#""type":"user","#, &format!(r#""type":"user",{extra}"#));
+            run(&[&line]).into_iter().find_map(|f| if let Kind::Prompt { sent, .. } = f.kind { Some(sent) } else { None }).unwrap()
+        };
+        let ts = crate::parse::timestamp(&serde_json::from_str::<Value>(P).unwrap()).unwrap();
+        assert_eq!(sent(r#""promptSource":"queued","sentAtMs":1795082390500,"#), Some(1_795_082_390.5));
+        assert_eq!(1_795_082_390.5 - ts, -9.5);
+        assert_eq!(sent(r#""promptSource":"typed","#), None);
+        assert_eq!(sent(r#""promptSource":"typed","sentAtMs":1795082400000,"#), None, "not before it was logged");
     }
 
     #[test]
