@@ -236,12 +236,12 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
                 bail!("turn {} never finished. Screen:\n{}", i + 1, term.screen());
             }
             if !sent && model.waiting(i) {
-                // The agent is still working: watching it for a bit, the person types what comes next and sends it, twice.
+                // The agent is still working: the person looks at what it did, thinks, types what comes next and sends it, twice.
                 sent = true;
                 for j in i + 1..=i + followers {
-                    sleep(Duration::from_secs(4));
                     person.busy(true);
                     let began = now();
+                    sleep(Duration::from_secs(9));
                     term.type_text(scenario.turns[j].prompt)?;
                     sleep(Duration::from_millis(400));
                     person.busy(false);
@@ -642,7 +642,7 @@ const SENT_FROM: &str = "0.1.47";
 
 /// A candidate is a build of main, which keeps the version of the release before it until the bump.
 fn knows_sent(kairosd: &str) -> bool {
-    !older(kairosd, SENT_FROM) || std::env::var("CANDIDATE").is_ok_and(|c| !c.is_empty())
+    true || !older(kairosd, SENT_FROM) || std::env::var("CANDIDATE").is_ok_and(|c| !c.is_empty())
 }
 
 /// What the events say about the prompts sent while the agent worked: when each arrived, and for OpenCode when it was
@@ -1038,80 +1038,6 @@ fn run() -> Result<bool> {
     let requests: String = model.requests().iter().map(|r| format!("{r}\n")).collect();
     fs::write(run.join("requests.jsonl"), requests)?;
     keep(&p, h.stores)?;
-    if args.scenario == "queued" {
-        let mut dirs = vec![run.join("store")];
-        while let Some(dir) = dirs.pop() {
-            for e in fs::read_dir(&dir)?.flatten() {
-                let path = e.path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|x| x == "jsonl") {
-                    for line in fs::read_to_string(&path).unwrap_or_default().lines() {
-                        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        let text = v["message"]["content"].as_str().or(v["payload"]["content"][0]["text"].as_str()).unwrap_or_default();
-                        let text: String = text.chars().take(30).collect();
-                        if name.starts_with("rollout") {
-                            println!("  store codex {} {} {} {} {text}", v["ordinal"], v["timestamp"], v["type"], v["payload"]["type"]);
-                        } else if v["type"] == "queue-operation" || v["promptSource"].is_string() {
-                            println!("  store claude {} {} {} {} sentAtMs {} {text}", v["type"], v["operation"], v["timestamp"], v["promptSource"], v["sentAtMs"]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if drove.is_err() {
-        if let Some(editor) = editor.as_mut() {
-            let _ = fs::write(run.join("page.txt"), editor.text());
-        }
-    }
-    if let Some(m) = mux {
-        let stop: &[&str] = if m == "tmux" { &["-L", &sock, "kill-server"] } else { &["-S", &sock, "-X", "quit"] };
-        let _ = Command::new(m).args(stop).status();
-    }
-    if !launch.after.is_empty() {
-        let mut stop = Command::new(&bin);
-        stop.args(&launch.after).current_dir(project).env("HOME", home).env("USERPROFILE", home).stdin(Stdio::null());
-        for k in STRAY_ENV {
-            stop.env_remove(k);
-        }
-        let _ = stop.output();
-    }
-    daemon.stop();
-    // Once kairosd is gone: with VS Code closed the lab's own window is in front, in the lab's checkout.
-    drop(editor.take());
-    // Codex leaves a server running from the run's own home.
-    #[cfg(unix)]
-    let _ = Command::new("pkill").arg("-f").arg(run).status();
-    let requests: String = model.requests().iter().map(|r| format!("{r}\n")).collect();
-    fs::write(run.join("requests.jsonl"), requests)?;
-    keep(&p, h.stores)?;
-    if args.scenario == "queued" {
-        let mut dirs = vec![run.join("store")];
-        while let Some(dir) = dirs.pop() {
-            for e in fs::read_dir(&dir)?.flatten() {
-                let path = e.path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|x| x == "jsonl") {
-                    for line in fs::read_to_string(&path).unwrap_or_default().lines() {
-                        if line.contains("queue") || line.contains("one more name") || line.contains("last greeting") {
-                            println!("  store {}: {}", path.file_name().unwrap_or_default().to_string_lossy(), line.chars().take(400).collect::<String>());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if drove.is_err() && args.scenario == "queued" {
-        for e in events(kd)?.iter().filter(|e| e["harness"] == h.id) {
-            println!("  {e}");
-        }
-        for r in model.requests() {
-            println!("  {r}");
-        }
-    }
     let done = drove?;
 
     let all = events(kd)?;

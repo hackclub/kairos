@@ -298,7 +298,7 @@ pub fn queued() -> Scenario {
                     Act::Edit { path: "hello.py", old: "print(greet(\"world\"))", new: "print(greet(\"kairos\"))\nprint(greet(\"lab\"))" },
                 ],
                 say: "Done. I wrote hello.py.",
-                wait: 50,
+                wait: 40,
                 ..Turn::default()
             },
             Turn { prompt: "also greet one more name after that please", queued: true, ..Turn::default() },
