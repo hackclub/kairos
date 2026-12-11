@@ -276,17 +276,22 @@ fn classify(e: &Value) -> Kind {
     Kind::Prompt(text.to_string())
 }
 
-/// Drops what a harness adds to a prompt: reminders, and the file, selection or browser note Claude Code's VS Code panel
-/// attaches.
+/// Drops what a harness adds to a prompt: reminders, the file, selection or browser note Claude Code's VS Code panel
+/// attaches, and T3 Code's context block (`<t3_context version="1">`).
 pub(crate) fn strip_reminders(s: &str) -> String {
-    const TAGS: [&str; 4] = ["system-reminder", "ide_opened_file", "ide_selection", "browser_instruction"];
+    const TAGS: [&str; 5] = ["system-reminder", "ide_opened_file", "ide_selection", "browser_instruction", "t3_context"];
     let mut out = s.to_string();
     for tag in TAGS {
-        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
         let mut kept = String::with_capacity(out.len());
         let mut rest = out.as_str();
         while let Some(i) = rest.find(&open) {
             let after = &rest[i + open.len()..];
+            if !after.starts_with(|c: char| c == '>' || c.is_whitespace()) {
+                kept.push_str(&rest[..i + open.len()]);
+                rest = after;
+                continue;
+            }
             let Some(j) = after.find(&close) else { break };
             kept.push_str(&rest[..i]);
             rest = &after[j + close.len()..];
