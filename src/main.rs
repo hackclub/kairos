@@ -23,11 +23,11 @@ use serde_json::{json, Value};
 use harness::{Harness, Rule};
 use model::Model;
 use person::Person;
-use scenario::Scenario;
+use scenario::{Act, Scenario};
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|two|tmux|screen] [--work DIR] [--save DIR] [--real-home] [--window]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen] [--work DIR] [--save DIR] [--real-home] [--window]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -471,7 +471,9 @@ fn check_session(
         if let Some(d) = done.first() {
             differ(&mut problems, n, "reply_done.reply_words", &d["reply_words"], json!(want.reply_words));
             let reads = if h.reads_first { want.edits.len() - want.writes.len() } else { 0 };
-            differ(&mut problems, n, "reply_done.tools", &d["tools"], json!(want.tools + reads));
+            // Codex waits on its subagent with a call of its own.
+            let waits = if h.id == "codex" { turn.acts.iter().filter(|a| matches!(a, Act::Spawn { .. })).count() } else { 0 };
+            differ(&mut problems, n, "reply_done.tools", &d["tools"], json!(want.tools + reads + waits));
             differ(&mut problems, n, "reply_done.files_changed", &d["files_changed"], json!(want.files));
             if let Some(pressed) = esc.get(i).copied().flatten() {
                 let off = d["ts"].as_f64().unwrap_or(0.0) - pressed;
@@ -893,8 +895,8 @@ fn run() -> Result<bool> {
     let mux = ["tmux", "screen"].into_iter().find(|m| args.scenario == *m);
     // Runs it in VS Code's own terminal, in VS Code's window.
     let in_editor = ["vscode", "vscode-plain"].contains(&args.scenario.as_str());
-    if !["basic", "plain", "sdk", "queued"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
-        bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, two, tmux, screen, vscode and vscode-plain", args.scenario);
+    if !["basic", "plain", "sdk", "queued", "subagent"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
+        bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, subagent, two, tmux, screen, vscode and vscode-plain", args.scenario);
     }
     if in_editor && !args.window {
         bail!("the vscode scenario runs the agent in VS Code's window, so it needs --window");
@@ -914,6 +916,8 @@ fn run() -> Result<bool> {
         scenario::plain()
     } else if args.scenario == "queued" {
         scenario::queued()
+    } else if args.scenario == "subagent" {
+        scenario::subagent()
     } else {
         scenario::basic()
     };

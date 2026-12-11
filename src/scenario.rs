@@ -8,6 +8,8 @@ pub enum Act {
     Shell { cmd: &'static str },
     /// A command outside the harness's allow list, so a harness that asks first (Claude Code) shows a permission prompt.
     Asked { cmd: &'static str },
+    /// The agent hands `task` to one subagent, which writes a file and answers with `say`.
+    Spawn { task: &'static str, path: &'static str, content: &'static str, say: &'static str },
 }
 
 #[derive(Default)]
@@ -61,7 +63,7 @@ impl Turn {
         let (mut commits, mut asks) = (0, 0);
         for a in &self.acts {
             match a {
-                Act::Write { path, content } => {
+                Act::Write { path, content } | Act::Spawn { path, content, .. } => {
                     edits.push((path.to_string(), content.lines().count(), 0));
                     writes.push((path.to_string(), content.lines().count(), 0));
                 }
@@ -98,7 +100,7 @@ impl Scenario {
         let mut files = BTreeMap::new();
         for a in self.turns.iter().flat_map(|t| &t.acts) {
             match a {
-                Act::Write { path, content } => {
+                Act::Write { path, content } | Act::Spawn { path, content, .. } => {
                     files.insert(path.to_string(), content.to_string());
                 }
                 Act::Edit { path, old, new } => {
@@ -307,6 +309,36 @@ pub fn queued() -> Scenario {
                 acts: vec![Act::Edit { path: "hello.py", old: "print(greet(\"lab\"))", new: "print(greet(\"lab!\"))\nprint(greet(\"team\"))" }],
                 say: "Added the last greeting.",
                 queued: true,
+                ..Turn::default()
+            },
+        ],
+    }
+}
+
+/// The agent has a subagent write a file. Kairos counts what the subagent edits, and nothing it says or is asked.
+/// The second turn edits a file of the agent's own, since Claude Code won't edit one it hasn't read.
+pub fn subagent() -> Scenario {
+    Scenario {
+        name: "subagent",
+        turns: vec![
+            Turn {
+                prompt: "please write a small main program in python and have a helper made next to it",
+                acts: vec![
+                    Act::Write { path: "main.py", content: "def main():\n    print(\"hello\")\n\n\nmain()\n" },
+                    Act::Spawn {
+                        task: "Create sub.py with one function named helper that returns the word helper, then answer with one short sentence.",
+                        path: "sub.py",
+                        content: "def helper():\n    return \"helper\"\n",
+                        say: "Wrote sub.py with the helper function.",
+                    },
+                ],
+                say: "Done. main.py is written and the helper is in sub.py.",
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "now make main say a bit more",
+                acts: vec![Act::Edit { path: "main.py", old: "    print(\"hello\")", new: "    print(\"hello from the lab\")\n    print(\"done\")" }],
+                say: "Main says more now.",
                 ..Turn::default()
             },
         ],

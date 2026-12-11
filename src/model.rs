@@ -33,6 +33,8 @@ struct State {
     problems: Vec<String>,
     reads_first: bool,
     renames_calls: bool,
+    /// Subagent tools whose schema the requests file already shows.
+    schemas: Vec<String>,
 }
 
 /// One session's scenario on the model server.
@@ -55,7 +57,7 @@ impl Model {
     pub fn start(scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
         let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
         let port = server.server_addr().to_ip().ok_or_else(|| anyhow!("the model server has no port"))?.port();
-        let state = Arc::new(Mutex::new(State { lanes: Vec::new(), requests: Vec::new(), problems: Vec::new(), reads_first: false, renames_calls: false }));
+        let state = Arc::new(Mutex::new(State { lanes: Vec::new(), requests: Vec::new(), problems: Vec::new(), reads_first: false, renames_calls: false, schemas: Vec::new() }));
         let shared = state.clone();
         thread::spawn(move || {
             for req in server.incoming_requests() {
@@ -173,6 +175,67 @@ fn plan(state: &Mutex<State>, lane: Option<usize>, main: bool, answered: &[Strin
     }
 }
 
+/// What the person side of a request said last, whatever the API: a subagent's conversation ends on the task its parent
+/// gave it, and a harness that forks the parent's history for it puts that task after the parent's own prompt.
+fn newest_user(body: &Value) -> String {
+    fn text(content: &Value) -> String {
+        match content {
+            Value::String(s) => s.clone(),
+            Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        }
+    }
+    let list = body["messages"].as_array().or(body["input"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    list.iter().rev().filter(|m| m["role"] == "user").map(|m| text(&m["content"])).find(|t| !t.is_empty()).unwrap_or_default()
+}
+
+/// The request is a subagent's: the armed turn hands out a task and the newest thing said is that task.
+fn is_child(state: &Mutex<State>, lane: Option<usize>, newest: &str) -> bool {
+    let s = state.lock().unwrap();
+    let Some(turn) = lane.and_then(|l| s.lanes[l].turn.map(|t| (l, t))) else { return false };
+    s.lanes[turn.0].scenario.turns[turn.1].acts.iter().any(|a| matches!(a, Act::Spawn { task, .. } if newest.contains(task)))
+}
+
+/// A subagent's script: the write it was given, then its short answer. The answer never ends the armed turn.
+fn child_plan(state: &Mutex<State>, lane: Option<usize>, answered: &[String]) -> Plan {
+    let s = state.lock().unwrap();
+    let lane = lane.unwrap_or(0);
+    let turn = s.lanes[lane].turn.unwrap_or(0);
+    let spawn = s.lanes[lane].scenario.turns[turn].acts.iter().find(|a| matches!(a, Act::Spawn { .. })).copied();
+    let id = format!("lab_sub_{turn}");
+    match spawn {
+        Some(Act::Spawn { path, content, say, .. }) => {
+            if answered.iter().any(|a| a.contains(&id)) {
+                Plan::Say(say.to_string())
+            } else {
+                Plan::Act(id, Act::Write { path, content })
+            }
+        }
+        _ => Plan::Side,
+    }
+}
+
+/// The arguments of a subagent tool, by what its schema names: Claude Code's `Agent` and OpenCode's `task` take a
+/// description, a prompt and a type, Codex's `spawn_agent` a message (its newer one also a task name).
+fn spawn_args(tool: &Value, task: &str) -> Value {
+    let props = if tool["input_schema"].is_null() { &tool["parameters"]["properties"] } else { &tool["input_schema"]["properties"] };
+    let mut args = json!({});
+    let kind = if tool["name"] == "task" { "general" } else { "general-purpose" };
+    for (names, value) in [
+        (&["prompt", "message", "task"][..], json!(task)),
+        (&["description"], json!("Write a small file")),
+        (&["subagent_type"], json!(kind)),
+        (&["task_name"], json!("write_sub")),
+        // Codex copies the parent's history into the new agent, the way its own prompt tells a model to.
+        (&["fork_context"], json!(true)),
+    ] {
+        if let Some(n) = names.iter().find(|n| props.get(**n).is_some()) {
+            args[*n] = value;
+        }
+    }
+    args
+}
+
 fn names(tools: &[Value]) -> Vec<String> {
     tools.iter().map(|t| t["name"].as_str().or(t["function"]["name"].as_str()).or(t["type"].as_str()).unwrap_or("?").to_string()).collect()
 }
@@ -181,7 +244,7 @@ fn sse(events: &[(&str, Value)]) -> String {
     events.iter().map(|(name, data)| format!("event: {name}\ndata: {data}\n\n")).collect()
 }
 
-fn anthropic(state: &Mutex<State>, lane: Option<usize>, body: &Value) -> (&'static str, String, String) {
+fn anthropic(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &str) -> (&'static str, String, String) {
     let tools = body["tools"].as_array().cloned().unwrap_or_default();
     let offered = names(&tools);
     let main = ["Write", "Edit", "Bash"].iter().all(|n| offered.iter().any(|o| o == n));
@@ -196,15 +259,23 @@ fn anthropic(state: &Mutex<State>, lane: Option<usize>, body: &Value) -> (&'stat
         .collect();
     let project = project(state, lane);
     let file = |p: &str| project.join(p).to_string_lossy().into_owned();
-    let (note, block) = match plan(state, lane, main, &answered) {
+    let planned = if is_child(state, lane, newest) { child_plan(state, lane, &answered) } else { plan(state, lane, main, &answered) };
+    let (note, block) = match planned {
         Plan::Side => ("side".to_string(), json!({ "type": "text", "text": "ok" })),
         Plan::Stall => ("stall".to_string(), json!({ "type": "text", "text": "ok" })),
         Plan::Say(text) => ("say".to_string(), json!({ "type": "text", "text": text })),
         Plan::Act(id, act) => {
             let (name, input) = match act {
-                Act::Write { path, content } => ("Write", json!({ "file_path": file(path), "content": content })),
-                Act::Edit { path, old, new } => ("Edit", json!({ "file_path": file(path), "old_string": old, "new_string": new })),
-                Act::Shell { cmd } | Act::Asked { cmd } => ("Bash", json!({ "command": cmd, "description": "Run the scripted command" })),
+                Act::Write { path, content } => ("Write".to_string(), json!({ "file_path": file(path), "content": content })),
+                Act::Edit { path, old, new } => ("Edit".to_string(), json!({ "file_path": file(path), "old_string": old, "new_string": new })),
+                Act::Shell { cmd } | Act::Asked { cmd } => ("Bash".to_string(), json!({ "command": cmd, "description": "Run the scripted command" })),
+                Act::Spawn { task, .. } => match ["Agent", "Task"].iter().find_map(|n| tools.iter().find(|t| t["name"] == *n)) {
+                    Some(t) => (t["name"].as_str().unwrap_or("Agent").to_string(), spawn_args(t, task)),
+                    None => {
+                        state.lock().unwrap().problems.push(format!("step {id}: this version offers no subagent tool: {offered:?}"));
+                        ("Bash".to_string(), json!({ "command": "true", "description": "No subagent tool" }))
+                    }
+                },
             };
             (id.clone(), json!({ "type": "tool_use", "id": format!("toolu_{id}"), "name": name, "input": input }))
         }
@@ -280,6 +351,36 @@ fn shell_item(tools: &[Value], call_id: &str, cmd: &str, project: &Path) -> Opti
     Some(json!({ "type": "function_call", "name": tool["name"], "arguments": args.to_string(), "call_id": call_id }))
 }
 
+/// Codex's subagent takes two calls: `spawn_agent` answers with the new agent's id, and the model then waits on it,
+/// which answers once the agent is done. The step is over with the wait's answer, so that one gets the step's call id.
+fn spawn_item(tools: &[Value], id: &str, task: &str, input: &[Value]) -> Option<Value> {
+    let call = |tool: &Value, call_id: String, args: Value| {
+        let mut item = json!({ "type": "function_call", "name": tool["name"], "arguments": args.to_string(), "call_id": call_id });
+        if !tool["namespace"].is_null() {
+            item["namespace"] = tool["namespace"].clone();
+        }
+        item
+    };
+    let spawn = tools.iter().find(|t| t["name"] == "spawn_agent")?;
+    let Some(wait) = tools.iter().find(|t| t["name"] == "wait_agent") else {
+        return Some(call(spawn, format!("call_{id}"), spawn_args(spawn, task)));
+    };
+    let spawned = format!("call_{id}_spawn");
+    let answer = input.iter().find(|i| i["call_id"] == spawned.as_str() && i["type"].as_str().is_some_and(|t| t.ends_with("_output")));
+    let Some(answer) = answer else { return Some(call(spawn, spawned, spawn_args(spawn, task))) };
+    let text = match &answer["output"] {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let said: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let agent = said["agent_id"].as_str().or(said["task_name"].as_str()).unwrap_or_default();
+    let mut args = json!({ "timeout_ms": 30000 });
+    if wait["parameters"]["properties"].get("targets").is_some() {
+        args["targets"] = json!([agent]);
+    }
+    Some(call(wait, format!("call_{id}"), args))
+}
+
 fn patch_item(tools: &[Value], call_id: &str, patch: &str, project: &Path) -> Option<Value> {
     if code_mode(tools) {
         return Some(exec_item(call_id, format!("const r = await tools.apply_patch({});\ntext(r);\n", json!(patch))));
@@ -297,7 +398,14 @@ fn offered(body: &Value) -> Vec<Value> {
     fn flat(list: &[Value], out: &mut Vec<Value>) {
         for t in list {
             match t["tools"].as_array() {
-                Some(inner) if t["type"] == "namespace" => flat(inner, out),
+                Some(inner) if t["type"] == "namespace" => {
+                    let start = out.len();
+                    flat(inner, out);
+                    // A call to a tool in a namespace has to name it.
+                    for tool in &mut out[start..] {
+                        tool["namespace"] = t["name"].clone();
+                    }
+                }
                 _ => out.push(t.clone()),
             }
         }
@@ -315,10 +423,12 @@ fn offered(body: &Value) -> Vec<Value> {
 
 /// `side`: a job the app runs on the side, like naming a thread, which offers the same tools. `think`: answer like a
 /// reasoning model, with two reasoning items before each step, which some harnesses log as a message of their own.
-fn responses(state: &Mutex<State>, lane: Option<usize>, body: &Value, side: bool, think: bool) -> (&'static str, String, String) {
+fn responses(state: &Mutex<State>, lane: Option<usize>, body: &Value, side: bool, think: bool, newest: &str) -> (&'static str, String, String) {
     let tools = offered(body);
     let input = body["input"].as_array().cloned().unwrap_or_default();
     let main = !side && !tools.is_empty() && !input.is_empty();
+    // A subagent's turns carry a thread source that is none of the person's.
+    let child = !tools.is_empty() && !input.is_empty() && is_child(state, lane, newest);
     let answered: Vec<String> = input
         .iter()
         .filter(|i| i["type"].as_str().is_some_and(|t| t.ends_with("_output")))
@@ -326,7 +436,8 @@ fn responses(state: &Mutex<State>, lane: Option<usize>, body: &Value, side: bool
         .collect();
     let project = project(state, lane);
     let message = |text: &str| json!({ "type": "message", "role": "assistant", "id": "msg_lab", "content": [{ "type": "output_text", "text": text }] });
-    let (note, item) = match plan(state, lane, main, &answered) {
+    let planned = if child { child_plan(state, lane, &answered) } else { plan(state, lane, main, &answered) };
+    let (note, item) = match planned {
         Plan::Side => ("side".to_string(), message("ok")),
         Plan::Stall => ("stall".to_string(), message("ok")),
         Plan::Say(text) => ("say".to_string(), message(&text)),
@@ -342,6 +453,7 @@ fn responses(state: &Mutex<State>, lane: Option<usize>, body: &Value, side: bool
                     patch_item(&tools, &call_id, &patch, &project)
                 }
                 Act::Shell { cmd } | Act::Asked { cmd } => shell_item(&tools, &call_id, cmd, &project),
+                Act::Spawn { task, .. } => spawn_item(&tools, &id, task, &input),
             };
             // Copilot CLI offers its chat completions tools here too.
             let item = item.or_else(|| {
@@ -389,7 +501,12 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
     let key = |tool: &Value, names: &[&str]| names.iter().find(|n| tool["parameters"]["properties"].get(**n).is_some()).map(|n| n.to_string());
     let file = |path: &str| json!(project.join(path).to_string_lossy());
     const PATH: &[&str] = &["path", "filePath", "Path", "file_path"];
+    if let Act::Spawn { task, .. } = act {
+        let tool = find(&["task"])?;
+        return Some((tool["name"].clone(), spawn_args(tool, task)));
+    }
     let (tool, wants): (&Value, Vec<(&[&str], Value)>) = match act {
+        Act::Spawn { .. } => return None,
         Act::Write { path, content } => (find(&["write", "write_file", "create"])?, vec![(PATH, file(path)), (&["content", "Content", "file_text"], json!(content))]),
         Act::Edit { path, old, new } => (
             find(&["edit", "edit_file", "replace", "str_replace"])?,
@@ -445,7 +562,7 @@ fn read_first(tools: &[Value], id: &str, act: Act, project: &Path, answered: &[S
     Some(json!({ "index": 0, "id": call, "type": "function", "function": { "name": "read_file", "arguments": args.to_string() } }))
 }
 
-fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value) -> (&'static str, String, String) {
+fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &str) -> (&'static str, String, String) {
     let tools: Vec<Value> = body["tools"].as_array().into_iter().flatten().map(|t| t["function"].clone()).collect();
     let answered: Vec<String> = body["messages"]
         .as_array()
@@ -456,7 +573,8 @@ fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value) -> (&'static st
         .collect();
     let project = project(state, lane);
     let text = |t: &str| (json!({ "role": "assistant", "content": t }), "stop");
-    let (note, (delta, finish)) = match plan(state, lane, !tools.is_empty(), &answered) {
+    let planned = if !tools.is_empty() && is_child(state, lane, newest) { child_plan(state, lane, &answered) } else { plan(state, lane, !tools.is_empty(), &answered) };
+    let (note, (delta, finish)) = match planned {
         Plan::Side => ("side".to_string(), text("ok")),
         Plan::Stall => ("stall".to_string(), text("ok")),
         Plan::Say(t) => ("say".to_string(), text(&t)),
@@ -557,12 +675,13 @@ fn handle(state: &Mutex<State>, mut req: Request) {
     }
     let path = url.split('?').next().unwrap_or_default();
     let lane = route(state, &raw);
+    let newest = newest_user(&body);
     let (ctype, out, note) = if *req.method() != Method::Post {
         ("application/json", json!({ "object": "list", "data": [] }).to_string(), "get".to_string())
     } else if path.ends_with("/messages/count_tokens") {
         ("application/json", json!({ "input_tokens": 42 }).to_string(), "count".to_string())
     } else if path.ends_with("/messages") {
-        anthropic(state, lane, &body)
+        anthropic(state, lane, &body, &newest)
     } else if path.ends_with("/responses") {
         // T3 Code names threads and writes commit messages with `codex exec`, which the lab never runs as the harness. The
         // Codex app names a new thread with a turn of its own, with tools, that would otherwise take the script's steps.
@@ -571,9 +690,9 @@ fn handle(state: &Mutex<State>, mut req: Request) {
                 || (h.field.equiv("x-codex-turn-metadata")
                     && serde_json::from_str::<Value>(h.value.as_str()).is_ok_and(|m| m["thread_source"].as_str().is_some_and(|s| s != "user")))
         });
-        responses(state, lane, &body, side, path.contains("/think/"))
+        responses(state, lane, &body, side, path.contains("/think/"), &newest)
     } else if path.ends_with("/chat/completions") {
-        chat(state, lane, &body)
+        chat(state, lane, &body, &newest)
     } else if path.ends_with(":countTokens") {
         ("application/json", json!({ "totalTokens": 42 }).to_string(), "count".to_string())
     } else if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
@@ -581,9 +700,24 @@ fn handle(state: &Mutex<State>, mut req: Request) {
     } else {
         ("application/json", "{}".to_string(), "unknown".to_string())
     };
-    let tools = names(&offered(&body));
-    let record = json!({ "method": req.method().as_str(), "path": url, "model": body["model"], "stream": body["stream"], "tools": tools, "lane": lane, "reply": note });
-    state.lock().unwrap().requests.push(record);
+    let all = offered(&body);
+    let tools = names(&all);
+    let mut record = json!({ "method": req.method().as_str(), "path": url, "model": body["model"], "stream": body["stream"], "tools": tools, "lane": lane, "reply": note });
+    // What a harness's subagent tools look like, once per run.
+    let mut s = state.lock().unwrap();
+    for t in &all {
+        let t = if t["function"].is_object() { &t["function"] } else { t };
+        let name = t["name"].as_str().unwrap_or_default();
+        if ["Agent", "Task", "task", "spawn_agent", "wait_agent"].contains(&name) && !s.schemas.iter().any(|n| n == name) {
+            s.schemas.push(name.to_string());
+            record["schemas"][name] = t.clone();
+        }
+    }
+    if !newest.is_empty() {
+        record["newest"] = json!(newest.chars().take(60).collect::<String>());
+    }
+    s.requests.push(record);
+    drop(s);
     if note.starts_with("lab_") || note == "say" {
         thread::sleep(Duration::from_millis(1000));
     }
