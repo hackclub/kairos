@@ -26,7 +26,8 @@ pub struct Turn {
     pub interrupt: bool,
     /// Seconds the agent keeps working after its acts, with the person's hands off.
     pub wait: u64,
-    /// Typed and sent while the turn before it is still working, so the harness queues it and runs it when that turn ends.
+    /// Typed and sent while the turn before it is still working, so the harness queues it. The queued prompts of a turn are
+    /// answered together, by the script of the last of them.
     pub queued: bool,
 }
 
@@ -284,8 +285,8 @@ pub fn plain() -> Scenario {
     Scenario { name: "plain", turns }
 }
 
-/// Two prompts sent while the agent is still working on the first: the harness queues them and runs each in its own
-/// turn once the one before has ended.
+/// Two prompts sent while the agent is still working on the first. The harness queues them and, once that turn has
+/// ended, answers both in one go, so the first of them has no work of its own.
 pub fn queued() -> Scenario {
     Scenario {
         name: "queued",
@@ -300,16 +301,10 @@ pub fn queued() -> Scenario {
                 wait: 50,
                 ..Turn::default()
             },
-            Turn {
-                prompt: "also greet one more name after that please",
-                acts: vec![Act::Edit { path: "hello.py", old: "print(greet(\"lab\"))", new: "print(greet(\"lab!\"))\nprint(greet(\"again\"))" }],
-                say: "Added one more greeting.",
-                queued: true,
-                ..Turn::default()
-            },
+            Turn { prompt: "also greet one more name after that please", queued: true, ..Turn::default() },
             Turn {
                 prompt: "and then add one last greeting for the team",
-                acts: vec![Act::Edit { path: "hello.py", old: "print(greet(\"again\"))", new: "print(greet(\"again!\"))\nprint(greet(\"team\"))" }],
+                acts: vec![Act::Edit { path: "hello.py", old: "print(greet(\"lab\"))", new: "print(greet(\"lab!\"))\nprint(greet(\"team\"))" }],
                 say: "Added the last greeting.",
                 queued: true,
                 ..Turn::default()

@@ -222,6 +222,10 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
             person.press();
             term.send(ENTER)?;
         }
+        // The first of two queued prompts gets no answer of its own.
+        if turn.queued && scenario.turns.get(i + 1).is_some_and(|t| t.queued) {
+            continue;
+        }
         let mut sent = followers == 0;
         let until = Instant::now() + Duration::from_secs(90);
         while !(model.said(i) || (turn.interrupt && model.stalled(i))) {
@@ -249,8 +253,8 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
             hands.look(term, h.during)?;
             sleep(Duration::from_millis(200));
         }
-        if scenario.turns.get(i + 1).is_some_and(|t| t.queued) {
-            model.arm(i + 1);
+        if followers > 0 {
+            model.arm(i + followers);
             continue;
         }
         if turn.interrupt {
@@ -1034,6 +1038,23 @@ fn run() -> Result<bool> {
     let requests: String = model.requests().iter().map(|r| format!("{r}\n")).collect();
     fs::write(run.join("requests.jsonl"), requests)?;
     keep(&p, h.stores)?;
+    if args.scenario == "queued" {
+        let mut dirs = vec![run.join("store")];
+        while let Some(dir) = dirs.pop() {
+            for e in fs::read_dir(&dir)?.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "jsonl") {
+                    for line in fs::read_to_string(&path).unwrap_or_default().lines() {
+                        if line.contains("queue") || line.contains("one more name") || line.contains("last greeting") {
+                            println!("  store {}: {}", path.file_name().unwrap_or_default().to_string_lossy(), line.chars().take(400).collect::<String>());
+                        }
+                    }
+                }
+            }
+        }
+    }
     if drove.is_err() && args.scenario == "queued" {
         for e in events(kd)?.iter().filter(|e| e["harness"] == h.id) {
             println!("  {e}");
