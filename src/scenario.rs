@@ -61,18 +61,26 @@ impl Turn {
     pub fn want(&self) -> Want {
         let (mut edits, mut writes) = (Vec::new(), Vec::new());
         let (mut commits, mut asks) = (0, 0);
+        // A subagent's file is in the edits, but not in the files the agent's own reply says it changed.
+        let mut own = Vec::new();
         for a in &self.acts {
             match a {
                 Act::Write { path, content } | Act::Spawn { path, content, .. } => {
                     edits.push((path.to_string(), content.lines().count(), 0));
                     writes.push((path.to_string(), content.lines().count(), 0));
+                    if matches!(a, Act::Write { .. }) {
+                        own.push(path.to_string());
+                    }
                 }
-                Act::Edit { path, old, new } => edits.push((path.to_string(), new.lines().count(), old.lines().count())),
+                Act::Edit { path, old, new } => {
+                    edits.push((path.to_string(), new.lines().count(), old.lines().count()));
+                    own.push(path.to_string());
+                }
                 Act::Shell { cmd } => commits += usize::from(cmd.contains("git commit")),
                 Act::Asked { .. } => asks += 1,
             }
         }
-        let mut files: Vec<&String> = edits.iter().map(|e| &e.0).collect();
+        let mut files = own;
         files.sort();
         files.dedup();
         let paste_words = self.paste.split_whitespace().count();

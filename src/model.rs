@@ -587,7 +587,15 @@ fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &str) -
         .collect();
     let project = project(state, lane);
     let text = |t: &str| (json!({ "role": "assistant", "content": t }), "stop");
-    let planned = if !tools.is_empty() && is_child(state, lane, newest) { child_plan(state, lane, &answered) } else { plan(state, lane, !tools.is_empty(), &answered) };
+    let planned = if !tools.is_empty() && is_child(state, lane, newest) {
+        child_plan(state, lane, &answered)
+    } else if newest.starts_with("<background-result") {
+        // OpenCode hands a subagent's result to the model as one more message once it is done, which would add words to
+        // the turn's reply whenever Kairos reads the turn late enough to include it.
+        Plan::Say(String::new())
+    } else {
+        plan(state, lane, !tools.is_empty(), &answered)
+    };
     let (note, (delta, finish)) = match planned {
         Plan::Side => ("side".to_string(), text("ok")),
         Plan::Stall => ("stall".to_string(), text("ok")),
