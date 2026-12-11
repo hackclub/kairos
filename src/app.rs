@@ -701,59 +701,6 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
     Ok(())
 }
 
-/// What the screen reader names on the page, one line each, kept in the run folder.
-fn ax_lines(page: &mut Page, to: &Path) {
-    if let Ok(ax) = page.ax() {
-        let lines: Vec<String> = ax.iter().map(|(r, n, _)| format!("{r}: {}", n.chars().take(120).collect::<String>())).collect();
-        let _ = fs::write(to, lines.join("\n"));
-    }
-}
-
-/// A person adds a project to the Codex app's empty list from the sidebar: a dialog asks for a name and a folder on this
-/// computer, which the system's folder panel picks (there "/" opens the field for a path).
-fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<String> {
-    let has = |page: &mut Page, role: &str, name: &str| -> Result<bool> { Ok(page.ax()?.iter().any(|(r, n, _)| r == role && n == name)) };
-    let wait = |page: &mut Page, role: &str, name: &str, secs: u64| -> Result<bool> {
-        let until = Instant::now() + Duration::from_secs(secs);
-        while Instant::now() < until {
-            if has(&mut *page, role, name)? {
-                return Ok(true);
-            }
-            sleep(Duration::from_millis(500));
-        }
-        Ok(false)
-    };
-    let mut log = String::new();
-    let opened = page.ax_click(&["button"], "Add new project")? && wait(page, "textbox", "Project name", 10)?;
-    log += &format!("Add new project opened the dialog: {opened}\n");
-    if opened {
-        page.ax_click(&["textbox"], "Project name")?;
-        page.type_text(project)?;
-        sleep(Duration::from_secs(1));
-        let add = page.ax_click(&["button"], "Add")?;
-        sleep(Duration::from_secs(4));
-        if let Some(list) = std::env::var_os("WINDOWS") {
-            if let Ok(o) = Command::new(list).output() {
-                let _ = fs::write(run.join("windows-add.txt"), o.stdout);
-            }
-        }
-        person.type_text("/")?;
-        sleep(Duration::from_secs(2));
-        person.type_text(&folder.to_string_lossy())?;
-        sleep(Duration::from_secs(1));
-        person.enter()?;
-        sleep(Duration::from_secs(2));
-        person.enter()?;
-        sleep(Duration::from_secs(3));
-        ax_lines(page, &run.join("ax-folder.txt"));
-        let create = page.ax_click(&["button"], "Create project")?;
-        log += &format!("Add clicked {add}, Create project clicked {create}\n");
-        sleep(Duration::from_secs(3));
-    }
-    ax_lines(page, &run.join("ax-after-add.txt"));
-    Ok(log)
-}
-
 /// The whole screen, where the system lets the lab take it (not on Windows, and macOS needs screen recording allowed).
 fn screenshot(to: &Path) {
     let _ = match OS {
@@ -765,7 +712,7 @@ fn screenshot(to: &Path) {
 
 /// The Codex app's first run: what kind of work and a setup to skip. `--open-project` lists the project, and a new chat
 /// starts in it from its button there. Each screen it shows and what the lab clicked there are kept in the run folder.
-fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<()> {
+fn codex_start(page: &mut Page, run: &Path, project: &str) -> Result<()> {
     sleep(Duration::from_secs(30));
     let mut log = String::new();
     for step in 0..10 {
@@ -801,12 +748,7 @@ fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, fold
             }
             let new = format!("Start new chat in {project}");
             if !page.ax_click(&["button"], &new)? {
-                // 26.1209 on macOS opens on an empty project list whatever --open-project said.
-                log += &codex_add_project(page, run, project, person, folder)?;
-                fs::write(run.join("steps.txt"), &log)?;
-                if !page.ax_click(&["button"], &new)? {
-                    bail!("the Codex app lists no {project}:\n{log}");
-                }
+                bail!("the Codex app lists no {project}:\n{log}");
             }
             sleep(Duration::from_secs(3));
             let unset = |page: &mut Page| -> Result<bool> { Ok(page.ax()?.iter().any(|(r, n, _)| r == "button" && n == "Choose project")) };
@@ -1417,7 +1359,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     };
     let mut turns = Turns { model: &model, person: &person, restart: &mut restart };
     let start = |page: &mut Page| match app.source {
-        Source::Codex => codex_start(page, &p.run, &p.project.file_name().unwrap_or_default().to_string_lossy(), &person, &p.project),
+        Source::Codex => codex_start(page, &p.run, &p.project.file_name().unwrap_or_default().to_string_lossy()),
         _ => t3_start(page, &p.project, app.pick.as_ref()),
     };
     let drove = match app.drive {
@@ -1443,17 +1385,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             r
         }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
-            "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run).map(|()| {
-                // 19.9903.1 on a Mac takes its time to start the session, and keys typed before its message box is
-                // up are lost: Claude Code's first request is the sign.
-                let until = Instant::now() + Duration::from_secs(60);
-                while OS == "macos" && model.requests().is_empty() && Instant::now() < until {
-                    sleep(Duration::from_millis(500));
-                }
-                if OS == "macos" {
-                    sleep(Duration::from_secs(8));
-                }
-            }),
+            "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
             "opencode-desktop" => opencode_tab(&p.kd, &person),
             _ => Ok(()),
         }),
