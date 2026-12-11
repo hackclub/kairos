@@ -21,6 +21,8 @@ struct Lane {
     said: Vec<bool>,
     /// The turn's last request is being held open, for the person to press Esc.
     stalled: Vec<bool>,
+    /// The turn has made its last tool call and keeps the agent working until its `wait` is over.
+    waiting: Vec<bool>,
     /// How many tool answers the turn's first request carried, for a harness that renames the calls.
     base: Vec<Option<usize>>,
 }
@@ -67,8 +69,9 @@ impl Model {
     /// A second session on the same server, working in another project.
     pub fn add(&self, scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
         let (said, stalled, base) = (vec![false; scenario.turns.len()], vec![false; scenario.turns.len()], vec![None; scenario.turns.len()]);
+        let waiting = vec![false; scenario.turns.len()];
         let mut s = self.state.lock().unwrap();
-        s.lanes.push(Lane { scenario, project, turn: None, said, stalled, base });
+        s.lanes.push(Lane { scenario, project, turn: None, said, stalled, waiting, base });
         Ok(Model { port: self.port, state: self.state.clone(), lane: s.lanes.len() - 1 })
     }
 
@@ -91,6 +94,10 @@ impl Model {
 
     pub fn said(&self, turn: usize) -> bool {
         self.state.lock().unwrap().lanes[self.lane].said[turn]
+    }
+
+    pub fn waiting(&self, turn: usize) -> bool {
+        self.state.lock().unwrap().lanes[self.lane].waiting[turn]
     }
 
     pub fn stalled(&self, turn: usize) -> bool {
@@ -157,6 +164,7 @@ fn plan(state: &Mutex<State>, lane: Option<usize>, main: bool, answered: &[Strin
             Plan::Stall
         }
         None => {
+            s.lanes[lane].waiting[turn] = true;
             drop(s);
             thread::sleep(Duration::from_secs(scenario.turns[turn].wait));
             state.lock().unwrap().lanes[lane].said[turn] = true;

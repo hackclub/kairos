@@ -27,7 +27,7 @@ use scenario::Scenario;
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|two|tmux|screen] [--work DIR] [--save DIR] [--real-home] [--window]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|two|tmux|screen] [--work DIR] [--save DIR] [--real-home] [--window]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -166,14 +166,20 @@ struct Done {
     esc: Vec<Option<f64>>,
     /// From closing the harness to its prompt being back, when no agent runs in the terminal.
     closed: Vec<(f64, f64)>,
+    /// For each queued prompt, when the person began typing it and when Enter was pressed.
+    queued: Vec<Option<(f64, f64)>>,
 }
 
 fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, person: &Person, stage: Stage) -> Result<Done> {
     let mut hands = Hands::new(person);
-    let mut done = Done { esc: vec![None; scenario.turns.len()], closed: Vec::new() };
+    let mut done = Done { esc: vec![None; scenario.turns.len()], closed: Vec::new(), queued: vec![None; scenario.turns.len()] };
     ready(h, term, &mut hands)?;
     for (i, turn) in scenario.turns.iter().enumerate() {
-        person.busy(true);
+        // A queued turn was typed during the one before it and starts by itself when that one ends.
+        let followers = if turn.queued { 0 } else { scenario.turns[i + 1..].iter().take_while(|t| t.queued).count() };
+        if !turn.queued {
+            person.busy(true);
+        }
         if turn.restart {
             // Long enough for kairosd to have read and written the turn before.
             sleep(Duration::from_secs(6));
@@ -203,17 +209,20 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
             done.closed.push((closing, now()));
             person.busy(true);
         }
-        model.arm(i);
-        term.type_text(turn.prompt)?;
-        if !turn.paste.is_empty() {
+        if !turn.queued {
+            model.arm(i);
+            term.type_text(turn.prompt)?;
+            if !turn.paste.is_empty() {
+                sleep(Duration::from_millis(400));
+                term.paste(turn.paste)?;
+                sleep(Duration::from_secs(1));
+            }
             sleep(Duration::from_millis(400));
-            term.paste(turn.paste)?;
-            sleep(Duration::from_secs(1));
+            person.busy(false);
+            person.press();
+            term.send(ENTER)?;
         }
-        sleep(Duration::from_millis(400));
-        person.busy(false);
-        person.press();
-        term.send(ENTER)?;
+        let mut sent = followers == 0;
         let until = Instant::now() + Duration::from_secs(90);
         while !(model.said(i) || (turn.interrupt && model.stalled(i))) {
             if term.exited() {
@@ -222,8 +231,27 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
             if Instant::now() > until {
                 bail!("turn {} never finished. Screen:\n{}", i + 1, term.screen());
             }
+            if !sent && model.waiting(i) {
+                // The agent is still working: watching it for a bit, the person types what comes next and sends it, twice.
+                sent = true;
+                for j in i + 1..=i + followers {
+                    sleep(Duration::from_secs(4));
+                    person.busy(true);
+                    let began = now();
+                    term.type_text(scenario.turns[j].prompt)?;
+                    sleep(Duration::from_millis(400));
+                    person.busy(false);
+                    person.press();
+                    done.queued[j] = Some((began, now()));
+                    term.send(ENTER)?;
+                }
+            }
             hands.look(term, h.during)?;
             sleep(Duration::from_millis(200));
+        }
+        if scenario.turns.get(i + 1).is_some_and(|t| t.queued) {
+            model.arm(i + 1);
+            continue;
         }
         if turn.interrupt {
             // Watching it work for a bit, then giving up on it.
@@ -605,6 +633,50 @@ fn keep(p: &Place, stores: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The first kairosd that says when a queued OpenCode prompt was sent (credit_v13).
+const SENT_FROM: &str = "0.1.47";
+
+/// A candidate is a build of main, which keeps the version of the release before it until the bump.
+fn knows_sent(kairosd: &str) -> bool {
+    !older(kairosd, SENT_FROM) || std::env::var("CANDIDATE").is_ok_and(|c| !c.is_empty())
+}
+
+/// What the events say about the prompts sent while the agent worked: when each arrived, and for OpenCode when it was
+/// sent. `typed`: when the lab pressed Enter on each queued turn. The second list says what was seen, for a harness the
+/// lab only watches.
+fn queued(h: &Harness, kairosd: &str, scenario: &Scenario, typed: &[Option<(f64, f64)>], mine: &[Value]) -> (Vec<String>, Vec<String>) {
+    let (mut problems, mut notes) = (Vec::new(), Vec::new());
+    let sends = h.id == "opencode" && knows_sent(kairosd);
+    for (i, (e, turn)) in mine.iter().filter(|e| e["kind"] == "prompt").zip(&scenario.turns).enumerate() {
+        let (n, ts, sent) = (i + 1, e["ts"].as_f64().unwrap_or(0.0), e["sent"].as_f64());
+        let enter = typed[i].map(|t| t.1);
+        if let Some(at) = enter {
+            notes.push(format!(
+                "turn {n}: the prompt arrived {:.1} s after Enter, sent {}",
+                ts - at,
+                sent.map_or("not said".to_string(), |s| format!("{:+.1} s from Enter", s - at)),
+            ));
+        }
+        if !sends {
+            continue;
+        }
+        match (turn.queued, sent, enter) {
+            (true, Some(s), Some(at)) => {
+                if (s - at).abs() > 3.0 {
+                    problems.push(format!("turn {n}: prompt.sent is {:+.1} s from when the lab pressed Enter", s - at));
+                }
+                if ts <= s {
+                    problems.push(format!("turn {n}: the prompt arrived {:.1} s after it was sent", ts - s));
+                }
+            }
+            (true, None, _) => problems.push(format!("turn {n}: prompt.sent is missing, the lab sent it while the agent worked")),
+            (false, Some(s), _) => problems.push(format!("turn {n}: prompt.sent is {s}, it was not queued")),
+            _ => {}
+        }
+    }
+    (problems, notes)
+}
+
 /// A bug the lab caught, listed without failing the run so the nightly stays quiet about it.
 struct Known {
     /// Its number in BUGS.md.
@@ -817,8 +889,8 @@ fn run() -> Result<bool> {
     let mux = ["tmux", "screen"].into_iter().find(|m| args.scenario == *m);
     // Runs it in VS Code's own terminal, in VS Code's window.
     let in_editor = ["vscode", "vscode-plain"].contains(&args.scenario.as_str());
-    if !["basic", "plain", "sdk"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
-        bail!("no scenario {:?}, the lab knows basic, plain, sdk, two, tmux, screen, vscode and vscode-plain", args.scenario);
+    if !["basic", "plain", "sdk", "queued"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
+        bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, two, tmux, screen, vscode and vscode-plain", args.scenario);
     }
     if in_editor && !args.window {
         bail!("the vscode scenario runs the agent in VS Code's window, so it needs --window");
@@ -834,7 +906,13 @@ fn run() -> Result<bool> {
     let p = place(&args, h.id, &version, h.state)?;
     let Place { run, home, project, kd } = &p;
 
-    let mut scenario = if args.scenario.ends_with("plain") { scenario::plain() } else { scenario::basic() };
+    let mut scenario = if args.scenario.ends_with("plain") {
+        scenario::plain()
+    } else if args.scenario == "queued" {
+        scenario::queued()
+    } else {
+        scenario::basic()
+    };
     if let Some(m) = mux {
         scenario.name = m;
     }
@@ -970,9 +1048,25 @@ fn run() -> Result<bool> {
         problems.extend(wrong);
         summary = Some(said);
     }
+    let mut notes = Vec::new();
+    if args.scenario == "queued" {
+        let kairosd = kairosd_version(&args.kairosd)?;
+        let (wrong, said) = queued(h, &kairosd, &scenario, &done.queued, &mine);
+        problems.extend(wrong);
+        notes = said;
+        let typed: Vec<(usize, f64, f64)> = done.queued.iter().enumerate().filter_map(|(i, t)| t.map(|(a, b)| (i + 1, a, b))).collect();
+        if args.window && h.id == "opencode" && knows_sent(&kairosd) {
+            let (wrong, said) = credit::queued(kd, "proj", &typed)?;
+            problems.extend(wrong);
+            notes.extend(said);
+        }
+    }
     let passed = report(h.id, &version, &scenario, &kairosd_version(&args.kairosd)?, &mine, &problems);
     if let Some(said) = summary {
         println!("  {said}");
+    }
+    for note in notes {
+        println!("  {note}");
     }
     if let (Some(save), true) = (&args.save, problems.is_empty()) {
         let dir = save.join(h.id).join(&version).join(scenario.name);

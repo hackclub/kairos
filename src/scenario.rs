@@ -26,6 +26,8 @@ pub struct Turn {
     pub interrupt: bool,
     /// Seconds the agent keeps working after its acts, with the person's hands off.
     pub wait: u64,
+    /// Typed and sent while the turn before it is still working, so the harness queues it and runs it when that turn ends.
+    pub queued: bool,
 }
 
 pub struct Scenario {
@@ -280,6 +282,40 @@ pub fn plain() -> Scenario {
         t.acts.retain(|a| !git(a));
     }
     Scenario { name: "plain", turns }
+}
+
+/// Two prompts sent while the agent is still working on the first: the harness queues them and runs each in its own
+/// turn once the one before has ended.
+pub fn queued() -> Scenario {
+    Scenario {
+        name: "queued",
+        turns: vec![
+            Turn {
+                prompt: "please write a small hello program in python",
+                acts: vec![
+                    Act::Write { path: "hello.py", content: "def greet(name):\n    return \"hello \" + name\n\n\nprint(greet(\"world\"))\n" },
+                    Act::Edit { path: "hello.py", old: "print(greet(\"world\"))", new: "print(greet(\"kairos\"))\nprint(greet(\"lab\"))" },
+                ],
+                say: "Done. I wrote hello.py.",
+                wait: 50,
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "also greet one more name after that please",
+                acts: vec![Act::Edit { path: "hello.py", old: "print(greet(\"lab\"))", new: "print(greet(\"lab!\"))\nprint(greet(\"again\"))" }],
+                say: "Added one more greeting.",
+                queued: true,
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "and then add one last greeting for the team",
+                acts: vec![Act::Edit { path: "hello.py", old: "print(greet(\"again\"))", new: "print(greet(\"again!\"))\nprint(greet(\"team\"))" }],
+                say: "Added the last greeting.",
+                queued: true,
+                ..Turn::default()
+            },
+        ],
+    }
 }
 
 pub fn app() -> Scenario {

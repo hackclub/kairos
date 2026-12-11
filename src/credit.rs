@@ -238,3 +238,22 @@ pub fn check(kd: &Path, harness: &str, project: &str, person: &Person, closed: &
     );
     Ok((problems, summary))
 }
+
+/// Prompts typed while the agent worked on the turn before: each gets typing credit of its own for the time the person
+/// spent typing it, which ended when they pressed Enter, not when the harness got to the prompt. `typed` is the turn,
+/// when the person began typing and when they pressed Enter. The second list says what each got.
+pub fn queued(kd: &Path, project: &str, typed: &[(usize, f64, f64)]) -> Result<(Vec<String>, Vec<String>)> {
+    let mut problems = Vec::new();
+    let events = read(kd, &mut problems)?;
+    let credits = Rule::CURRENT.apply(&events);
+    let typing = union(credits.iter().filter(|c| c.class.as_str() == "typing" && c.project.as_deref() == Some(project)).map(|c| (c.start, c.end)).collect());
+    let mut notes = Vec::new();
+    for &(turn, began, enter) in typed {
+        let (spent, got) = (enter - began, secs(&meet(&typing, &[(began - 1.0, enter + 2.0)])));
+        notes.push(format!("turn {turn}: typed {spent:.1} s, {got:.1} s of typing credit around it"));
+        if got < 0.5 * spent {
+            problems.push(format!("turn {turn}: {got:.1} s of typing credit for the {spent:.1} s the person spent typing it while the agent worked"));
+        }
+    }
+    Ok((problems, notes))
+}

@@ -46,3 +46,6 @@ opencode 2.x plain
 claude-code latest plain
 claude-code latest vscode-plain
 claude-code latest sdk
+opencode 2.x queued
+claude-code latest queued
+codex latest queued
