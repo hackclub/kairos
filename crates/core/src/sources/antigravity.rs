@@ -194,6 +194,10 @@ struct Conv {
     // Subagents this turn started that haven't messaged back yet. The parent stops while they work and a message from
     // one wakes it, so the turn goes on until they all have.
     waiting: BTreeSet<String>,
+    // The last turn came from a typed prompt. A background command or subagent can wake the agent after its reply, and
+    // the steps it takes then belong to that turn, from the message that woke it.
+    resumable: bool,
+    woke: Option<f64>,
 }
 
 impl Conv {
@@ -201,7 +205,7 @@ impl Conv {
         json!({
             "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
-            "writes": self.writes, "waiting": self.waiting, "t3_prompt": self.t3_prompt,
+            "writes": self.writes, "waiting": self.waiting, "t3_prompt": self.t3_prompt, "resumable": self.resumable, "woke": self.woke,
         })
     }
 
@@ -228,6 +232,8 @@ impl Conv {
                 .collect(),
             waiting: strings("waiting").into_iter().collect(),
             t3_prompt: v.get("t3_prompt").and_then(Value::as_f64),
+            resumable: v.get("resumable").and_then(Value::as_bool).unwrap_or(false),
+            woke: v.get("woke").and_then(Value::as_f64),
             ..Conv::default()
         }
     }
@@ -371,9 +377,12 @@ fn agent_work(c: &mut Conv, e: &Value, ts: f64, out: &mut Vec<Found>) {
         }
         Some("GENERIC") => {
             let Some(first) = content.lines().find(|l| !l.starts_with("Created At: ") && !l.starts_with("Completed At: ")) else { return };
-            if first.starts_with("Created the following subagent:") {
-                if let Some(id) = content.split("\"conversationId\": \"").nth(1).and_then(|r| r.split('"').next()) {
-                    c.waiting.insert(id.to_string());
+            // "subagent:" or "subagents:", and agy 2.x pads the JSON with two spaces after each colon.
+            if first.starts_with("Created the following subagent") {
+                for rest in content.split("\"conversationId\":").skip(1) {
+                    if let Some(id) = rest.trim_start().strip_prefix('"').and_then(|r| r.split('"').next()) {
+                        c.waiting.insert(id.to_string());
+                    }
                 }
             } else if let Some((path, counts)) = replaced(first) {
                 work::edit(ts, c.cwd.as_deref(), &c.id, path, counts, out);
@@ -423,6 +432,8 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
         let last = c.last_ts;
         c.close(last.min(ts), out);
         c.waiting.clear();
+        c.resumable = false;
+        c.woke = None;
         let content = e.get("content").and_then(Value::as_str).unwrap_or("");
         if let Some(m) = selected_model(content) {
             c.model = Some(m);
@@ -449,6 +460,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
         }
         c.armed = true;
         c.open = true;
+        c.resumable = true;
         c.last_ts = ts;
         c.reply_words = 0;
         c.tools = 0;
@@ -465,11 +477,23 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
         let content = e.get("content").and_then(Value::as_str).unwrap_or("");
         for sender in content.split("[Message] ").skip(1).filter_map(|m| m.split(" sender=").nth(1)?.split_whitespace().next()) {
             c.waiting.remove(sender);
+            if !c.open && c.resumable {
+                c.woke = c.woke.or(Some(ts));
+            }
         }
         return;
     }
-    if !c.open || source != "MODEL" {
+    if source != "MODEL" {
         return;
+    }
+    if !c.open {
+        let Some(at) = c.woke.take() else { return };
+        c.open = true;
+        c.reply_words = 0;
+        c.tools = 0;
+        c.files.clear();
+        c.turn_model = None;
+        out.push(Found { ts: at, cwd: c.cwd.clone(), kind: Kind::AgentStart { session: c.id.clone() } });
     }
     c.last_ts = ts;
     if ty != "PLANNER_RESPONSE" {
@@ -1005,6 +1029,51 @@ mod tests {
         assert_eq!(ends(&[USER, &planner(2, &invoke.to_string()), &created, waits, other, message, DONE]), [done]);
         let waited = ts(&serde_json::from_str(waits).unwrap()).unwrap();
         assert_eq!(ends(&[USER, &planner(2, &invoke.to_string()), waits]), [waited], "a subagent that never started holds nothing up");
+    }
+
+    #[test]
+    fn a_turn_waits_for_every_subagent_however_agy_pads_the_ids() {
+        let message = |idx: i64, at: &str, sender: &str| {
+            format!(r#"{{"step_index":{idx},"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-19T10:00:{at}Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T10:00:{at}Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content=Done.\n</SYSTEM_MESSAGE>"}}"#)
+        };
+        let waits = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:00:10Z","content":"Waiting for them."}"#;
+        let ends = |created: &str| -> Vec<f64> {
+            let lines = [USER, &planner(2, r#"[{"name":"invoke_subagent","args":{}}]"#), created, waits, &message(5, "20", "sub-1"), &message(6, "30", "sub-2"), DONE];
+            run(&lines).iter().filter(|f| f.kind.name() == "reply_done").map(|f| f.ts).collect()
+        };
+        let done = ts(&serde_json::from_str(DONE).unwrap()).unwrap();
+        let one = step(3, "GENERIC", "DONE", &format!("{STAMP}Created the following subagent:\n{{\n  \"conversationId\":  \"sub-2\",\n  \"logAbsoluteUri\":  \"file:///x\"\n}}"));
+        assert_eq!(ends(&one), [done]);
+        let two = step(3, "GENERIC", "DONE", &format!("{STAMP}Created the following subagents:\n[{{\"conversationId\":  \"sub-1\"}}, {{\"conversationId\": \"sub-2\"}}]"));
+        assert_eq!(ends(&two), [done]);
+    }
+
+    #[test]
+    fn a_background_command_that_wakes_the_agent_after_its_reply_resumes_the_turn() {
+        let background = step(3, "RUN_COMMAND", "DONE", &format!("{STAMP}Command is running as a background task with task id: c1/task-1."));
+        let waits = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:00:10Z","content":"The build is running, I will check back."}"#;
+        let wake = r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-19T10:00:40Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T10:00:40Z sender=c1/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished.\n</SYSTEM_MESSAGE>"}"#;
+        let check = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:00:45Z","content":"","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"/w/p/a.rs"}}]}"#;
+        let at = |l: &str| ts(&serde_json::from_str(l).unwrap()).unwrap();
+        let out = run(&[USER, &planner(2, r#"[{"name":"run_command","args":{"CommandLine":"cargo build"}}]"#), &background, waits, wake, check, DONE]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "agent_start", "reply_done"]);
+        assert_eq!([out[2].ts, out[3].ts, out[4].ts], [at(waits), at(wake), at(DONE)]);
+        let Kind::ReplyDone { reply_words, tools, .. } = out[4].kind else { panic!() };
+        assert_eq!((reply_words, tools), (4, 1), "the resumed part is its own reply");
+
+        assert_eq!(names(&run(&[USER, &background, waits, wake])), ["prompt", "reply_done"], "a wake-up the model doesn't answer is nothing");
+        let untyped = run(&[&background, waits, wake, check, DONE]);
+        assert!(untyped.is_empty(), "no typed turn to resume: {:?}", names(&untyped));
+
+        let mut c = Conv { id: "c1".into(), cwd: Some(PathBuf::from("/w/p")), ..Conv::default() };
+        let mut out = Vec::new();
+        for l in [USER, waits, wake] {
+            feed(&mut c, &serde_json::from_str(l).unwrap(), None, &mut out);
+        }
+        let mut c = Conv::load(&c.save());
+        c.id = "c1".into();
+        feed(&mut c, &serde_json::from_str(check).unwrap(), None, &mut out);
+        assert_eq!(names(&out), ["prompt", "reply_done", "agent_start"], "a restart between the wake-up and the answer keeps it");
     }
 
     #[test]
