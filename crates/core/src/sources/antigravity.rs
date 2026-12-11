@@ -478,7 +478,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
         for sender in content.split("[Message] ").skip(1).filter_map(|m| m.split(" sender=").nth(1)?.split_whitespace().next()) {
             c.waiting.remove(sender);
             if !c.open && c.resumable {
-                c.woke = c.woke.or(Some(ts));
+                c.woke = Some(ts);
             }
         }
         return;
@@ -624,7 +624,7 @@ impl Source for Antigravity {
         let convs: Map<String, Value> = self
             .convs
             .iter()
-            .filter(|(_, c)| c.open)
+            .filter(|(_, c)| c.open || c.resumable)
             .map(|(p, c)| (p.to_string_lossy().into_owned(), c.save()))
             .collect();
         state["convs"] = Value::Object(convs);
@@ -1065,15 +1065,37 @@ mod tests {
         let untyped = run(&[&background, waits, wake, check, DONE]);
         assert!(untyped.is_empty(), "no typed turn to resume: {:?}", names(&untyped));
 
-        let mut c = Conv { id: "c1".into(), cwd: Some(PathBuf::from("/w/p")), ..Conv::default() };
-        let mut out = Vec::new();
-        for l in [USER, waits, wake] {
-            feed(&mut c, &serde_json::from_str(l).unwrap(), None, &mut out);
+        let late = |l: &str, at: &str| l.replace("2026-11-19T10:00:", &format!("2026-11-19T{at}:"));
+        let (wake2, check2, done2) = (late(wake, "10:30"), late(check, "10:30"), late(DONE, "10:31"));
+        let out = run(&[USER, &background, waits, wake, &wake2, &check2, &done2]);
+        assert_eq!(names(&out), ["prompt", "reply_done", "agent_start", "reply_done"]);
+        assert_eq!(out[2].ts, at(&wake2), "a wake-up the model didn't answer doesn't start the turn");
+
+        let planned = planner(2, r#"[{"name":"run_command","args":{"CommandLine":"cargo build"}}]"#);
+        let done = DONE.replace(r#""step_index":4"#, r#""step_index":7"#);
+        let lines = [USER, &planned, &background, waits, wake, check, &done];
+        let read = |cut: usize| {
+            let dir = std::env::temp_dir().join(format!("kairos-agy-wake-{cut}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let root = dir.join("antigravity-cli");
+            let main = root.join("brain/c1").join(TRANSCRIPT);
+            write(&main, "");
+            write(&root.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+            let mut src = Antigravity::new(vec![root.clone()]);
+            assert!(src.poll().is_empty());
+            let text = |range: &[&str]| range.iter().map(|l| format!("{l}\n")).collect::<String>();
+            write(&main, &text(&lines[..cut]));
+            let mut out = src.poll();
+            let mut src2 = Antigravity::new(vec![root.clone()]);
+            src2.restore(&src.state());
+            write(&main, &text(&lines));
+            out.extend(src2.poll());
+            let _ = fs::remove_dir_all(&dir);
+            names(&out)
+        };
+        for cut in 1..=lines.len() {
+            assert_eq!(read(cut), ["prompt", "agent_start", "reply_done", "agent_start", "reply_done"], "restart after line {cut}");
         }
-        let mut c = Conv::load(&c.save());
-        c.id = "c1".into();
-        feed(&mut c, &serde_json::from_str(check).unwrap(), None, &mut out);
-        assert_eq!(names(&out), ["prompt", "reply_done", "agent_start"], "a restart between the wake-up and the answer keeps it");
     }
 
     #[test]
