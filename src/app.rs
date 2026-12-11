@@ -698,8 +698,6 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
     person.enter()?;
     sleep(Duration::from_secs(3));
     screenshot(&run.join("start3.png"));
-    // Where the keys are about to go: which app is in front and what its windows hold.
-    mac_ax(&run.join("ax-typing.txt"), "Claude");
     Ok(())
 }
 
@@ -810,9 +808,10 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
         }
     }
     mac_ax(&run.join("ax-panel.txt"), "");
-    person.type_text("/")?;
+    person.go_to_folder()?;
     sleep(Duration::from_secs(2));
-    person.type_text(&folder.to_string_lossy().trim_start_matches('/'))?;
+    mac_ax(&run.join("ax-goto.txt"), "");
+    person.type_text(&folder.to_string_lossy())?;
     sleep(Duration::from_secs(1));
     person.enter()?;
     sleep(Duration::from_secs(2));
@@ -823,6 +822,10 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     log += &format!("Add clicked {add}, Create project clicked {create}\n");
     sleep(Duration::from_secs(3));
     ax_lines(page, &run.join("ax-after-add.txt"));
+    // It asks whether to trust the folder.
+    let trusted = page.ax_click(&["button"], "Trust folder")?;
+    log += &format!("Trust folder clicked {trusted}\n");
+    sleep(Duration::from_secs(3));
     Ok(log)
 }
 

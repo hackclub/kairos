@@ -88,6 +88,13 @@ impl Person {
         Ok(())
     }
 
+    /// The system's folder panel takes Command-Shift-G for a field to type a path in (macOS).
+    pub fn go_to_folder(&self) -> Result<()> {
+        go_to_folder()?;
+        self.log.lock().unwrap().inputs.push(crate::now());
+        Ok(())
+    }
+
     pub fn inputs(&self) -> Vec<f64> {
         self.log.lock().unwrap().inputs.clone()
     }
@@ -175,6 +182,41 @@ fn keys(k: Key) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn go_to_folder() -> Result<()> {
+    use std::ffi::c_void;
+    use std::ptr::null;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+    // The G key, with Command and Shift held.
+    const G: u16 = 5;
+    const COMMAND_SHIFT: u64 = 0x0010_0000 | 0x0002_0000;
+    for down in [true, false] {
+        unsafe {
+            let e = CGEventCreateKeyboardEvent(null(), G, down);
+            anyhow::ensure!(!e.is_null(), "CGEventCreateKeyboardEvent failed");
+            CGEventSetFlags(e, COMMAND_SHIFT);
+            CGEventPost(0, e);
+            CFRelease(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn go_to_folder() -> Result<()> {
+    anyhow::bail!("only a Mac's folder panel has a Go to Folder")
 }
 
 #[cfg(windows)]
