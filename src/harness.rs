@@ -194,7 +194,8 @@ pub const ALL: &[Harness] = &[
         bin: "pi",
         stores: &[".pi/agent/sessions"],
         state: &[".pi"],
-        first_run: &[(&["Trust project folder?", "→ Trust"], &[ENTER])],
+        // 1.9 opens on an ad for a paid add-on first.
+        first_run: &[(&["Trust project folder?", "→ Trust"], &[ENTER]), (&["enter to sign up", "escape to return"], &[ESC])],
         // The footer under its prompt box, with the context used of the model's 128k.
         ready: &["/128k"],
         during: &[],
