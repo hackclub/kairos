@@ -670,12 +670,10 @@ fn claude_policy_off() {
 fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path) -> Result<()> {
     // The keys go in blind, so what each one landed on is kept.
     screenshot(&run.join("start0.png"));
-    peek(run, "start0");
     person.tab()?;
     person.enter()?;
     sleep(Duration::from_secs(5));
     screenshot(&run.join("start1.png"));
-    peek(run, "start1");
     if OS == "macos" {
         // A Mac app takes links from the system, not from a second copy of itself.
         let bundle = exe.ancestors().nth(3).context("the app is in no bundle")?;
@@ -696,23 +694,14 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
     }
     sleep(Duration::from_secs(6));
     screenshot(&run.join("start2.png"));
-    peek(run, "start2");
     person.tab()?;
     person.enter()?;
     sleep(Duration::from_secs(3));
     screenshot(&run.join("start3.png"));
-    peek(run, "start3");
     Ok(())
 }
 
-/// What a fallback needs to put a project in an app that did not take it from its command line.
-struct Help<'a> {
-    person: &'a Person,
-    exe: &'a Path,
-    home: &'a Path,
-    folder: &'a Path,
-}
-
+/// What the screen reader names on the page, one line each, kept in the run folder.
 fn ax_lines(page: &mut Page, to: &Path) {
     if let Ok(ax) = page.ax() {
         let lines: Vec<String> = ax.iter().map(|(r, n, _)| format!("{r}: {}", n.chars().take(120).collect::<String>())).collect();
@@ -720,102 +709,49 @@ fn ax_lines(page: &mut Page, to: &Path) {
     }
 }
 
-/// What the Codex app's sidebar can do when it lists no project: a second copy of the app hands the folder to the
-/// first (the way a link does), then the sidebar's own "Add new project" with the system's folder panel, where "/" opens
-/// the field for a path.
-fn codex_add_project(page: &mut Page, run: &Path, project: &str, help: &Help) -> Result<String> {
-    let new = format!("Start new chat in {project}");
-    let mut log = String::new();
-    let listed = |page: &mut Page| -> Result<bool> { Ok(page.ax()?.iter().any(|(r, n, _)| r == "button" && *n == new)) };
-    let wait = |page: &mut Page, secs: u64| -> Result<bool> {
+/// A person adds a project to the Codex app's empty list from the sidebar: a dialog asks for a name and a folder on this
+/// computer, which the system's folder panel picks (there "/" opens the field for a path).
+fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<String> {
+    let has = |page: &mut Page, role: &str, name: &str| -> Result<bool> { Ok(page.ax()?.iter().any(|(r, n, _)| r == role && n == name)) };
+    let wait = |page: &mut Page, role: &str, name: &str, secs: u64| -> Result<bool> {
         let until = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < until {
-            if listed(&mut *page)? {
+            if has(&mut *page, role, name)? {
                 return Ok(true);
             }
             sleep(Duration::from_millis(500));
         }
         Ok(false)
     };
-    // What the message box's own project picker offers.
-    if page.ax_click(&["button"], "Choose project")? {
-        sleep(Duration::from_secs(2));
-        ax_lines(page, &run.join("ax-choose.txt"));
-        page.key("Escape")?;
+    let mut log = String::new();
+    let opened = page.ax_click(&["button"], "Add new project")? && wait(page, "textbox", "Project name", 10)?;
+    log += &format!("Add new project opened the dialog: {opened}\n");
+    if opened {
+        page.ax_click(&["textbox"], "Project name")?;
+        page.type_text(project)?;
         sleep(Duration::from_secs(1));
-    }
-    let log_file = OpenOptions::new().create(true).append(true).open(run.join("app.log"))?;
-    let mut again = Command::new(help.exe);
-    again.arg("--open-project").arg(help.folder).env("HOME", help.home).env("USERPROFILE", help.home);
-    again.stdin(Stdio::null()).stdout(log_file.try_clone()?).stderr(log_file);
-    for k in STRAY_ENV {
-        again.env_remove(k);
-    }
-    if OS == "macos" {
-        again.arg("--use-mock-keychain");
-    }
-    let spawned = again.spawn().is_ok();
-    let found = wait(page, 20)?;
-    log += &format!("second copy with --open-project: started {spawned}, project listed {found}\n");
-    if found {
-        return Ok(log);
-    }
-    let clicked = page.ax_click(&["button"], "Add new project")?;
-    sleep(Duration::from_secs(4));
-    if let Some(list) = std::env::var_os("WINDOWS") {
-        if let Ok(o) = Command::new(list).output() {
-            let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+        let add = page.ax_click(&["button"], "Add")?;
+        sleep(Duration::from_secs(4));
+        if let Some(list) = std::env::var_os("WINDOWS") {
+            if let Ok(o) = Command::new(list).output() {
+                let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+            }
         }
-    }
-    if clicked {
-        help.person.type_text("/")?;
+        person.type_text("/")?;
         sleep(Duration::from_secs(2));
-        help.person.type_text(&help.folder.to_string_lossy())?;
+        person.type_text(&folder.to_string_lossy())?;
         sleep(Duration::from_secs(1));
-        help.person.enter()?;
+        person.enter()?;
         sleep(Duration::from_secs(2));
-        help.person.enter()?;
+        person.enter()?;
+        sleep(Duration::from_secs(3));
+        ax_lines(page, &run.join("ax-folder.txt"));
+        let create = page.ax_click(&["button"], "Create project")?;
+        log += &format!("Add clicked {add}, Create project clicked {create}\n");
+        sleep(Duration::from_secs(3));
     }
-    let found = wait(page, 20)?;
-    log += &format!("Add new project: clicked {clicked}, project listed {found}\n");
     ax_lines(page, &run.join("ax-after-add.txt"));
     Ok(log)
-}
-
-/// Where a string is in an app's code, for an app that stopped doing what it did: some context of the first few hits.
-fn asar_dig(exe: &Path, needle: &str, to: &Path) {
-    let Some(asar) = exe.parent().and_then(Path::parent).map(|c| c.join("Resources").join("app.asar")) else { return };
-    let Ok(bytes) = fs::read(&asar) else { return };
-    let (n, mut out, mut from) = (needle.as_bytes(), String::new(), 0);
-    for _ in 0..8 {
-        let Some(at) = bytes[from..].windows(n.len()).position(|w| w == n).map(|i| i + from) else { break };
-        let (a, b) = (at.saturating_sub(300), (at + 500).min(bytes.len()));
-        out += &format!("--- {at}\n{}\n", String::from_utf8_lossy(&bytes[a..b]));
-        from = at + n.len();
-    }
-    let _ = fs::write(to, out);
-}
-
-/// What the app's page shows, when it takes a debugging port: its text, what a screen reader names and a screenshot.
-fn peek(run: &Path, tag: &str) {
-    if let Ok(o) = Command::new("curl").args(["-fsS", "-m", "5", &format!("http://127.0.0.1:{PORT}/json")]).output() {
-        let _ = fs::write(run.join(format!("peek-{tag}-targets.json")), o.stdout);
-    }
-    let Ok(mut page) = Page::open(PORT, Duration::from_secs(3)) else {
-        let _ = fs::write(run.join(format!("peek-{tag}.txt")), "no page on the debugging port");
-        return;
-    };
-    let mut out = page.text().unwrap_or_default();
-    if let Ok(ax) = page.ax() {
-        out += "\n--- ax\n";
-        for (r, n, _) in ax {
-            out += &format!("{r}: {}\n", n.chars().take(120).collect::<String>());
-        }
-    }
-    let _ = fs::write(run.join(format!("peek-{tag}.txt")), out);
-    if let Ok(shot) = page.call("Page.captureScreenshot", json!({ "format": "png" })) {
-        let _ = fs::write(run.join(format!("peek-{tag}.b64")), shot["data"].as_str().unwrap_or_default());
-    }
 }
 
 /// The whole screen, where the system lets the lab take it (not on Windows, and macOS needs screen recording allowed).
@@ -829,7 +765,7 @@ fn screenshot(to: &Path) {
 
 /// The Codex app's first run: what kind of work and a setup to skip. `--open-project` lists the project, and a new chat
 /// starts in it from its button there. Each screen it shows and what the lab clicked there are kept in the run folder.
-fn codex_start(page: &mut Page, run: &Path, project: &str, help: &Help) -> Result<()> {
+fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<()> {
     sleep(Duration::from_secs(30));
     let mut log = String::new();
     for step in 0..10 {
@@ -866,10 +802,9 @@ fn codex_start(page: &mut Page, run: &Path, project: &str, help: &Help) -> Resul
             let new = format!("Start new chat in {project}");
             if !page.ax_click(&["button"], &new)? {
                 // 26.1209 on macOS opens on an empty project list whatever --open-project said.
-                log += &codex_add_project(page, run, project, help)?;
+                log += &codex_add_project(page, run, project, person, folder)?;
                 fs::write(run.join("steps.txt"), &log)?;
                 if !page.ax_click(&["button"], &new)? {
-                    asar_dig(help.exe, "open-project", &run.join("asar.txt"));
                     bail!("the Codex app lists no {project}:\n{log}");
                 }
             }
@@ -1274,7 +1209,7 @@ fn drive(page: &mut Page, composer: &str, scenario: &Scenario, turns: &mut Turns
 }
 
 /// The app is in front once Kairos says so, and after `start` the project the link opened has its message box in focus.
-fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce() -> Result<()>, look: impl Fn(&str)) -> Result<()> {
+fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce() -> Result<()>) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(90);
     while !crate::events(kd)?.iter().any(|e| e["kind"] == "focus" && e["class"] == "agent_app") {
         if Instant::now() > until {
@@ -1289,15 +1224,7 @@ fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce
         let send = |prompt: &str| -> Result<()> {
             person.type_text(prompt)?;
             sleep(Duration::from_millis(400));
-            if i == 0 {
-                look("typed");
-            }
-            person.enter()?;
-            if i == 0 {
-                sleep(Duration::from_secs(3));
-                look("sent");
-            }
-            Ok(())
+            person.enter()
         };
         turns.take(i, turn, send, String::new)?;
     }
@@ -1419,9 +1346,6 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         Drive::Panel | Drive::Chat => cmd.arg(format!("--remote-debugging-port={PORT}")).args(["--disable-workspace-trust", "--password-store=basic"]).arg(&p.project),
         Drive::Keys(link) => cmd.arg(link(&p.project)),
     };
-    if app.id == "claude-desktop" && OS == "macos" {
-        cmd.arg(format!("--remote-debugging-port={PORT}"));
-    }
     if app.id == "antigravity-ide" {
         antigravity_setup(&p.home, &cli)?;
         if OS == "macos" {
@@ -1493,12 +1417,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     };
     let mut turns = Turns { model: &model, person: &person, restart: &mut restart };
     let start = |page: &mut Page| match app.source {
-        Source::Codex => codex_start(
-            page,
-            &p.run,
-            &p.project.file_name().unwrap_or_default().to_string_lossy(),
-            &Help { person: &person, exe: &exe, home: &p.home, folder: &p.project },
-        ),
+        Source::Codex => codex_start(page, &p.run, &p.project.file_name().unwrap_or_default().to_string_lossy(), &person, &p.project),
         _ => t3_start(page, &p.project, app.pick.as_ref()),
     };
     let drove = match app.drive {
@@ -1524,14 +1443,21 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             r
         }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
-            "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
+            "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run).map(|()| {
+                // 19.9903.1 on a Mac takes its time to start the session, and keys typed before its message box is
+                // up are lost: Claude Code's first request is the sign.
+                let until = Instant::now() + Duration::from_secs(60);
+                while OS == "macos" && model.requests().is_empty() && Instant::now() < until {
+                    sleep(Duration::from_millis(500));
+                }
+                if OS == "macos" {
+                    sleep(Duration::from_secs(8));
+                }
+            }),
             "opencode-desktop" => opencode_tab(&p.kd, &person),
             _ => Ok(()),
-        }, |tag| if app.id == "claude-desktop" { peek(&p.run, tag) }),
+        }),
     };
-    if drove.is_err() && app.id == "claude-desktop" {
-        peek(&p.run, "end");
-    }
     // Readers look every 3 s and saves are batched for 2 s.
     sleep(Duration::from_secs(8));
     if drove.is_ok() && args.window {
