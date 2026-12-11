@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::claude_history::History;
-use super::t3code::T3Code;
+use super::t3code::{woke_thread, T3Code};
 use super::{string_words, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind, Permissions};
 use crate::parse::{timestamp, unwrap_pastes, user_line, UserLine};
@@ -129,6 +129,7 @@ impl Turn {
         json!({
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
+            "t3_prompt": self.t3_prompt,
         })
     }
 
@@ -144,6 +145,7 @@ impl Turn {
             files: v.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
             model: v.get("model").and_then(Value::as_str).map(str::to_string),
             error_at: v.get("error_at").and_then(Value::as_f64),
+            t3_prompt: v.get("t3_prompt").and_then(Value::as_f64),
             ..Turn::new(path)
         }
     }
@@ -329,9 +331,12 @@ fn sdk_prompt<'a>(turn: &Turn, e: &'a Value) -> Option<(&'a str, f64)> {
 
 // Whether T3 Code's store says a person typed the prompt T3 Code handed to Claude Code on this line. `None` off T3 Code or
 // when the store doesn't show it.
-fn t3_typed(turn: &mut Turn, e: &Value, ts: f64, t3: &mut T3Code) -> Option<bool> {
+fn t3_typed(turn: &mut Turn, e: &Value, text: &str, ts: f64, t3: &mut T3Code) -> Option<bool> {
     if e.get("entrypoint").and_then(Value::as_str) != Some("t3-code") {
         return None;
+    }
+    if woke_thread(text) {
+        return Some(false);
     }
     let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default();
     let before = turn.t3_prompt.replace(ts);
@@ -482,7 +487,7 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
             if sdk(e) && !typed {
                 return;
             }
-            if t3_typed(turn, e, ts, t3) == Some(false) {
+            if t3_typed(turn, e, &text, ts, t3) == Some(false) {
                 return;
             }
             let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -505,7 +510,7 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
     }
     if ty == "attachment" {
         if let Some((text, human)) = queued_prompt(e) {
-            let store = t3_typed(turn, e, ts, t3);
+            let store = t3_typed(turn, e, &text, ts, t3);
             if store == Some(false) || (!human && store != Some(true)) {
                 turn.errored = false;
                 return;
@@ -1113,6 +1118,32 @@ mod tests {
         assert!(run(&[P, &cli]).iter().filter(|f| f.kind.name() == "prompt").count() == 1, "another session's message is not a prompt");
         let human = q.replace(r#""rowSource":"local""#, r#""origin":{"kind":"human"}"#);
         assert_eq!(words(&run(&[&human])), [5], "an image prompt counts its text");
+
+        let wake = q.replace(r#"also update the docs please"#, "Delegated task node:delegate-1 finished, here is what it found");
+        let feed_all = |name: &str, msgs: &[(u32, &str, &str)], lines: &[String], restart_after: Option<usize>| {
+            let mut s = super::super::t3code::tests::store(name);
+            s.thread("p1", "s1");
+            for (at, by, via) in msgs {
+                s.message("p1", *at, by, via, "");
+            }
+            let mut t3 = T3Code::new(vec![s.path.clone()]);
+            let (mut t, mut out) = (Turn::default(), Vec::new());
+            for (i, l) in lines.iter().enumerate() {
+                feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
+                if restart_after == Some(i) {
+                    t = Turn::load(Path::new("/x/s1.jsonl"), &t.save());
+                }
+            }
+            words(&out)
+        };
+        let typed = [(10, "user", "web"), (30, "user", "web")];
+        let lines = [at(P, 11), at(&wake, 31), at(&q, 33)];
+        assert_eq!(feed_all("claude-queued-wake", &typed, &lines, None), [7, 5], "T3 Code's wake-up isn't the typed message waiting behind it");
+        assert_eq!(feed_all("claude-queued-wake-restart", &typed[..1], &[at(P, 11), at(&wake, 31)], Some(0)), [7], "nor the prompt before a restart");
+        let agent_between = [(10, "user", "web"), (20, "agent", "mcp"), (30, "user", "web")];
+        for restart in [None, Some(0)] {
+            assert_eq!(feed_all("claude-queued-restart", &agent_between, &[at(P, 11), at(&q, 31)], restart), [7], "restart {restart:?}");
+        }
     }
 
     #[test]
