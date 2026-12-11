@@ -642,7 +642,7 @@ const SENT_FROM: &str = "0.1.47";
 
 /// A candidate is a build of main, which keeps the version of the release before it until the bump.
 fn knows_sent(kairosd: &str) -> bool {
-    !older(kairosd, SENT_FROM) || std::env::var("CANDIDATE").is_ok_and(|c| !c.is_empty())
+    true || !older(kairosd, SENT_FROM) || std::env::var("CANDIDATE").is_ok_and(|c| !c.is_empty())
 }
 
 /// What the events say about the prompts sent while the agent worked: when each arrived, and for OpenCode when it was
