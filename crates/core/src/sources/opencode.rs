@@ -464,6 +464,9 @@ fn tool_work(asked: f64, ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, sta
     let input = &state["input"];
     let meta = &state["metadata"];
     if tool == "question" {
+        if asked <= 0.0 {
+            return;
+        }
         let (shown_words, answer_words) = (string_words(&input["questions"], usize::MAX), string_words(&meta["answers"], usize::MAX));
         let kind = Kind::Answered { session: sid.to_string(), asked, why: Ask::Question, shown_words, answer_words };
         out.push(Found { ts, cwd: cwd.map(Path::to_path_buf), kind });
@@ -1296,6 +1299,10 @@ mod tests {
         question_flow(Db::new("legacy-question", false));
         question_flow(Db::new("v2-question", true));
         question_flow(Db::rows("rows-question"));
+        let state = json!({ "input": { "questions": [{ "question": "which one?" }] }, "metadata": { "answers": [["a"]] } });
+        let mut out = Vec::new();
+        tool_work(0.0, 2_040.0, None, "s1", "question", &state, &mut out);
+        assert!(out.is_empty(), "a question with no start time is left out");
     }
 
     // Rows opencode 2.4.1 wrote for one prompt (write, edit, write over a file, commit), shortened.
