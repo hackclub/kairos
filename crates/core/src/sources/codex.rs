@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -58,6 +58,10 @@ struct Turn {
     texts: HashMap<String, Vec<PathBuf>>,
     // `exec` scripts' shell commands that may commit, until their output arrives.
     execs: HashMap<String, (String, Option<String>)>,
+    // A forked subagent's rollout starts with its own session_meta, then copies the parent's history (the parent's
+    // session_meta too) up to `subagent_history_start_ordinal`. Lines of that copy still to come, when read from the start.
+    meta_id: Option<String>,
+    copied: usize,
 }
 
 // Patches and shell commands whose results the rollout logged, once each even if two event
@@ -107,6 +111,11 @@ impl Turn {
     }
 
     fn meta(&mut self, p: &Value) {
+        let id = p.get("id").or_else(|| p.get("session_id")).and_then(Value::as_str);
+        if self.meta_id.as_deref().is_some_and(|first| id != Some(first)) {
+            return;
+        }
+        self.meta_id = self.meta_id.take().or(id.map(str::to_string));
         let source = p.get("source");
         self.known = true;
         // An object source is a subagent or Codex's own work, except ChatGPT's and Atlas's front ends, which Codex counts
@@ -114,7 +123,7 @@ impl Turn {
         let front_end = |s: &Value| matches!(s.get("custom").and_then(Value::as_str), Some("chatgpt" | "atlas"));
         self.skip = p.get("thread_source").and_then(Value::as_str).is_some_and(|s| s != "user")
             || source.is_some_and(|s| (s.is_object() && !front_end(s)) || s.as_str() == Some("exec"));
-        if let Some(id) = p.get("id").or_else(|| p.get("session_id")).and_then(Value::as_str) {
+        if let Some(id) = id {
             self.session = id.to_string();
         }
         if let Some(c) = p.get("cwd").and_then(Value::as_str).and_then(folder) {
@@ -562,12 +571,22 @@ impl Source for Codex {
         let (turns, read) = (&mut self.turns, &mut self.read);
         // A rollout read from its start still sets up its turn from the lines already read, but reports only what's newer.
         let mut cuts: HashMap<PathBuf, Option<f64>> = HashMap::new();
+        let mut started: HashSet<PathBuf> = HashSet::new();
         self.tail.poll_lines(|path, line, from_start| {
+            let first = from_start && started.insert(path.to_path_buf());
+            let t = turns.entry(path.to_path_buf()).or_default();
+            if t.copied > 0 {
+                t.copied -= 1;
+                return;
+            }
             let Ok(e) = serde_json::from_str::<Value>(line) else { return };
             let Some(ts) = timestamp(&e) else { return };
-            let t = turns.entry(path.to_path_buf()).or_default();
             if !t.known {
                 t.head(path);
+            }
+            if first && e.get("type").and_then(Value::as_str) == Some("session_meta") {
+                let at = e.pointer("/payload/subagent_history_start_ordinal").and_then(Value::as_u64).unwrap_or(0);
+                t.copied = (at as usize).saturating_sub(1);
             }
             let cut = if from_start {
                 *cuts.entry(path.to_path_buf()).or_insert_with(|| Some(read.get(&t.session).copied().unwrap_or(floor)))
@@ -1165,6 +1184,44 @@ mod tests {
         assert_eq!(names(&out), ["agent_edit", "agent_edit", "agent_edit"]);
         let exec = META.replace(r#""source":"cli""#, r#""source":"exec""#);
         assert_eq!(edits(&run(&[&exec, START, CTX, USER, TOOL, &done, DONE])).len(), 3);
+    }
+
+    // What Codex 0.169 writes for a subagent forked from a thread: its own session_meta, then the parent's history copied
+    // in at the fork time (the parent's session_meta first), then its own lines from subagent_history_start_ordinal.
+    #[test]
+    fn a_forked_subagent_counts_for_its_own_work_and_not_the_history_it_copied() {
+        let dir = rollouts("fork");
+        let mut src = Codex::new(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        let at = |l: &str, t: &str| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            l.replacen(v["timestamp"].as_str().unwrap(), t, 1)
+        };
+        let fork = r#"{"timestamp":"2026-11-19T10:02:00Z","type":"session_meta","payload":{"id":"f1","session_id":"s1","forked_from_id":"s1","cwd":"/w/p","source":{"subagent":{"thread_spawn":{"parent_thread_id":"s1","depth":1}}},"thread_source":"subagent","cli_version":"0.169.0","subagent_history_start_ordinal":6}}"#;
+        let copied = item(&format!(r#"{{"id":"fc1","type":"FileChange","status":"completed",{CHANGES}}}"#));
+        let own = item(r#"{"id":"fc2","type":"FileChange","status":"completed","changes":{"/w/p/b.rs":{"type":"add","content":"x\ny\n"}}}"#);
+        let lines = [
+            fork.to_string(),
+            at(META, "2026-11-19T10:02:00Z"),
+            at(START, "2026-11-19T10:02:00Z"),
+            at(CTX, "2026-11-19T10:02:00Z"),
+            at(USER, "2026-11-19T10:02:00Z"),
+            at(&copied, "2026-11-19T10:02:00Z"),
+            at(START, "2026-11-19T10:02:01Z"),
+            at(CTX, "2026-11-19T10:02:01Z"),
+            at(TOOL, "2026-11-19T10:02:05Z"),
+            at(&own, "2026-11-19T10:02:06Z"),
+            at(FINAL, "2026-11-19T10:02:30Z"),
+            at(DONE, "2026-11-19T10:02:31Z"),
+        ];
+        let f = dir.join("sessions/2026/11/19/rollout-2026-11-19T10-02-00-f1.jsonl");
+        std::fs::write(&f, lines[..4].iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let mut out = src.poll();
+        std::fs::write(&f, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        out.extend(src.poll());
+        assert_eq!(names(&out), ["agent_edit"], "{out:?}");
+        assert_eq!(edits(&out), [("/w/p/b.rs".to_string(), 2, 0)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const ASK: &str = r#"{"timestamp":"2026-11-19T10:00:10Z","type":"response_item","payload":{"type":"function_call","name":"request_user_input","arguments":"{\"questions\":[{\"header\":\"Scope\",\"id\":\"scope\",\"question\":\"Which parser should I fix first?\",\"options\":[{\"label\":\"Lexer\",\"description\":\"Fix the lexer\"}]}]}","call_id":"c1"}}"#;
