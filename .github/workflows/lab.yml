@@ -17,8 +17,8 @@ env:
   CANDIDATE: ""
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all.
-  ONLY: '^codex-app latest'
-  SYSTEMS: 'macos'
+  ONLY: ''
+  SYSTEMS: ''
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), or ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39).
   VERSIONS: versions.txt
