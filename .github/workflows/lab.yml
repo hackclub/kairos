@@ -14,10 +14,10 @@ env:
   # Empty means the version kairos.hackclub.com serves, the one people run.
   KAIROS: ""
   # A ci run on main, to try its kairosd before it becomes a release.
-  CANDIDATE: ""
+  CANDIDATE: "48707276084"
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all.
-  ONLY: '^(claude-code latest|codex latest|opencode 2.x) subagent'
+  ONLY: '^codex latest subagent'
   SYSTEMS: ''
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), or ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39).
