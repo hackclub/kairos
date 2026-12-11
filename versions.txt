@@ -48,4 +48,3 @@ claude-code latest vscode-plain
 claude-code latest sdk
 opencode 2.x queued
 claude-code latest queued
-codex latest queued
