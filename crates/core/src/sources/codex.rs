@@ -46,6 +46,10 @@ struct Turn {
     // for automations, reviews and reconnects, which say so).
     desktop: bool,
     composer: bool,
+    // Inside a task (task_started to task_complete), and whether a prompt began it: one typed while it runs is steered
+    // into the same task, so the agent's turn goes on.
+    task: bool,
+    prompted: bool,
     armed: bool,
     open: bool,
     last_ts: f64,
@@ -73,6 +77,7 @@ impl Turn {
             "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "armed": self.armed,
             "last_ts": self.last_ts, "reply_words": self.reply_words, "tools": self.tools,
             "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done,
+            "task": self.task, "prompted": self.prompted,
         })
     }
 
@@ -94,6 +99,8 @@ impl Turn {
         };
         t.files = strings("files").into_iter().map(PathBuf::from).collect();
         t.done = strings("done").into();
+        t.task = v.get("task").and_then(Value::as_bool).unwrap_or(false);
+        t.prompted = v.get("prompted").and_then(Value::as_bool).unwrap_or(false);
         t
     }
 
@@ -176,15 +183,18 @@ impl Turn {
         if INJECTED.iter().any(|p| text.starts_with(p)) || (text.is_empty() && !image) {
             return;
         }
-        let last = self.last_ts;
-        self.close(last.min(ts), out);
         let (words, pasted) = prompt_stats(text);
-        self.armed = true;
-        self.open = true;
+        if !(self.task && self.prompted && self.open) {
+            let last = self.last_ts;
+            self.close(last.min(ts), out);
+            self.armed = true;
+            self.open = true;
+            self.reply_words = 0;
+            self.tools = 0;
+            self.files.clear();
+        }
+        self.prompted = self.task;
         self.last_ts = ts;
-        self.reply_words = 0;
-        self.tools = 0;
-        self.files.clear();
         out.push(Found {
             ts,
             cwd: self.cwd.clone(),
@@ -414,10 +424,14 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
         ("event_msg", "task_started") => {
             let last = t.last_ts;
             t.close(last, out);
+            (t.task, t.prompted) = (true, false);
             let trigger = p.pointer("/turn_attribution/turn_trigger").and_then(Value::as_str);
             t.composer = trigger.map_or(true, |k| matches!(k, "composer" | "composer_queue" | "edit_user_message"));
         }
-        ("event_msg", "task_complete" | "turn_aborted") => t.close(ts, out),
+        ("event_msg", "task_complete" | "turn_aborted") => {
+            t.close(ts, out);
+            (t.task, t.prompted) = (false, false);
+        }
         ("event_msg", "user_message") if !t.items => {
             t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, out);
         }
@@ -726,9 +740,11 @@ mod tests {
         assert_eq!(out[2].ts, out[0].ts + 29.0);
 
         let next = USER.replace("10:00:01", "10:02:00");
-        let out = run(&[META, START, CTX, USER, TOOL, &next]);
+        let out = run(&[META, START, CTX, USER, TOOL, &START.replace("10:00:00", "10:02:00"), &next]);
         assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt"]);
         assert_eq!(out[2].ts, out[1].ts);
+        let out = run(&[META, CTX, USER, TOOL, &next]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt"], "a rollout with no tasks");
     }
 
     #[test]
@@ -1173,6 +1189,24 @@ mod tests {
         assert_eq!(names(&out), ["agent_edit", "agent_edit", "agent_edit"]);
         let exec = META.replace(r#""source":"cli""#, r#""source":"exec""#);
         assert_eq!(edits(&run(&[&exec, START, CTX, USER, TOOL, &done, DONE])).len(), 3);
+    }
+
+    // Codex 0.177 delivers what the person types while a task runs into that task (no task_complete before it) and drops
+    // the reply it was writing, so the agent's turn runs on until the task completes.
+    #[test]
+    fn a_prompt_steered_into_a_running_task_keeps_the_turn_going() {
+        let steer = |text: &str, at: &str| USER.replace("please fix the failing parser test now", text).replace("10:00:01", at);
+        let (second, third) = (steer("also add a docstring please", "10:00:50"), steer("and a test for it too", "10:00:50"));
+        let later = TOOL.replace("10:00:05", "10:00:51");
+        let out = run(&[META, START, CTX, USER, TOOL, EDIT, &second, &third, &later, FINAL, DONE]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "prompt", "prompt", "reply_done"]);
+        let Kind::ReplyDone { reply_words, tools, .. } = out[4].kind else { panic!() };
+        assert_eq!((reply_words, tools), (4, 2));
+        assert_eq!(out[4].ts, ts_of(DONE));
+
+        let next = format!("{}", START.replace("10:00:00", "10:02:00"));
+        let out = run(&[META, START, CTX, USER, TOOL, FINAL, DONE, &next, &steer("now the docs", "10:02:01"), &TOOL.replace("10:00:05", "10:02:05"), &DONE.replace("10:01:01", "10:03:00")]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt", "agent_start", "reply_done"], "a prompt that starts its own task is a new turn");
     }
 
     // What Codex 0.169 writes for a subagent forked from a thread: its own session_meta, then the parent's history copied
