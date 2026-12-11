@@ -926,25 +926,32 @@ fn here() -> Here {
     Here { wsl: false, gnome: false, desktop: true }
 }
 
-/// What to tell the person when kairosd found nothing to watch, or None when it found both a focus and a presence
-/// backend. `seen` is their names from kairosd, or None when it never answered.
-fn tracking_note(seen: Option<(&str, &str)>, here: &Here, site: &str) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum Closing {
+    AllSet,
+    Note(String),
+    /// The GNOME extension's line above already says what to do.
+    Nothing,
+}
+
+/// What install ends with, from the focus and presence backends kairosd reports (None when it never answered).
+fn tracking_note(seen: Option<(&str, &str)>, here: &Here, site: &str) -> Closing {
     use crate::daemon::found;
-    let Some((focus, idle)) = seen else {
-        return Some("Kairos is still starting. Run kairos status in a minute to check.".into());
-    };
+    let still_starting = || Closing::Note("Kairos is still starting. Run kairos status in a minute to check.".into());
+    let Some((focus, idle)) = seen else { return still_starting() };
     if found(focus) && found(idle) {
-        return None;
-    }
-    Some(if here.wsl {
-        format!("Kairos tracks WSL from Windows. Run this in PowerShell: irm {}/install.ps1 | iex", site.trim_end_matches('/'))
+        Closing::AllSet
+    } else if here.wsl {
+        Closing::Note(format!("Kairos tracks WSL from Windows. Run this in PowerShell: irm {}/install.ps1 | iex", site.trim_end_matches('/')))
     } else if here.gnome && !found(focus) {
-        "Log out and back in once to finish setting up Kairos.".into()
+        Closing::Nothing
     } else if !here.desktop {
-        "Install Kairos on the device you work on to track your time.".into()
+        Closing::Note("Install Kairos on the device you work on to track your time.".into())
+    } else if !found(focus) {
+        Closing::Note("Kairos can't see which app you're using on this desktop yet.".into())
     } else {
-        "Kairos is still starting. Run kairos status in a minute to check.".into()
-    })
+        still_starting()
+    }
 }
 
 pub fn refresh_entry(version: &str) -> Result<()> {
@@ -1057,9 +1064,9 @@ pub fn install(args: &[String]) -> Result<()> {
     let _ = kairos_core::wakatime_cli::install(&data);
     let seen = crate::daemon::watching(Duration::from_secs(10));
     match tracking_note(seen.as_ref().map(|(f, i)| (f.as_str(), i.as_str())), &here(), &site) {
-        None if connected => println!("All set, Kairos is tracking in the background."),
-        None => {}
-        Some(note) => println!("{note}"),
+        Closing::AllSet if connected => println!("All set, Kairos is tracking in the background."),
+        Closing::Note(note) => println!("{note}"),
+        _ => {}
     }
     Ok(())
 }
@@ -1186,33 +1193,41 @@ mod tests {
     use super::gen::*;
     use std::path::Path;
 
-    fn tracking(seen: Option<(&str, &str)>, wsl: bool, gnome: bool, desktop: bool) -> Option<String> {
+    fn tracking(seen: Option<(&str, &str)>, wsl: bool, gnome: bool, desktop: bool) -> super::Closing {
         super::tracking_note(seen, &super::Here { wsl, gnome, desktop }, "https://kairos.example/")
+    }
+
+    fn note(c: super::Closing) -> String {
+        match c {
+            super::Closing::Note(n) => n,
+            other => panic!("no note: {other:?}"),
+        }
     }
 
     #[test]
     fn install_is_all_set_only_when_both_backends_were_found() {
-        assert_eq!(tracking(Some(("hyprland", "wayland-idle")), false, false, true), None);
-        assert_eq!(tracking(Some(("GetForegroundWindow", "GetLastInputInfo")), true, true, false), None);
-        assert!(tracking(Some(("none", "none")), false, false, true).is_some());
-        assert!(tracking(Some(("x11", "none")), false, false, true).is_some());
-        assert!(tracking(Some(("", "")), false, false, true).is_some());
+        use super::Closing::AllSet;
+        assert_eq!(tracking(Some(("hyprland", "wayland-idle")), false, false, true), AllSet);
+        assert_eq!(tracking(Some(("GetForegroundWindow", "GetLastInputInfo")), true, true, false), AllSet);
+        assert_ne!(tracking(Some(("none", "none")), false, false, true), AllSet);
+        assert_ne!(tracking(Some(("x11", "none")), false, false, true), AllSet);
+        assert_ne!(tracking(Some(("", "")), false, false, true), AllSet);
     }
 
     #[test]
     fn install_says_what_to_do_when_nothing_can_be_watched() {
         let none = Some(("none", "none"));
         assert_eq!(
-            tracking(none, true, false, false).unwrap(),
+            note(tracking(none, true, false, false)),
             "Kairos tracks WSL from Windows. Run this in PowerShell: irm https://kairos.example/install.ps1 | iex"
         );
-        assert!(tracking(none, false, true, true).unwrap().starts_with("Log out and back in"));
-        assert!(tracking(none, false, false, false).unwrap().contains("device you work on"));
-        assert!(tracking(None, false, false, true).unwrap().contains("still starting"));
-        assert!(tracking(none, false, false, true).unwrap().contains("kairos status"));
+        assert_eq!(tracking(none, false, true, true), super::Closing::Nothing);
+        assert!(note(tracking(none, false, false, false)).contains("device you work on"));
+        assert!(note(tracking(None, false, false, true)).contains("still starting"));
+        assert!(note(tracking(none, false, false, true)).contains("can't see which app"));
         // WSL wins over a desktop the session variables point at, and GNOME only matters when the focus is what is missing.
-        assert!(tracking(none, true, true, true).unwrap().contains("PowerShell"));
-        assert!(!tracking(Some(("gnome", "none")), false, true, true).unwrap().starts_with("Log out"));
+        assert!(note(tracking(none, true, true, true)).contains("PowerShell"));
+        assert!(note(tracking(Some(("gnome", "none")), false, true, true)).contains("still starting"));
     }
 
     #[test]
