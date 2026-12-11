@@ -698,7 +698,132 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
     person.enter()?;
     sleep(Duration::from_secs(3));
     screenshot(&run.join("start3.png"));
+    // Where the keys are about to go: which app is in front and what its windows hold.
+    mac_ax(&run.join("ax-typing.txt"), "Claude");
     Ok(())
+}
+
+/// What the Mac shows besides the app's page: every process with a window, the windows and what a screen reader finds in
+/// them, the system's own dialogs among them. `electron` is an app whose page gets its screen reader switched on first.
+fn mac_ax(to: &Path, electron: &str) {
+    if OS != "macos" {
+        return;
+    }
+    let script = r#"
+tell application "System Events"
+  if "APP" is not "" then
+    try
+      set value of attribute "AXManualAccessibility" of process "APP" to true
+    end try
+    delay 3
+  end if
+  set out to ""
+  repeat with p in (every process)
+    try
+      set pn to name of p
+      set ws to (every window of p)
+      if (count of ws) > 0 then
+        set out to out & "== " & pn & " pid " & (unix id of p) & " frontmost " & (frontmost of p) & linefeed
+        repeat with w in ws
+          try
+            set out to out & "  window: " & (name of w) & linefeed
+          end try
+          if pn is not "Terminal" then
+            set n to 0
+            try
+              repeat with e in (entire contents of w)
+                set n to n + 1
+                if n > 250 then exit repeat
+                set r to ""
+                set t to ""
+                set v to ""
+                try
+                  set r to (role of e) as text
+                end try
+                try
+                  set t to (name of e) as text
+                end try
+                try
+                  set v to (value of e) as text
+                end try
+                set out to out & "    " & r & ": " & t & " | " & v & linefeed
+              end repeat
+            end try
+          end if
+        end repeat
+      end if
+    end try
+  end repeat
+end tell
+return out
+"#
+    .replace("APP", electron);
+    let out = Command::new("perl").args(["-e", "alarm 90; exec @ARGV", "osascript", "-e", &script]).output();
+    let text = match out {
+        Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        Err(e) => e.to_string(),
+    };
+    let _ = fs::write(to, text);
+    if let Ok(o) = Command::new("lsappinfo").arg("front").output() {
+        let _ = fs::write(to.with_extension("front.txt"), o.stdout);
+    }
+}
+
+/// What the page's screen reader names, one line each, kept in the run folder.
+fn ax_lines(page: &mut Page, to: &Path) {
+    if let Ok(ax) = page.ax() {
+        let lines: Vec<String> = ax.iter().map(|(r, n, _)| format!("{r}: {}", n.chars().take(120).collect::<String>())).collect();
+        let _ = fs::write(to, lines.join("\n"));
+    }
+}
+
+/// A person adds a project to the Codex app's empty list: "Choose project" opens a dialog that asks for a name and a folder
+/// on this computer, which the system's folder panel picks (there "/" opens the field for a path).
+fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<String> {
+    let has = |page: &mut Page, role: &str, name: &str| -> Result<bool> { Ok(page.ax()?.iter().any(|(r, n, _)| r == role && n == name)) };
+    let wait = |page: &mut Page, role: &str, name: &str, secs: u64| -> Result<bool> {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            if has(&mut *page, role, name)? {
+                return Ok(true);
+            }
+            sleep(Duration::from_millis(500));
+        }
+        Ok(false)
+    };
+    let mut log = String::new();
+    let clicked = page.ax_click(&["button"], "Choose project")?;
+    let opened = clicked && wait(page, "textbox", "Project name", 10)?;
+    log += &format!("Choose project clicked {clicked}, the dialog is open: {opened}\n");
+    if !opened || OS != "macos" {
+        return Ok(log);
+    }
+    page.ax_click(&["textbox"], "Project name")?;
+    page.type_text(project)?;
+    sleep(Duration::from_secs(1));
+    ax_lines(page, &run.join("ax-dialog.txt"));
+    let add = page.ax_click(&["button"], "Add")?;
+    sleep(Duration::from_secs(4));
+    if let Some(list) = std::env::var_os("WINDOWS") {
+        if let Ok(o) = Command::new(list).output() {
+            let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+        }
+    }
+    mac_ax(&run.join("ax-panel.txt"), "");
+    person.type_text("/")?;
+    sleep(Duration::from_secs(2));
+    person.type_text(&folder.to_string_lossy().trim_start_matches('/'))?;
+    sleep(Duration::from_secs(1));
+    person.enter()?;
+    sleep(Duration::from_secs(2));
+    person.enter()?;
+    sleep(Duration::from_secs(3));
+    ax_lines(page, &run.join("ax-folder.txt"));
+    let create = page.ax_click(&["button"], "Create project")?;
+    log += &format!("Add clicked {add}, Create project clicked {create}\n");
+    sleep(Duration::from_secs(3));
+    ax_lines(page, &run.join("ax-after-add.txt"));
+    Ok(log)
 }
 
 /// The whole screen, where the system lets the lab take it (not on Windows, and macOS needs screen recording allowed).
@@ -712,7 +837,7 @@ fn screenshot(to: &Path) {
 
 /// The Codex app's first run: what kind of work and a setup to skip. `--open-project` lists the project, and a new chat
 /// starts in it from its button there. Each screen it shows and what the lab clicked there are kept in the run folder.
-fn codex_start(page: &mut Page, run: &Path, project: &str) -> Result<()> {
+fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<()> {
     sleep(Duration::from_secs(30));
     let mut log = String::new();
     for step in 0..10 {
@@ -748,7 +873,12 @@ fn codex_start(page: &mut Page, run: &Path, project: &str) -> Result<()> {
             }
             let new = format!("Start new chat in {project}");
             if !page.ax_click(&["button"], &new)? {
-                bail!("the Codex app lists no {project}:\n{log}");
+                // 26.1209 on macOS opens on an empty project list whatever --open-project said.
+                log += &codex_add_project(page, run, project, person, folder)?;
+                fs::write(run.join("steps.txt"), &log)?;
+                if !page.ax_click(&["button"], &new)? {
+                    bail!("the Codex app lists no {project}:\n{log}");
+                }
             }
             sleep(Duration::from_secs(3));
             let unset = |page: &mut Page| -> Result<bool> { Ok(page.ax()?.iter().any(|(r, n, _)| r == "button" && n == "Choose project")) };
@@ -1359,7 +1489,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     };
     let mut turns = Turns { model: &model, person: &person, restart: &mut restart };
     let start = |page: &mut Page| match app.source {
-        Source::Codex => codex_start(page, &p.run, &p.project.file_name().unwrap_or_default().to_string_lossy()),
+        Source::Codex => codex_start(page, &p.run, &p.project.file_name().unwrap_or_default().to_string_lossy(), &person, &p.project),
         _ => t3_start(page, &p.project, app.pick.as_ref()),
     };
     let drove = match app.drive {
@@ -1408,6 +1538,24 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         if OS == "macos" {
             // Where the app's main process waits.
             let _ = Command::new("sample").arg(child.id().to_string()).arg("3").arg("-file").arg(p.run.join("sample.txt")).output();
+            let electron = match app.id {
+                "claude-desktop" => "Claude",
+                "codex-app" => "ChatGPT",
+                _ => "",
+            };
+            mac_ax(&p.run.join("ax-end.txt"), electron);
+            if let Ok(o) = Command::new("lsappinfo").arg("list").output() {
+                let _ = fs::write(p.run.join("lsappinfo.txt"), o.stdout);
+            }
+            let own = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let files = format!(
+                "find '{}' -maxdepth 5 | head -300; echo ---; find '{}/Library/Application Support' -maxdepth 4 -not -path '*/Cache*' | head -300",
+                p.home.display(),
+                own.display()
+            );
+            if let Ok(o) = Command::new("sh").args(["-c", &files]).output() {
+                let _ = fs::write(p.run.join("files.txt"), o.stdout);
+            }
             // The windows on screen, a dialog of the system's among them (the CI step builds the lister).
             if let Some(list) = std::env::var_os("WINDOWS") {
                 if let Ok(o) = Command::new(list).output() {
