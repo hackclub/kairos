@@ -327,15 +327,15 @@ fn sdk_prompt<'a>(turn: &Turn, e: &'a Value) -> Option<(&'a str, f64)> {
     Some((e.get("sessionId").and_then(Value::as_str).unwrap_or_default(), timestamp(e)?))
 }
 
-// A prompt T3 Code handed to Claude Code that its own store says nobody typed in the app. What the store does not show
-// stays a prompt.
-fn sent_by_t3(turn: &mut Turn, e: &Value, ts: f64, t3: &mut T3Code) -> bool {
+// Whether T3 Code's store says a person typed the prompt T3 Code handed to Claude Code on this line. `None` off T3 Code or
+// when the store doesn't show it.
+fn t3_typed(turn: &mut Turn, e: &Value, ts: f64, t3: &mut T3Code) -> Option<bool> {
     if e.get("entrypoint").and_then(Value::as_str) != Some("t3-code") {
-        return false;
+        return None;
     }
     let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default();
     let before = turn.t3_prompt.replace(ts);
-    t3.typed(session, before, ts) == Some(false)
+    t3.typed(session, before, ts)
 }
 
 // Edit tools (and shell commands, as `bashEditDiff`) put the patch in `toolUseResult`; a commit is a Bash call whose own output printed the sha.
@@ -482,7 +482,7 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
             if sdk(e) && !typed {
                 return;
             }
-            if sent_by_t3(turn, e, ts, t3) {
+            if t3_typed(turn, e, ts, t3) == Some(false) {
                 return;
             }
             let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -504,12 +504,13 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         UserLine::Other => {}
     }
     if ty == "attachment" {
-        if let Some(text) = queued_prompt(e) {
-            if sent_by_t3(turn, e, ts, t3) {
+        if let Some((text, human)) = queued_prompt(e) {
+            let store = t3_typed(turn, e, ts, t3);
+            if store == Some(false) || (!human && store != Some(true)) {
                 turn.errored = false;
                 return;
             }
-            let text = unwrap_pastes(text);
+            let text = unwrap_pastes(&text);
             let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
             let (words, pasted) = prompt_stats(&text);
             let shape = Some(prompt_shape(&text));
@@ -621,12 +622,30 @@ fn typed_in_desktop(e: &Value, origin: &str) -> Option<App> {
     (desktop && e.pointer(origin).and_then(Value::as_str) == Some("human")).then_some(App::ClaudeDesktop)
 }
 
-fn queued_prompt(e: &Value) -> Option<&str> {
+// A prompt sent while the agent worked, and whether its line says a person typed it. T3 Code's carry no origin, so only
+// its store can say. With an image the prompt is a list of blocks.
+fn queued_prompt(e: &Value) -> Option<(String, bool)> {
     let a = e.get("attachment")?;
-    let human = a.get("type").and_then(Value::as_str) == Some("queued_command")
-        && a.get("commandMode").and_then(Value::as_str) == Some("prompt")
-        && a.pointer("/origin/kind").and_then(Value::as_str) == Some("human");
-    human.then(|| a.get("prompt").and_then(Value::as_str)).flatten()
+    if a.get("type").and_then(Value::as_str) != Some("queued_command") || a.get("commandMode").and_then(Value::as_str) != Some("prompt") {
+        return None;
+    }
+    let human = match a.pointer("/origin/kind").and_then(Value::as_str) {
+        Some("human") => true,
+        Some(_) => return None,
+        None if e.get("entrypoint").and_then(Value::as_str) == Some("t3-code") => false,
+        None => return None,
+    };
+    let text = match a.get("prompt")? {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    Some((text, human))
 }
 
 impl Source for Claude {
@@ -813,6 +832,10 @@ mod tests {
         assert_eq!(get(&line(&format!("{opened},{typed},{selected}"))), plain);
         let browser = r#"{"type":"text","text":"<browser_instruction>Use the browser tools to check the page the user has open.</browser_instruction>"}"#;
         assert_eq!(get(&line(&format!("{browser},{typed}"))), plain);
+        let t3 = r#"{"type":"text","text":"please fix the failing parser test now\n\n<t3_context version=\"1\">\n<context kind=\"terminal\">the last lines of the terminal the person attached</context>\n</t3_context>"}"#;
+        assert_eq!(get(&line(t3)).0, 7, "T3 Code's context block");
+        let lookalike = r#"{"type":"text","text":"please fix the <t3_contextual> parser test now"}"#;
+        assert_eq!(get(&line(lookalike)).0, 7, "only the tag itself");
     }
 
     #[test]
@@ -1059,6 +1082,37 @@ mod tests {
         let (mut t, mut out) = (Turn::default(), Vec::new());
         feed(&mut t, &serde_json::from_str(&lines[0]).unwrap(), false, &mut t3, &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_prompt_t3_code_queued_has_no_origin_and_counts_when_its_store_shows_it_typed() {
+        let at = |l: &str, s: u32| l.replace("2026-11-19T10:00", "2026-11-07T05:00").replace(r#""type":"#, r#""entrypoint":"t3-code","type":"#).replace(":00Z", &format!(":{s:02}Z"));
+        let q = r#"{"type":"attachment","sessionId":"s1","timestamp":"2026-11-19T10:00:00Z","attachment":{"type":"queued_command","prompt":[{"type":"text","text":"also update the docs please"},{"type":"image","source":{"type":"base64","data":"AAAA"}}],"source_uuid":"u1","delivery_id":"d1","commandMode":"prompt","rowSource":"local"}}"#;
+        let lines = [at(P, 11), at(&q, 31)];
+        let words = |out: &[Found]| -> Vec<usize> {
+            out.iter().filter_map(|f| if let Kind::Prompt { words, .. } = f.kind { Some(words) } else { None }).collect()
+        };
+        for (second, want) in [("user", vec![7, 5]), ("agent", vec![7])] {
+            let mut s = super::super::t3code::tests::store(&format!("claude-queued-{second}"));
+            s.thread("p1", "s1");
+            s.message("p1", 10, "user", "web", "");
+            s.message("p1", 30, second, if second == "user" { "web" } else { "mcp" }, "");
+            let mut t3 = T3Code::new(vec![s.path.clone()]);
+            let (mut t, mut out) = (Turn::default(), Vec::new());
+            for l in &lines {
+                feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
+            }
+            assert_eq!(words(&out), want, "{second}");
+        }
+        let s = super::super::t3code::tests::store("claude-queued-unknown");
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        let (mut t, mut out) = (Turn::default(), Vec::new());
+        feed(&mut t, &serde_json::from_str(&lines[1]).unwrap(), false, &mut t3, &mut out);
+        assert!(out.is_empty(), "with no origin and no word from the store it isn't a prompt");
+        let cli = q.replace(r#""rowSource":"local""#, r#""origin":{"kind":"peer"}"#);
+        assert!(run(&[P, &cli]).iter().filter(|f| f.kind.name() == "prompt").count() == 1, "another session's message is not a prompt");
+        let human = q.replace(r#""rowSource":"local""#, r#""origin":{"kind":"human"}"#);
+        assert_eq!(words(&run(&[&human])), [5], "an image prompt counts its text");
     }
 
     #[test]
