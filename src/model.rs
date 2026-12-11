@@ -25,6 +25,8 @@ struct Lane {
     waiting: Vec<bool>,
     /// How many tool answers the turn's first request carried, for a harness that renames the calls.
     base: Vec<Option<usize>>,
+    /// The turn's subagent has written its file and given its answer.
+    child_done: Vec<bool>,
 }
 
 struct State {
@@ -71,9 +73,9 @@ impl Model {
     /// A second session on the same server, working in another project.
     pub fn add(&self, scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
         let (said, stalled, base) = (vec![false; scenario.turns.len()], vec![false; scenario.turns.len()], vec![None; scenario.turns.len()]);
-        let waiting = vec![false; scenario.turns.len()];
+        let (waiting, child_done) = (vec![false; scenario.turns.len()], vec![false; scenario.turns.len()]);
         let mut s = self.state.lock().unwrap();
-        s.lanes.push(Lane { scenario, project, turn: None, said, stalled, waiting, base });
+        s.lanes.push(Lane { scenario, project, turn: None, said, stalled, waiting, base, child_done });
         Ok(Model { port: self.port, state: self.state.clone(), lane: s.lanes.len() - 1 })
     }
 
@@ -167,7 +169,16 @@ fn plan(state: &Mutex<State>, lane: Option<usize>, main: bool, answered: &[Strin
         }
         None => {
             s.lanes[lane].waiting[turn] = true;
+            let spawns = scenario.turns[turn].acts.iter().any(|a| matches!(a, Act::Spawn { .. }));
             drop(s);
+            // OpenCode's subagent always runs in the background and answers at once. The model has nothing else to do, so
+            // it waits for the subagent before it closes the turn, the way Claude Code and Codex hold it for the answer.
+            for _ in 0..(if spawns { 300 } else { 0 }) {
+                if state.lock().unwrap().lanes[lane].child_done[turn] {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
             thread::sleep(Duration::from_secs(scenario.turns[turn].wait));
             state.lock().unwrap().lanes[lane].said[turn] = true;
             Plan::Say(scenario.turns[turn].say.to_string())
@@ -198,7 +209,7 @@ fn is_child(state: &Mutex<State>, lane: Option<usize>, newest: &str) -> bool {
 
 /// A subagent's script: the write it was given, then its short answer. The answer never ends the armed turn.
 fn child_plan(state: &Mutex<State>, lane: Option<usize>, answered: &[String]) -> Plan {
-    let s = state.lock().unwrap();
+    let mut s = state.lock().unwrap();
     let lane = lane.unwrap_or(0);
     let turn = s.lanes[lane].turn.unwrap_or(0);
     let spawn = s.lanes[lane].scenario.turns[turn].acts.iter().find(|a| matches!(a, Act::Spawn { .. })).copied();
@@ -206,6 +217,7 @@ fn child_plan(state: &Mutex<State>, lane: Option<usize>, answered: &[String]) ->
     match spawn {
         Some(Act::Spawn { path, content, say, .. }) => {
             if answered.iter().any(|a| a.contains(&id)) {
+                s.lanes[lane].child_done[turn] = true;
                 Plan::Say(say.to_string())
             } else {
                 Plan::Act(id, Act::Write { path, content })
@@ -216,15 +228,17 @@ fn child_plan(state: &Mutex<State>, lane: Option<usize>, answered: &[String]) ->
 }
 
 /// The arguments of a subagent tool, by what its schema names: Claude Code's `Agent` and OpenCode's `task` take a
-/// description, a prompt and a type, Codex's `spawn_agent` a message (its newer one also a task name).
+/// description, a prompt and a type (OpenCode 2.5's `subagent` says `agent`), Codex's `spawn_agent` a message (its newer one also a task name).
 fn spawn_args(tool: &Value, task: &str) -> Value {
     let props = if tool["input_schema"].is_null() { &tool["parameters"]["properties"] } else { &tool["input_schema"]["properties"] };
     let mut args = json!({});
-    let kind = if tool["name"] == "task" { "general" } else { "general-purpose" };
+    let kind = if tool["name"] == "task" || tool["name"] == "subagent" { "general" } else { "general-purpose" };
     for (names, value) in [
         (&["prompt", "message", "task"][..], json!(task)),
         (&["description"], json!("Write a small file")),
-        (&["subagent_type"], json!(kind)),
+        (&["subagent_type", "agent"], json!(kind)),
+        // Claude Code starts it in the background unless told not to, and answers the call at once.
+        (&["run_in_background"], json!(false)),
         (&["task_name"], json!("write_sub")),
         // Codex copies the parent's history into the new agent, the way its own prompt tells a model to.
         (&["fork_context"], json!(true)),
@@ -502,7 +516,7 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
     let file = |path: &str| json!(project.join(path).to_string_lossy());
     const PATH: &[&str] = &["path", "filePath", "Path", "file_path"];
     if let Act::Spawn { task, .. } = act {
-        let tool = find(&["task"])?;
+        let tool = find(&["task", "subagent"])?;
         return Some((tool["name"].clone(), spawn_args(tool, task)));
     }
     let (tool, wants): (&Value, Vec<(&[&str], Value)>) = match act {
@@ -708,7 +722,7 @@ fn handle(state: &Mutex<State>, mut req: Request) {
     for t in &all {
         let t = if t["function"].is_object() { &t["function"] } else { t };
         let name = t["name"].as_str().unwrap_or_default();
-        if ["Agent", "Task", "task", "spawn_agent", "wait_agent"].contains(&name) && !s.schemas.iter().any(|n| n == name) {
+        if ["Agent", "Task", "task", "subagent", "spawn_agent", "wait_agent"].contains(&name) && !s.schemas.iter().any(|n| n == name) {
             s.schemas.push(name.to_string());
             record["schemas"][name] = t.clone();
         }
