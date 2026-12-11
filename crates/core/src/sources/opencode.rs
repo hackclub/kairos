@@ -5,15 +5,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
-use super::{work, words, Found, Source};
-use crate::event::{App, Kind};
+use super::{string_words, work, words, Found, Source};
+use crate::event::{App, Ask, Kind};
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
 const EDIT_TOOLS: [&str; 4] = ["edit", "write", "multiedit", "patch"];
 const PATCH_MARKERS: [&str; 4] = ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "];
 // opencode 2.2 renamed apply_patch to patch and bash to shell.
-const WORK_TOOLS: [&str; 6] = ["edit", "write", "apply_patch", "patch", "bash", "shell"];
+const WORK_TOOLS: [&str; 7] = ["edit", "write", "apply_patch", "patch", "bash", "shell", "question"];
 const SHELL_TOOLS: [&str; 2] = ["bash", "shell"];
 // Read at least this often (seconds) even when the files look unchanged: SQLite rewrites its log in place, and Windows can
 // leave a file's time as it was while OpenCode holds it open.
@@ -181,6 +181,7 @@ struct PartRow {
 struct WorkRow {
     id: String,
     tool: String,
+    start: i64,
     end: i64,
     state: Value,
 }
@@ -251,11 +252,12 @@ impl Schema {
     }
 
     fn work(self, c: &Connection, sid: &str, from: i64) -> rusqlite::Result<Vec<WorkRow>> {
-        let (col, id, tool, end, from_where) = match self {
+        let (col, id, tool, start, end, from_where) = match self {
             Schema::Legacy => (
                 "p.data",
                 "p.id",
                 "json_extract(p.data, '$.tool')",
+                "json_extract(p.data, '$.state.time.start')",
                 "json_extract(p.data, '$.state.time.end')",
                 "FROM part p WHERE p.session_id = ?1 AND p.time_updated >= ?2 AND json_extract(p.data, '$.type') = 'tool'".to_string(),
             ),
@@ -263,12 +265,13 @@ impl Schema {
                 "c.value",
                 "json_extract(c.value, '$.id')",
                 "json_extract(c.value, '$.name')",
+                "json_extract(c.value, '$.time.created')",
                 "json_extract(c.value, '$.time.completed')",
                 format!("FROM {} c WHERE c.updated >= ?2 AND c.type = 'tool'", v2_parts(rows)),
             ),
         };
         let sql = format!(
-            "SELECT {id}, {tool}, {end}, json_extract({col}, '$.state')
+            "SELECT {id}, {tool}, {end}, json_extract({col}, '$.state'), {start}
              {from_where} AND json_extract({col}, '$.state.status') = 'completed' AND {tool} IN ({names})
              AND ({tool} NOT IN ({shells}) OR json_extract({col}, '$.state.input.command') LIKE '%commit%') ORDER BY {end}, {id}",
             names = quoted(&WORK_TOOLS),
@@ -281,6 +284,7 @@ impl Schema {
                 tool: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 end: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
                 state: r.get::<_, Option<String>>(3)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null),
+                start: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
             })
         })?;
         rows.collect()
@@ -456,9 +460,15 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
 
 // opencode 2.2 names the file `path` (it was `filePath`), counts each file an edit or patch changed in `metadata.files`,
 // says whether a write made the file only in its reply, and puts a shell command's output there too.
-fn tool_work(ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, state: &Value, out: &mut Vec<Found>) {
+fn tool_work(asked: f64, ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, state: &Value, out: &mut Vec<Found>) {
     let input = &state["input"];
     let meta = &state["metadata"];
+    if tool == "question" {
+        let (shown_words, answer_words) = (string_words(&input["questions"], usize::MAX), string_words(&meta["answers"], usize::MAX));
+        let kind = Kind::Answered { session: sid.to_string(), asked, why: Ask::Question, shown_words, answer_words };
+        out.push(Found { ts, cwd: cwd.map(Path::to_path_buf), kind });
+        return;
+    }
     let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
     let reply = || -> String {
         let parts = state["content"].as_array().into_iter().flatten();
@@ -629,7 +639,7 @@ impl OpenCode {
                 continue;
             }
             (st.w, st.wid) = (r.end, r.id.clone());
-            tool_work(secs(r.end), cwd, sid, &r.tool, &r.state, out);
+            tool_work(secs(r.start), secs(r.end), cwd, sid, &r.tool, &r.state, out);
         }
         Ok(())
     }
@@ -1265,6 +1275,27 @@ mod tests {
     #[test]
     fn edits_and_commits_from_tool_results_part_rows() {
         work_flow(Db::rows("rows-work"));
+    }
+
+    fn question_flow(db: Db) {
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        assert!(src.poll().is_empty());
+        db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+        db.assistant("s1", "m4", 2_000_100, None);
+        let questions = json!({ "questions": [{ "header": "Scope", "question": "Which parser should I fix first?", "options": [{ "label": "Lexer", "description": "Fix the lexer" }] }] });
+        db.finished("s1", "m4", 1, 2_040_000, "question", "completed", questions.clone(), json!({ "answers": [["Lexer first please"]], "truncated": false }));
+        db.finished("s1", "m4", 2, 2_050_000, "question", "error", questions, json!({}));
+        let answered: Vec<Kind> = src.poll().into_iter().filter(|f| f.kind.name() == "answered").map(|f| f.kind).collect();
+        let asked = 2_039_950.0 / 1000.0;
+        assert_eq!(answered, [Kind::Answered { session: "s1".into(), asked, why: Ask::Question, shown_words: 11, answer_words: 3 }]);
+    }
+
+    #[test]
+    fn answering_the_question_tool_is_answered() {
+        question_flow(Db::new("legacy-question", false));
+        question_flow(Db::new("v2-question", true));
+        question_flow(Db::rows("rows-question"));
     }
 
     // Rows opencode 2.4.1 wrote for one prompt (write, edit, write over a file, commit), shortened.
