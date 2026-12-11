@@ -1034,6 +1034,14 @@ fn run() -> Result<bool> {
     let requests: String = model.requests().iter().map(|r| format!("{r}\n")).collect();
     fs::write(run.join("requests.jsonl"), requests)?;
     keep(&p, h.stores)?;
+    if drove.is_err() && args.scenario == "queued" {
+        for e in events(kd)?.iter().filter(|e| e["harness"] == h.id) {
+            println!("  {e}");
+        }
+        for r in model.requests() {
+            println!("  {r}");
+        }
+    }
     let done = drove?;
 
     let all = events(kd)?;
