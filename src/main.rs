@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use harness::{Harness, Rule};
 use model::Model;
 use person::Person;
-use scenario::{Act, Scenario};
+use scenario::{Act, Scenario, Turn, Want};
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
@@ -426,7 +426,27 @@ fn check_session(
         problems.push(format!("Kairos saw {} prompts, the lab typed {}", turns.len(), scenario.turns.len()));
     }
     for (i, (turn, got)) in scenario.turns.iter().zip(&turns).enumerate() {
-        let (n, want) = (i + 1, turn.want());
+        let (n, mut want) = (i + 1, turn.want());
+        // A harness that steers answers the working turn and the prompts queued behind it in one reply, after the last.
+        let lead = (0..=i).rev().find(|&j| !scenario.turns[j].queued).unwrap_or(0);
+        let end = lead + scenario.turns[lead + 1..].iter().take_while(|t| t.queued).count();
+        let steered = h.steers && end > lead;
+        let reads_waits = |t: &Turn, w: &Want| {
+            let reads = if h.reads_first { w.edits.len() - w.writes.len() } else { 0 };
+            // Codex waits on its subagent with a call of its own.
+            let waits = if h.id == "codex" { t.acts.iter().filter(|a| matches!(a, Act::Spawn { .. })).count() } else { 0 };
+            reads + waits
+        };
+        let mut tools = want.tools + reads_waits(turn, &want);
+        if steered {
+            let group: Vec<(&Turn, Want)> = scenario.turns[lead..=end].iter().map(|t| (t, t.want())).collect();
+            want.starts = if i == lead { usize::from(group.iter().any(|(_, w)| w.starts > 0)) } else { 0 };
+            tools = group.iter().map(|(t, w)| w.tools + reads_waits(t, w)).sum();
+            let mut paths: Vec<String> = group.iter().flat_map(|(_, w)| w.paths.clone()).collect();
+            paths.sort();
+            paths.dedup();
+            want.files = paths.len();
+        }
         let of = |kind: &str| got.iter().filter(|e| e["kind"] == kind).copied().collect::<Vec<_>>();
         let prompt = got[0];
         differ(&mut problems, n, "prompt.words", &prompt["words"], json!(want.prompt_words));
@@ -467,13 +487,10 @@ fn check_session(
             }
         }
         let done = of("reply_done");
-        differ(&mut problems, n, "reply_done count", &json!(done.len()), json!(1));
+        differ(&mut problems, n, "reply_done count", &json!(done.len()), json!(usize::from(!steered || i == end)));
         if let Some(d) = done.first() {
             differ(&mut problems, n, "reply_done.reply_words", &d["reply_words"], json!(want.reply_words));
-            let reads = if h.reads_first { want.edits.len() - want.writes.len() } else { 0 };
-            // Codex waits on its subagent with a call of its own.
-            let waits = if h.id == "codex" { turn.acts.iter().filter(|a| matches!(a, Act::Spawn { .. })).count() } else { 0 };
-            differ(&mut problems, n, "reply_done.tools", &d["tools"], json!(want.tools + reads + waits));
+            differ(&mut problems, n, "reply_done.tools", &d["tools"], json!(tools));
             differ(&mut problems, n, "reply_done.files_changed", &d["files_changed"], json!(want.files));
             if let Some(pressed) = esc.get(i).copied().flatten() {
                 let off = d["ts"].as_f64().unwrap_or(0.0) - pressed;

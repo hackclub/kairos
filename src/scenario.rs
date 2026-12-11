@@ -55,6 +55,8 @@ pub struct Want {
     pub reply_words: usize,
     pub tools: usize,
     pub files: usize,
+    /// The files the agent's own reply says it changed.
+    pub paths: Vec<String>,
 }
 
 impl Turn {
@@ -92,6 +94,7 @@ impl Turn {
             asks,
             starts: usize::from(!self.acts.is_empty()),
             files: files.len(),
+            paths: files,
             edits,
             writes,
             commits,

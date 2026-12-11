@@ -57,6 +57,9 @@ pub struct Harness {
     pub reads_first: bool,
     /// It gives each tool call an id of its own (Freebuff), so the model counts its steps by the answers it got.
     pub renames_calls: bool,
+    /// A prompt sent while it works goes into the running task, which then has one reply for all of them. The others run
+    /// it after the task as a turn of its own.
+    pub steers: bool,
     pub prepare: fn(home: &Path, project: &Path, model_url: &str, version: &str) -> Result<Launch>,
 }
 
@@ -93,6 +96,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: false,
+        steers: false,
         prepare: claude,
     },
     Harness {
@@ -111,6 +115,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: false,
+        steers: true,
         prepare: codex,
     },
     Harness {
@@ -129,6 +134,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: false,
+        steers: false,
         prepare: opencode,
     },
     Harness {
@@ -150,6 +156,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: false,
+        steers: false,
         prepare: antigravity,
     },
     Harness {
@@ -168,6 +175,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: false,
+        steers: false,
         prepare: copilot,
     },
     // VS Code's own chat, which runs on the Copilot CLI's runtime. Only the vscode app uses it.
@@ -186,6 +194,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: false,
+        steers: false,
         prepare: copilot,
     },
     Harness {
@@ -205,6 +214,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: false,
         reads_first: false,
         renames_calls: false,
+        steers: false,
         prepare: pi,
     },
     Harness {
@@ -222,6 +232,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: true,
         renames_calls: false,
+        steers: false,
         prepare: qwen,
     },
     Harness {
@@ -239,6 +250,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: false,
+        steers: false,
         prepare: gemini,
     },
     Harness {
@@ -256,6 +268,7 @@ pub const ALL: &[Harness] = &[
         counts_writes: true,
         reads_first: false,
         renames_calls: true,
+        steers: false,
         prepare: freebuff,
     },
 ];
