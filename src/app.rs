@@ -813,6 +813,7 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, folder: &Path) 
     if let Some((_, made, _)) = made {
         let made = PathBuf::from(made);
         let _ = fs::remove_dir(&made);
+        fs::create_dir_all(made.parent().context("the folder has no parent")?)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(folder, &made)?;
         #[cfg(windows)]
