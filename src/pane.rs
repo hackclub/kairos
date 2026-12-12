@@ -201,17 +201,11 @@ pub fn serve(port: &str, away: &str, editor: bool) -> Result<bool> {
 #[cfg(target_os = "linux")]
 pub fn own(title: &str) -> Result<Window> {
     let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty").context("this process has no terminal")?;
-    // Now and then no window shows the title (runs 48465418231, 48805930410), so it is set again until one does.
-    for _ in 0..5 {
-        write!(tty, "\x1b]0;{title}\x07")?;
-        let found = Command::new("timeout").args(["4", "xdotool", "search", "--sync", "--name"]).arg(format!("^{title}$")).output()?;
-        if let Some(id) = String::from_utf8_lossy(&found.stdout).lines().last() {
-            return Ok(Window(id.trim().to_string()));
-        }
-    }
-    let names = Command::new("sh").args(["-c", "for w in $(xdotool search --name ''); do echo \"$w $(xdotool getwindowname $w)\"; done"]).output();
-    let names = names.map(|o| String::from_utf8_lossy(&o.stdout).replace('\n', ", ")).unwrap_or_default();
-    Err(anyhow!("no window took the title {title}, the windows are: {names}"))
+    write!(tty, "\x1b]0;{title}\x07")?;
+    let found = Command::new("timeout").args(["10", "xdotool", "search", "--sync", "--name"]).arg(format!("^{title}$")).output()?;
+    let ids = String::from_utf8_lossy(&found.stdout);
+    let id = ids.lines().last().ok_or_else(|| anyhow!("no window took the title {title}"))?;
+    Ok(Window(id.trim().to_string()))
 }
 
 #[cfg(target_os = "macos")]

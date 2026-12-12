@@ -779,8 +779,8 @@ fn ax_lines(page: &mut Page, to: &Path) {
 }
 
 /// A person adds a project to the Codex app's empty list: "Choose project" opens a dialog that asks for a name and a folder
-/// on this computer.
-fn codex_add_project(page: &mut Page, run: &Path, project: &str, folder: &Path) -> Result<String> {
+/// on this computer, which the system's folder panel picks (there "/" opens the field for a path).
+fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<String> {
     let has = |page: &mut Page, role: &str, name: &str| -> Result<bool> { Ok(page.ax()?.iter().any(|(r, n, _)| r == role && n == name)) };
     let wait = |page: &mut Page, role: &str, name: &str, secs: u64| -> Result<bool> {
         let until = Instant::now() + Duration::from_secs(secs);
@@ -796,35 +796,39 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, folder: &Path) 
     let clicked = page.ax_click(&["button"], "Choose project")?;
     let opened = clicked && wait(page, "textbox", "Project name", 10)?;
     log += &format!("Choose project clicked {clicked}, the dialog is open: {opened}\n");
-    if !opened {
+    if !opened || OS != "macos" {
         return Ok(log);
     }
     page.ax_click(&["textbox"], "Project name")?;
     page.type_text(project)?;
     sleep(Duration::from_secs(1));
     ax_lines(page, &run.join("ax-dialog.txt"));
+    let add = page.ax_click(&["button"], "Add")?;
+    sleep(Duration::from_secs(4));
+    if let Some(list) = std::env::var_os("WINDOWS") {
+        if let Ok(o) = Command::new(list).output() {
+            let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+        }
+    }
+    mac_ax(&run.join("ax-panel.txt"), "");
+    person.go_to_folder()?;
+    sleep(Duration::from_secs(2));
+    mac_ax(&run.join("ax-goto.txt"), "");
+    person.type_text(&folder.to_string_lossy())?;
+    sleep(Duration::from_secs(1));
+    person.enter()?;
+    sleep(Duration::from_secs(2));
+    person.enter()?;
+    sleep(Duration::from_secs(3));
+    ax_lines(page, &run.join("ax-folder.txt"));
     let create = page.ax_click(&["button"], "Create project")?;
-    log += &format!("Create project clicked {create}\n");
+    log += &format!("Add clicked {add}, Create project clicked {create}\n");
     sleep(Duration::from_secs(3));
     ax_lines(page, &run.join("ax-after-add.txt"));
-    // With no folder picked it makes the project's own, in Documents/ChatGPT (the folder panel never took the path), and
-    // names it in the trust question. That folder becomes a link to the lab's.
-    let made = page.ax()?.into_iter().find(|(r, n, _)| r == "StaticText" && n.contains("ChatGPT") && (n.starts_with('/') || n.contains(":\\")));
-    if let Some((_, made, _)) = made {
-        let made = PathBuf::from(made);
-        let _ = fs::remove_dir(&made);
-        fs::create_dir_all(made.parent().context("the folder has no parent")?)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(folder, &made)?;
-        #[cfg(windows)]
-        output(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&made).arg(folder))?;
-        log += &format!("{} links to {}\n", made.display(), folder.display());
-    }
     // It asks whether to trust the folder.
     let trusted = page.ax_click(&["button"], "Trust folder")?;
     log += &format!("Trust folder clicked {trusted}\n");
-    sleep(Duration::from_secs(5));
-    ax_lines(page, &run.join("ax-added.txt"));
+    sleep(Duration::from_secs(3));
     Ok(log)
 }
 
@@ -839,7 +843,7 @@ fn screenshot(to: &Path) {
 
 /// The Codex app's first run: what kind of work and a setup to skip. `--open-project` lists the project, and a new chat
 /// starts in it from its button there. Each screen it shows and what the lab clicked there are kept in the run folder.
-fn codex_start(page: &mut Page, run: &Path, project: &str, _person: &Person, folder: &Path) -> Result<()> {
+fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<()> {
     sleep(Duration::from_secs(30));
     let mut log = String::new();
     for step in 0..10 {
@@ -876,7 +880,7 @@ fn codex_start(page: &mut Page, run: &Path, project: &str, _person: &Person, fol
             let new = format!("Start new chat in {project}");
             if !page.ax_click(&["button"], &new)? {
                 // 26.1209 on macOS opens on an empty project list whatever --open-project said.
-                log += &codex_add_project(page, run, project, folder)?;
+                log += &codex_add_project(page, run, project, person, folder)?;
                 fs::write(run.join("steps.txt"), &log)?;
                 if !page.ax_click(&["button"], &new)? {
                     bail!("the Codex app lists no {project}:\n{log}");

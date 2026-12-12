@@ -1,6 +1,0 @@
-claude-desktop latest
-pi latest
-claude-desktop latest
-pi latest
-claude-desktop latest
-pi latest
