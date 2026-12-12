@@ -338,7 +338,11 @@ impl Recorder {
             Msg::InputReady => self.input.tracked = true,
             Msg::InputKinds { keys, injected } => (self.keys.tracked, self.injected.tracked) = (keys, injected),
             Msg::Input(t) if !self.paused() => self.input.push(t),
-            Msg::Keys(t) if !self.paused() => self.keys.push(t),
+            // A reading only shows the newest input, so a key press that a mouse move overtook arrives here alone.
+            Msg::Keys(t) if !self.paused() => {
+                self.keys.push(t);
+                self.input.push(t);
+            }
             Msg::Injected(t) if !self.paused() => self.injected.push(t),
             Msg::Input(_) | Msg::Keys(_) | Msg::Injected(_) => {}
             Msg::PresenceLost => {
@@ -632,6 +636,19 @@ mod tests {
         rec.handle(Msg::InputKinds { keys: true, injected: false });
         rec.write_present(1000.0);
         assert_eq!(kinds(&rec), (Some("800000000000002".into()), None));
+    }
+
+    #[test]
+    fn a_key_press_overtaken_by_the_mouse_is_still_a_second_with_input() {
+        let (mut rec, _dir) = recorder("overtaken");
+        rec.handle(Msg::PresenceReady);
+        rec.handle(Msg::InputReady);
+        rec.handle(Msg::InputKinds { keys: true, injected: false });
+        rec.handle(Msg::Keys(941.0));
+        rec.handle(Msg::Input(942.0));
+        rec.write_present(1000.0);
+        let Kind::Present { input, keys, .. } = &rec.today.events.last().unwrap().kind else { panic!("not a present") };
+        assert_eq!((input.as_deref(), keys.as_deref()), (Some("000000000000006"), Some("000000000000002")));
     }
 
     #[test]
