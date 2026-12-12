@@ -84,7 +84,7 @@ impl CreditClass {
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 13;
+pub const REVISION: i32 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -100,10 +100,11 @@ pub enum Rule {
     V11,
     V12,
     V13,
+    V14,
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V13;
+    pub const CURRENT: Rule = Rule::V14;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -119,6 +120,7 @@ impl Rule {
             Rule::V11 => "credit_v11",
             Rule::V12 => "credit_v12",
             Rule::V13 => "credit_v13",
+            Rule::V14 => "credit_v14",
         }
     }
 
@@ -136,6 +138,7 @@ impl Rule {
             "v11" => Some(Rule::V11),
             "v12" => Some(Rule::V12),
             "v13" => Some(Rule::V13),
+            "v14" => Some(Rule::V14),
             _ => None,
         }
     }
@@ -154,6 +157,7 @@ impl Rule {
             Rule::V11 => credit_v11(events),
             Rule::V12 => credit_v12(events),
             Rule::V13 => credit_v13(events),
+            Rule::V14 => credit_v14(events),
         }
     }
 }
@@ -275,7 +279,7 @@ pub fn credit_v6(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v6_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, false, false, false, false, false, false, false)
+    credit_with(events, params, false, false, false, false, false, false, false, false)
 }
 
 /// credit_v6 made causal, so credit at a time depends only on events shortly after it and a bounded time before: a turn
@@ -287,7 +291,7 @@ pub fn credit_v7(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v7_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, false, false, false, false, false, false)
+    credit_with(events, params, true, false, false, false, false, false, false, false)
 }
 
 /// credit_v7 with what proves the person edited by hand while an agent runs taken from their editor: a file it saved (the
@@ -302,7 +306,7 @@ pub fn credit_v8(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v8_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, false, false, false, false, false)
+    credit_with(events, params, true, true, false, false, false, false, false, false)
 }
 
 /// credit_v8 where an agent app window that shows many projects fits the prompts typed in it: one whose log says the person
@@ -313,7 +317,7 @@ pub fn credit_v9(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v9_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, false, false, false, false)
+    credit_with(events, params, true, true, true, false, false, false, false, false)
 }
 
 /// credit_v9 where watching the agent work earns nothing in a terminal or test window either: while a turn runs in the
@@ -324,7 +328,7 @@ pub fn credit_v10(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v10_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, false, false, false)
+    credit_with(events, params, true, true, true, true, false, false, false, false)
 }
 
 /// credit_v10 with the typing, answering and reading of an agent event that names no project labeled with the one its
@@ -336,7 +340,7 @@ pub fn credit_v11(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, false, false)
+    credit_with(events, params, true, true, true, true, true, false, false, false)
 }
 
 /// credit_v11 where an agent turn that names no project runs in every project, so an agent started outside the folder it
@@ -347,7 +351,7 @@ pub fn credit_v12(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v12_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, false)
+    credit_with(events, params, true, true, true, true, true, true, false, false)
 }
 
 /// credit_v12 where a prompt's typing window ends when the person sent it, not when the harness wrote it, for a harness whose
@@ -358,10 +362,21 @@ pub fn credit_v13(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v13_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true)
+    credit_with(events, params, true, true, true, true, true, true, true, false)
 }
 
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool) -> Vec<Credit> {
+/// credit_v13 where a reply gets THINK_SECS only when the person's prompt came before it: a reply that follows another of its
+/// session with no prompt between (an agent woken by a background command, answering again) earns the reading time of its
+/// words alone. Only the previous reply within TURN_MAX_SECS counts, so credit never depends on older events.
+pub fn credit_v14(events: &[Event]) -> Vec<Credit> {
+    credit_v14_with(events, &V6Params::default())
+}
+
+pub fn credit_v14_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
+    credit_with(events, params, true, true, true, true, true, true, true, true)
+}
+
+fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
@@ -381,7 +396,7 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
     let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &labels, &spans, &input, &typed, params, v7, v13), filled);
     let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &labels, &spans, &presence, &typed, params, v7), filled);
-    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10), filled);
+    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10, v14), filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
     let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
     let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
@@ -793,30 +808,34 @@ struct Reply<'a> {
     app: Option<App>,
 }
 
-type Pending<'a> = (f64, usize, Option<&'a str>, Option<&'a str>, Option<App>);
+type Pending<'a> = (f64, usize, Option<&'a str>, Option<&'a str>, Option<App>, f64);
 
-fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, params: &V6Params, v7: bool, v10: bool) -> Vec<Reply<'a>> {
+fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, params: &V6Params, v7: bool, v10: bool, v14: bool) -> Vec<Reply<'a>> {
     let cap = if v10 { READ_MAX_SECS } else { f64::INFINITY };
     let mut pending: HashMap<&'a str, Pending<'a>> = HashMap::new();
     let mut app_of: HashMap<&'a str, Option<App>> = HashMap::new();
     let mut out = Vec::new();
-    let mut close = |session: &'a str, (from, reply_words, project, label, app): Pending<'a>, until: f64| {
+    let mut unprompted: HashMap<&'a str, f64> = HashMap::new();
+    let mut close = |session: &'a str, (from, reply_words, project, label, app, think): Pending<'a>, until: f64| {
         let until = until.min(from + params.read_expiry_secs);
-        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + params.think_secs).min(cap), project, label, app });
+        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + think).min(cap), project, label, app });
     };
     for (i, e) in ev.iter().enumerate() {
         match &e.kind {
             Kind::ReplyDone { session, reply_words, .. } => {
                 let app = app_of.get(session.as_str()).copied().flatten();
-                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), labels[i], app)) {
+                let woken = v14 && unprompted.insert(session, e.ts).is_some_and(|before| e.ts - before <= params.turn_max_secs);
+                let think = if woken { 0.0 } else { params.think_secs };
+                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), labels[i], app, think)) {
                     close(session, old, e.ts);
                 }
             }
             Kind::Prompt { session, .. } => {
                 app_of.insert(session, typed_app(typed, e));
-                if let Some((from, words, project, label, app)) = pending.remove(session.as_str()) {
+                unprompted.remove(session.as_str());
+                if let Some((from, words, project, label, app, think)) = pending.remove(session.as_str()) {
                     let project = if v7 { project } else { project.or(e.project.as_deref()) };
-                    close(session, (from, words, project, if v7 { label } else { project }, app), e.ts);
+                    close(session, (from, words, project, if v7 { label } else { project }, app, think), e.ts);
                 }
             }
             _ => {}
@@ -841,8 +860,9 @@ fn reading_credits_v6<'a>(
     params: &V6Params,
     v7: bool,
     v10: bool,
+    v14: bool,
 ) -> Labeled<'a> {
-    let replies = replies(ev, labels, typed, params, v7, v10);
+    let replies = replies(ev, labels, typed, params, v7, v10, v14);
     let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
     let mut next = 0;
     let mut live: Vec<usize> = Vec::new();
