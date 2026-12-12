@@ -1,0 +1,12 @@
+claude-code latest two
+opencode 2.x two
+antigravity latest two
+pi latest two
+gemini-cli latest two
+qwen-code latest two
+claude-code latest two
+opencode 2.x two
+antigravity latest two
+pi latest two
+gemini-cli latest two
+qwen-code latest two
