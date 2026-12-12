@@ -29,11 +29,12 @@ struct Code {
     win_folder: &'static str,
 }
 
-const CODE: [Code; 6] = [
+const CODE: [Code; 7] = [
     Code { name: "VS Code", cli: "code", mac_app: "Visual Studio Code", win_folder: "Microsoft VS Code" },
     Code { name: "Cursor", cli: "cursor", mac_app: "Cursor", win_folder: "cursor" },
     Code { name: "Windsurf", cli: "windsurf", mac_app: "Windsurf", win_folder: "Windsurf" },
     Code { name: "Antigravity", cli: "antigravity", mac_app: "Antigravity", win_folder: "Antigravity" },
+    Code { name: "Antigravity IDE", cli: "antigravity-ide", mac_app: "Antigravity IDE", win_folder: "Antigravity IDE" },
     Code { name: "VSCodium", cli: "codium", mac_app: "VSCodium", win_folder: "VSCodium" },
     Code { name: "Trae", cli: "trae", mac_app: "Trae", win_folder: "Trae" },
 ];
@@ -477,6 +478,20 @@ mod tests {
         fs::create_dir_all(dirs[1].join("rust")).unwrap();
         assert_eq!(wakatime_folders(&dirs[1]), vec![dirs[1].join("WakaTime")]);
         assert!(wakatime_folders(&dirs[0]).is_empty());
+    }
+
+    #[test]
+    fn the_antigravity_ide_is_looked_for_under_its_own_name() {
+        let ide = CODE.iter().find(|c| c.name == "Antigravity IDE").expect("the IDE has an entry");
+        let home = Path::new("/home/someone");
+        let want = if cfg!(windows) {
+            "Antigravity IDE/bin/antigravity-ide.cmd"
+        } else if cfg!(target_os = "macos") {
+            "Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide"
+        } else {
+            ".local/bin/antigravity-ide"
+        };
+        assert!(code_fallbacks(ide, home).iter().any(|p| p.ends_with(want)), "{:?}", code_fallbacks(ide, home));
     }
 
     #[test]
