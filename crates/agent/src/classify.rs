@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use kairos_core::event::{App, Class, Testing};
 use kairos_core::exclude::Exclusions;
-use kairos_core::project::{own_folder, project_from_files, project_of, tool_folder, Project};
+use kairos_core::project::{loose_project, own_folder, project_from_files, project_of, tool_folder, Project};
 use kairos_core::sources::wsl::{distro_root, windows_path};
 use kairos_core::sources::{opencode, t3code};
 
@@ -364,11 +364,26 @@ struct Guard<'a> {
     ex: &'a Exclusions,
     hit: Cell<bool>,
     tested: Cell<Option<Testing>>,
+    loose: Cell<bool>,
 }
 
 impl Guard<'_> {
     fn project(&self, path: &Path) -> Option<Project> {
         self.project_by(path, project_of)
+    }
+
+    /// For the folder an agent runs in, which a plain folder under home names too, as it does for the agent's own events.
+    fn agent_project(&self, path: &Path) -> Option<Project> {
+        if let Some(project) = self.project(path) {
+            return Some(project);
+        }
+        let project = loose_project(path).filter(|_| !self.hit.get())?;
+        if self.ex.covers(&project.root) {
+            self.hit.set(true);
+            return None;
+        }
+        self.loose.set(true);
+        Some(project)
     }
 
     fn project_by(&self, path: &Path, lookup: fn(&Path) -> Option<Project>) -> Option<Project> {
@@ -560,12 +575,12 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     desc.retain(|(c, _)| !is_console_host(&p.name(*c)));
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
-        let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
+        let project = p.cwd(a).and_then(|c| g.agent_project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.agent_project(&f)));
         return (Class::AgentTerminal, project);
     }
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
-        return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.project(&c)));
+        return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.agent_project(&c)));
     }
     if desc.iter().any(|&(c, _)| matches!(p.name(c).as_str(), "wsl" | "wslhost")) {
         if let Some(proj) = wsl_folder(p, &desc, title).and_then(|f| g.project(&f)) {
@@ -597,17 +612,19 @@ pub struct Classified {
     pub project: Option<Project>,
     pub app: String,
     pub testing: Option<Testing>,
+    /// Named only because an agent runs in this plain folder: noted, never watched.
+    pub loose: bool,
 }
 
 pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &Exclusions) -> Classified {
     let app = p.name(pid);
-    let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None) };
+    let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None), loose: Cell::new(false) };
     let (class, project) = classify_parts(p, pid, &app, wclass, title, &g);
     if g.hit.get() {
-        return Classified { class: Class::Other, project: None, app, testing: None };
+        return Classified { class: Class::Other, project: None, app, testing: None, loose: false };
     }
     let testing = if class == Class::Testing { g.tested.get() } else { None };
-    Classified { class, project, app, testing }
+    Classified { class, project, app, testing, loose: g.loose.get() }
 }
 
 fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, g: &Guard) -> (Class, Option<Project>) {
@@ -622,11 +639,11 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
     if is_agent_app(name, &wclass) || name == "claude" {
         if is_one_of(T3_CODE, name) || is_one_of(T3_CODE, &wclass) {
             if let Some(folder) = t3code::titled_folder(title, &t3_projects()) {
-                return (Class::AgentApp, g.project(folder));
+                return (Class::AgentApp, g.agent_project(folder));
             }
         }
         if is_opencode_desktop(name, &wclass) {
-            return (Class::AgentApp, opencode::desktop_folder(&opencode::desktop_dirs()).and_then(|f| g.project(&f)));
+            return (Class::AgentApp, opencode::desktop_folder(&opencode::desktop_dirs()).and_then(|f| g.agent_project(&f)));
         }
         return (Class::AgentApp, titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g)));
     }
@@ -1263,5 +1280,64 @@ mod tests {
         for (name, wclass, app) in cases {
             assert_eq!(agent_app(name, wclass), app, "{name} {wclass}");
         }
+    }
+
+    // A visible folder in the real home, where the plain-folder rule looks. Removed when dropped.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new(tag: &str, dirs: &[&str]) -> Home {
+            let home = dirs::home_dir().unwrap().join(format!("kairos-plain-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            for dir in dirs {
+                std::fs::create_dir_all(home.join(dir)).unwrap();
+            }
+            Home(home)
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_agent_in_a_plain_folder_names_its_window_but_no_other_window_does() {
+        let home = Home::new("window", &["scratch/sub"]);
+        let parent = Home::new("windowparent", &["site/.git", "notes"]);
+        let id = home.0.file_name().unwrap().to_string_lossy().into_owned();
+        let agent = |dir: PathBuf| {
+            let f = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "claude")]).cwd(12, &dir);
+            classify_with(&f, 10, "", "")
+        };
+        let c = agent(home.0.join("scratch/sub"));
+        assert_eq!((c.class, c.project.map(|p| p.id), c.loose), (Class::AgentTerminal, Some(id.clone()), true));
+        let c = agent(parent.0.join("notes"));
+        assert_eq!((c.class, c.project, c.loose), (Class::AgentTerminal, None, false), "a folder holding a repo stays unnamed");
+
+        let titled = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh")]).cwd(11, &home.0.join("scratch"));
+        let c = classify_with(&titled, 10, "", "\u{2733} fix the bug");
+        assert_eq!((c.class, c.project.map(|p| p.id), c.loose), (Class::AgentTerminal, Some(id), true), "a titled agent too");
+
+        let shell = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh")]).cwd(11, &home.0.join("scratch"));
+        let c = classify_with(&shell, 10, "", "zsh");
+        assert_eq!((c.class, c.project, c.loose), (Class::Other, None, false), "a shell with no agent in it");
+        let editor = Fake::new(&[(10, 1, "code")]).cwd(10, &home.0.join("scratch"));
+        let c = classify_with(&editor, 10, "", "");
+        assert_eq!((c.class, c.project, c.loose), (Class::Editor, None, false), "an editor on the same folder");
+    }
+
+    #[test]
+    fn an_excluded_plain_folder_makes_the_window_other() {
+        let home = Home::new("excluded", &["scratch"]);
+        let base = std::env::temp_dir().join(format!("kairos-classify-ex-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        kairos_core::exclude::add(&base, &home.0.join("scratch")).unwrap();
+        let ex = kairos_core::exclude::load(&base).unwrap();
+        let f = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "claude")]).cwd(12, &home.0.join("scratch/sub"));
+        let c = super::classify_with(&f, 10, "", "", &ex);
+        assert_eq!((c.class, c.project, c.loose), (Class::Other, None, false));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

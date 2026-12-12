@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
@@ -21,6 +21,13 @@ const CODE_DIRS: &[&str] = &[
     "phpstormprojects", "riderprojects", "rubymineprojects", "androidstudioprojects", "netbeansprojects",
 ];
 const MAX_EDITOR_FOLDERS: usize = 512;
+// A plain folder is only a project when no repo or project file sits within two folders of it. The scan reads at most this
+// many folders and this many names in each, and a folder it can't finish counts as holding one.
+const SCAN_DIRS: usize = 256;
+const SCAN_NAMES: usize = 512;
+const SCAN_TTL: Duration = Duration::from_secs(60);
+const MAX_SCANS: usize = 64;
+const SCAN_SKIP: &[&str] = &["node_modules", "target", "venv", "site-packages", "__pycache__"];
 const DAY: f64 = 86400.0;
 const FORGET_EDITOR_FOLDER_SECS: f64 = 30.0 * DAY;
 
@@ -303,15 +310,73 @@ fn one_project(folder: &Path, holders: &[PathBuf]) -> bool {
     folder.file_name().is_some() && !holders.iter().any(|h| under(h, folder))
 }
 
-/// For a file an agent changed in a folder with no project: the folder right inside home, Documents, Desktop, Downloads or
-/// a synced folder that holds it, the way a folder right inside ~/Projects is one. None for a file directly in one of them or in a hidden
-/// or tool folder.
+/// For a folder an agent works in (a session's folder, or where a file it changed is) with no project: the folder right
+/// inside home, Documents, Desktop, Downloads or a synced folder that holds it, the way a folder right inside ~/Projects is
+/// one. None for a holder itself, a code folder (Projects, code, src), a hidden or tool folder, and a folder with a repo or
+/// project file within two folders of it, which is a folder of projects.
 pub fn loose_project(dir: &Path) -> Option<Project> {
-    let root = loose_root(dir, &holders())?;
-    if tool_folder(&root) || (cfg!(target_os = "macos") && root.file_name()? == "Library") {
+    loose_project_in(dir, &holders(), tool_folder)
+}
+
+fn loose_project_in(dir: &Path, holders: &[PathBuf], tool: impl Fn(&Path) -> bool) -> Option<Project> {
+    let root = loose_root(dir, holders)?;
+    let name = root.file_name()?.to_string_lossy().into_owned();
+    if holds_folders(&name) || tool(&root) || (cfg!(target_os = "macos") && name == "Library") || holds_project(&root) {
         return None;
     }
-    Some(Project { id: root.file_name()?.to_string_lossy().into_owned(), root })
+    Some(Project { id: name, root })
+}
+
+fn holds_folders(name: &str) -> bool {
+    code_dir(name) || HOLDER_NAMES.iter().any(|h| h.eq_ignore_ascii_case(name)) || name.to_ascii_lowercase().starts_with("onedrive")
+}
+
+static SCANS: Mutex<Vec<(PathBuf, Instant, bool)>> = Mutex::new(Vec::new());
+
+fn holds_project(root: &Path) -> bool {
+    let known = SCANS.lock().ok().and_then(|s| s.iter().find(|(r, at, _)| r == root && at.elapsed() < SCAN_TTL).map(|e| e.2));
+    if let Some(known) = known {
+        return known;
+    }
+    let found = scan(root, SCAN_DIRS, SCAN_NAMES);
+    if let Ok(mut scans) = SCANS.lock() {
+        scans.retain(|(r, at, _)| r != root && at.elapsed() < SCAN_TTL);
+        if scans.len() >= MAX_SCANS {
+            scans.clear();
+        }
+        scans.push((root.to_path_buf(), Instant::now(), found));
+    }
+    found
+}
+
+// Whether a git repo or project file is in a folder inside `root` or in one inside that, hidden and tool folders left out.
+fn scan(root: &Path, mut dirs_left: usize, names: usize) -> bool {
+    let mut level = vec![root.to_path_buf()];
+    for depth in 0..3 {
+        let mut next = Vec::new();
+        for dir in &level {
+            if dirs_left == 0 {
+                return true;
+            }
+            dirs_left -= 1;
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            for (i, entry) in entries.flatten().enumerate() {
+                if i >= names {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if depth > 0 && (name == ".git" || MARKERS.iter().any(|m| m.eq_ignore_ascii_case(&name))) {
+                    return true;
+                }
+                let folder = entry.file_type().is_ok_and(|t| t.is_dir());
+                if folder && depth < 2 && !name.starts_with('.') && !SCAN_SKIP.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                    next.push(entry.path());
+                }
+            }
+        }
+        level = next;
+    }
+    false
 }
 
 fn loose_root(dir: &Path, holders: &[PathBuf]) -> Option<PathBuf> {
@@ -549,5 +614,90 @@ mod tests {
         assert!(tool("C:\\Users\\Ada\\.cargo\\registry"));
         assert!(!tool("D:\\code\\app"));
         assert!(!tool("C:\\Users\\Ada\\Projects\\game"));
+    }
+
+    fn plain_home(tag: &str, dirs: &[&str]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("kairos-loose-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        for dir in dirs {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        home
+    }
+
+    #[test]
+    fn a_session_in_a_plain_folder_names_the_folder_right_inside_a_holder() {
+        let home = plain_home("name", &["scratch/a/b", "Documents/Taxes/2025", "Projects/one", ".cache/tool", "Documents/Projects/x"]);
+        let holders = [home.clone(), home.join("Documents")];
+        let at = |p: &str| loose_project_in(&home.join(p), &holders, |_| false).map(|p| (p.id, p.root));
+        assert_eq!(at("scratch/a/b"), Some(("scratch".into(), home.join("scratch"))), "however deep");
+        assert_eq!(at("scratch"), Some(("scratch".into(), home.join("scratch"))));
+        assert_eq!(at("Documents/Taxes/2025"), Some(("Taxes".into(), home.join("Documents/Taxes"))));
+        assert_eq!(at(""), None, "home itself");
+        assert_eq!(at("Documents"), None, "a holder");
+        assert_eq!(at(".cache/tool"), None, "a hidden folder");
+        assert_eq!(at("Projects"), None, "a code folder holds projects");
+        assert_eq!(at("Documents/Projects/x"), None, "also inside a holder");
+        assert_eq!(loose_project_in(&home.join("scratch"), &holders, |_| true), None, "a tool folder");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn folders_that_hold_projects_are_no_project() {
+        for name in ["Projects", "PROJECTS", "code", "Code", "src", "Dev", "PyCharmProjects", "Documents", "desktop", "Downloads", "OneDrive", "OneDrive - School", "dropbox", "Google Drive"] {
+            assert!(holds_folders(name), "{name}");
+        }
+        for name in ["scratch", "mygame", "Taxes", "codex-notes", "source", "Default Project"] {
+            assert!(!holds_folders(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_plain_folder_with_a_repo_or_project_file_within_two_folders_is_left_unnamed() {
+        let home = plain_home(
+            "scan",
+            &["work/site/.git", "work/a/b/.git", "work/c/d/e/.git", "mix/app", "play/x", "cases/y", "deep/a/b/c", "skip/node_modules/dep", "skip/.hidden/r/.git", "skip/target/t"],
+        );
+        fs::write(home.join("mix/app/Cargo.toml"), "").unwrap();
+        fs::write(home.join("cases/y/MAKEFILE"), "").unwrap();
+        fs::write(home.join("skip/node_modules/dep/package.json"), "").unwrap();
+        fs::write(home.join("skip/target/t/Cargo.toml"), "").unwrap();
+        let holders = [home.clone()];
+        let named = |p: &str| loose_project_in(&home.join(p), &holders, |_| false).is_some();
+        assert!(!named("work"), "a repo inside");
+        assert!(!named("work/anywhere"), "from any folder in it");
+        assert!(!named("mix"), "a project file inside");
+        assert!(!named("cases"), "whatever its case");
+        assert!(named("play"));
+        assert!(named("deep"), "three folders down is out of reach");
+        assert!(named("skip"), "tool and hidden folders are not looked into");
+        assert!(scan(&home.join("work"), 256, 512));
+        assert!(!scan(&home.join("play"), 256, 512));
+        assert!(scan(&home.join("play"), 1, 512), "a scan that runs out of folders can't tell");
+        assert!(scan(&home.join("deep"), 256, 0), "or out of names");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_scan_is_kept_for_a_minute() {
+        let home = plain_home("memo", &["play/x"]);
+        assert!(!holds_project(&home.join("play")));
+        fs::create_dir_all(home.join("play/x/.git")).unwrap();
+        assert!(!holds_project(&home.join("play")), "not looked at again");
+        assert!(scan(&home.join("play"), 256, 512));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_folders_name_a_project_ignoring_case() {
+        let home = PathBuf::from(r"C:\Users\Ada");
+        let holders = [home.clone(), home.join("Desktop"), home.join("OneDrive")];
+        let root = |p: &str| loose_root(Path::new(p), &holders);
+        assert_eq!(root(r"c:\users\ada\desktop\Game\src"), Some(PathBuf::from(r"c:\users\ada\desktop\Game")));
+        assert_eq!(root(r"C:\USERS\ADA\Scratch\a"), Some(PathBuf::from(r"C:\USERS\ADA\Scratch")));
+        assert_eq!(root(r"C:\Users\Ada\Desktop"), None);
+        assert_eq!(root(r"D:\code\app"), None, "outside home");
+        assert!(holds_folders("PROJECTS") && holds_folders("OneDrive - Personal"));
     }
 }

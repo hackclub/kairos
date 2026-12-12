@@ -6,7 +6,7 @@ use std::time::Duration;
 use kairos_core::event::{App, Class, Event, Kind, Testing};
 
 use crate::browser::BrowserState;
-use crate::classify::{agent_app, is_opencode_desktop, runs_children};
+use crate::classify::{agent_app, is_opencode_desktop, runs_children, Classified};
 use crate::exclusions::Excluded;
 use crate::platform::{self, Foreground};
 use crate::watch::Watch;
@@ -16,6 +16,12 @@ const RECHECK: Duration = Duration::from_secs(15);
 // An agent or a dev server started in the terminal or editor in front changes its class without changing the window,
 // and OpenCode desktop changes project when another tab opens.
 const RECHECK_HOST: Duration = Duration::from_secs(3);
+
+fn watch_of(c: &Classified) -> Option<Watch> {
+    let p = c.project.as_ref()?;
+    let (root, id) = (p.root.clone(), p.id.clone());
+    Some(if c.loose { Watch::Seen(root, id) } else { Watch::Root(root, id) })
+}
 
 pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>) {
     thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded));
@@ -44,8 +50,8 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 if runs_children(&c.app, &fg.wclass) || is_opencode_desktop(&c.app, &fg.wclass) {
                     recheck = RECHECK_HOST;
                 }
-                if let Some(p) = &c.project {
-                    if watch.send(Watch::Root(p.root.clone(), p.id.clone())).is_err() {
+                if let Some(msg) = watch_of(&c) {
+                    if watch.send(msg).is_err() {
                         return;
                     }
                 }
@@ -63,5 +69,23 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
             }
             last = Some(state);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kairos_core::project::Project;
+
+    fn classified(project: bool, loose: bool) -> Classified {
+        let project = project.then(|| Project { id: "scratch".into(), root: "/home/ada/scratch".into() });
+        Classified { class: Class::AgentTerminal, project, app: String::new(), testing: None, loose }
+    }
+
+    #[test]
+    fn a_plain_folder_an_agent_runs_in_is_noted_not_watched() {
+        assert!(matches!(watch_of(&classified(true, true)), Some(Watch::Seen(root, id)) if root.ends_with("scratch") && id == "scratch"));
+        assert!(matches!(watch_of(&classified(true, false)), Some(Watch::Root(..))));
+        assert!(watch_of(&classified(false, false)).is_none());
     }
 }

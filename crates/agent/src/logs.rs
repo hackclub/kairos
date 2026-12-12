@@ -53,6 +53,15 @@ pub(crate) fn cached_project(cache: &mut Lookups, cwd: &PathBuf) -> Option<Proje
     p
 }
 
+// A session's folder, or where a file it changed is: a project git and project files give, else the plain folder an agent
+// works in, which only the agents' own facts name (true), so it is never watched.
+fn session_project(projects: &mut Lookups, dir: &Path) -> Option<(Project, bool)> {
+    match cached_project(projects, &dir.to_path_buf()) {
+        Some(p) => Some((p, false)),
+        None => loose_project(dir).map(|p| (p, true)),
+    }
+}
+
 // A file path as parts, from text so a Windows path reads the same on every OS: `\` separates
 // parts only in drive (`C:\`) and UNC (`\\host\`, `\\?\`) paths, `.` and `..` are resolved.
 struct Abs {
@@ -152,18 +161,19 @@ fn event_of(f: Found, harness: &str, ex: &Exclusions, projects: &mut Lookups, wa
                 cwd,
                 &path,
                 |file| ex.covers(file),
-                |dir| cached_project(projects, &dir.to_path_buf()).or_else(|| loose_project(dir)).filter(|p| !ex.covers(&p.root)),
+                |dir| session_project(projects, dir).map(|(p, _)| p).filter(|p| !ex.covers(&p.root)),
             );
             let (p, path) = found?;
             let _ = watch.send(Watch::Seen(p.root.clone(), p.id.clone()));
             (Some(p), Kind::AgentEdit { session, path, added, removed })
         }
         kind => {
-            let proj = f.cwd.as_ref().and_then(|c| cached_project(projects, c));
-            if let Some(p) = &proj {
-                let _ = watch.send(Watch::Root(p.root.clone(), p.id.clone()));
+            let proj = f.cwd.as_deref().and_then(|c| session_project(projects, c)).filter(|(p, loose)| !loose || !ex.covers(&p.root));
+            if let Some((p, loose)) = &proj {
+                let (root, id) = (p.root.clone(), p.id.clone());
+                let _ = watch.send(if *loose { Watch::Seen(root, id) } else { Watch::Root(root, id) });
             }
-            (proj, kind)
+            (proj.map(|(p, _)| p), kind)
         }
     };
     let mut e = Event::new(f.ts, proj.map(|p| p.id), kind);
@@ -438,5 +448,122 @@ mod tests {
         assert!(edit("secret.txt").is_none());
         assert!(edit("secret.txt.bak").is_some());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    // A visible folder in the real home, where the plain-folder rule looks. Removed when dropped.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new(tag: &str, dirs: &[&str]) -> Home {
+            let home = dirs::home_dir().unwrap().join(format!("kairos-plain-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&home);
+            for dir in dirs {
+                fs::create_dir_all(home.join(dir)).unwrap();
+            }
+            Home(home)
+        }
+
+        fn id(&self) -> String {
+            self.0.file_name().unwrap().to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn prompt_kind() -> Kind {
+        Kind::Prompt { words: 12, pasted: false, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }
+    }
+
+    fn found(cwd: &Path, kind: Kind) -> Found {
+        Found { ts: 1.0, cwd: Some(cwd.to_path_buf()), kind }
+    }
+
+    #[test]
+    fn a_session_in_a_plain_folder_is_that_folder_and_it_is_noted_not_watched() {
+        let home = Home::new("session", &["a/b"]);
+        let elsewhere = Home::new("elsewhere", &["x"]);
+        let ex = Exclusions::default();
+        let (watch, roots) = std::sync::mpsc::channel();
+        let mut cache = Lookups::new();
+        let edit = Kind::AgentEdit { session: "s".into(), path: elsewhere.0.join("x/y.txt").to_string_lossy().into_owned(), added: 1, removed: 0 };
+        let reply = Kind::ReplyDone { session: "s".into(), reply_words: 4, tools: 0, files_changed: 0, model: None };
+        let start = Kind::AgentStart { session: "s".into() };
+        for (kind, id) in [(prompt_kind(), home.id()), (reply, home.id()), (start, home.id()), (edit, elsewhere.id())] {
+            let e = event_of(found(&home.0.join("a/b"), kind), "claude-code", &ex, &mut cache, &watch).unwrap();
+            assert_eq!(e.project.as_deref(), Some(id.as_str()));
+            assert!(matches!(roots.try_recv(), Ok(Watch::Seen(..))), "a plain folder is never watched");
+        }
+        assert!(roots.try_recv().is_err());
+        let again = event_of(found(&home.0.join("a"), prompt_kind()), "codex", &ex, &mut Lookups::new(), &watch).unwrap();
+        assert_eq!(again.project, Some(home.id()), "the same name after a restart, and from another folder in it");
+    }
+
+    #[test]
+    fn a_session_prompt_and_its_edits_in_one_plain_folder_share_one_id() {
+        let home = Home::new("same", &["deep/er"]);
+        let ex = Exclusions::default();
+        let (watch, _roots) = std::sync::mpsc::channel();
+        let mut cache = Lookups::new();
+        let file = home.0.join("deep/notes.txt").to_string_lossy().into_owned();
+        let edit = Kind::AgentEdit { session: "s".into(), path: file, added: 1, removed: 0 };
+        let prompt = event_of(found(&home.0.join("deep/er"), prompt_kind()), "claude-code", &ex, &mut cache, &watch).unwrap();
+        let edited = event_of(found(&home.0, edit), "claude-code", &ex, &mut cache, &watch).unwrap();
+        assert_eq!(prompt.project, Some(home.id()));
+        assert_eq!(prompt.project, edited.project);
+    }
+
+    #[test]
+    fn code_folders_and_holders_are_no_session_project() {
+        let ex = Exclusions::default();
+        let (watch, roots) = std::sync::mpsc::channel();
+        let home = dirs::home_dir().unwrap();
+        let mut cache = Lookups::new();
+        for dir in [home.clone(), home.join("Projects"), home.join("Documents"), home.join("code")] {
+            let e = event_of(found(&dir, prompt_kind()), "claude-code", &ex, &mut cache, &watch).unwrap();
+            assert_eq!(e.project, None, "{dir:?}");
+        }
+        assert!(roots.try_recv().is_err());
+    }
+
+    fn save_event(ts: f64) -> Event {
+        let kind = Kind::Heartbeat { at: ts, editor: Some("vscode".into()), language: None, category: None, path: Some("a.rs".into()), write: true, ai_lines: None, human_lines: None, cursor: None };
+        Event::new(ts, Some("o/r".into()), kind)
+    }
+
+    // o/r open in the editor and scrolled for ten minutes while an agent works from t = 30 to 600 in `cwd`.
+    fn editing_in_o_r(cwd: &Path, with_save: bool) -> (Option<String>, f64) {
+        use kairos_core::credit::{credit_v13, CreditClass};
+        let ex = Exclusions::default();
+        let (watch, _roots) = std::sync::mpsc::channel();
+        let mut cache = Lookups::new();
+        let mut events = vec![Event::new(0.0, Some("o/r".into()), Kind::Focus { class: kairos_core::event::Class::Editor, app: None, testing: None })];
+        for m in 1..=10 {
+            events.push(Event::new(60.0 * f64::from(m), None, Kind::Present { input: Some("f".repeat(15)), keys: None, injected: None }));
+        }
+        let at = |ts: f64, kind: Kind| Found { ts, cwd: Some(cwd.to_path_buf()), kind };
+        let reply = Kind::ReplyDone { session: "s".into(), reply_words: 0, tools: 0, files_changed: 0, model: None };
+        let turn: Vec<Event> = [at(30.0, prompt_kind()), at(600.0, reply)].into_iter().filter_map(|f| event_of(f, "claude-code", &ex, &mut cache, &watch)).collect();
+        let project = turn[0].project.clone();
+        events.extend(turn);
+        events.extend(with_save.then(|| save_event(200.0)));
+        let credits = credit_v13(&events);
+        let secs = credits.iter().filter(|c| c.class == CreditClass::Editing).map(|c| (c.end.min(600.0) - c.start.max(30.0)).max(0.0)).sum();
+        (project, secs)
+    }
+
+    #[test]
+    fn an_agent_in_a_folder_holding_the_open_project_still_gates_its_editor_time() {
+        let work = Home::new("parent", &["o/.git", "notes"]);
+        let play = Home::new("plain", &["x"]);
+        let (project, editing) = editing_in_o_r(&work.0.join("notes"), false);
+        assert_eq!((project, editing), (None, 0.0), "scrolling while it works is watching");
+        let (project, _) = editing_in_o_r(&play.0.join("x"), false);
+        assert_eq!(project, Some(play.id()), "a plain folder with nothing inside is named");
+        let (_, saved) = editing_in_o_r(&work.0.join("notes"), true);
+        assert_eq!(saved, 240.0, "a save of their own still vouches for two minutes either side");
     }
 }
