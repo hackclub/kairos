@@ -793,17 +793,6 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, folder: &Path) 
         Ok(false)
     };
     let mut log = String::new();
-    // Without a folder of its own choosing, the dialog makes the project in Documents/ChatGPT under the project's name,
-    // so that is a link to the lab's folder (the folder panel never took the path here).
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).context("no home folder")?;
-    let base = home.join("Documents").join("ChatGPT");
-    fs::create_dir_all(&base)?;
-    let link = base.join(project);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(folder, &link)?;
-    #[cfg(windows)]
-    output(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(folder))?;
-    log += &format!("{} links to {}\n", link.display(), folder.display());
     let clicked = page.ax_click(&["button"], "Choose project")?;
     let opened = clicked && wait(page, "textbox", "Project name", 10)?;
     log += &format!("Choose project clicked {clicked}, the dialog is open: {opened}\n");
@@ -818,6 +807,18 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, folder: &Path) 
     log += &format!("Create project clicked {create}\n");
     sleep(Duration::from_secs(3));
     ax_lines(page, &run.join("ax-after-add.txt"));
+    // With no folder picked it makes the project's own, in Documents/ChatGPT (the folder panel never took the path), and
+    // names it in the trust question. That folder becomes a link to the lab's.
+    let made = page.ax()?.into_iter().find(|(r, n, _)| r == "StaticText" && n.contains("ChatGPT") && (n.starts_with('/') || n.contains(":\\")));
+    if let Some((_, made, _)) = made {
+        let made = PathBuf::from(made);
+        let _ = fs::remove_dir(&made);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder, &made)?;
+        #[cfg(windows)]
+        output(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&made).arg(folder))?;
+        log += &format!("{} links to {}\n", made.display(), folder.display());
+    }
     // It asks whether to trust the folder.
     let trusted = page.ax_click(&["button"], "Trust folder")?;
     log += &format!("Trust folder clicked {trusted}\n");
