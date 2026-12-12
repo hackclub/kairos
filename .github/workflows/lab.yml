@@ -18,10 +18,10 @@ env:
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all.
   ONLY: ''
-  SYSTEMS: macos
+  SYSTEMS: ''
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), or ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39).
-  VERSIONS: ci/try.txt
+  VERSIONS: versions.txt
   # A VS Code version for the editor runs, empty for the newest.
   VSCODE: '1.149.0'
   GITHUB_TOKEN: ${{ github.token }}
