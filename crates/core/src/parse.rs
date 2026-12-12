@@ -229,6 +229,12 @@ pub(crate) fn timestamp(e: &Value) -> Option<f64> {
 pub(crate) enum UserLine {
     Prompt(String),
     Interrupt,
+    // A finished background task or subagent, or any other message the harness sends that no person typed.
+    Wake,
+    // What a skill, a command or a hook adds on its own (`isMeta`).
+    Injected,
+    // A slash command a person typed, as "/name args".
+    Command(String),
     Other,
 }
 
@@ -236,8 +242,45 @@ pub(crate) fn user_line(e: &Value) -> UserLine {
     match classify(e) {
         Kind::Prompt(t) => UserLine::Prompt(t),
         Kind::Interrupt => UserLine::Interrupt,
-        Kind::Other => UserLine::Other,
+        Kind::Other => injected(e),
     }
+}
+
+fn injected(e: &Value) -> UserLine {
+    if e.get("type").and_then(Value::as_str) != Some("user") || e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+        return UserLine::Other;
+    }
+    let text = match e.pointer("/message/content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) if !blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")) => {
+            blocks.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ")
+        }
+        _ => return UserLine::Other,
+    };
+    let text = strip_reminders(&text);
+    let text = text.trim();
+    if text.is_empty() {
+        return UserLine::Other;
+    }
+    let from = e.pointer("/origin/kind").and_then(Value::as_str);
+    if from.map_or(text.starts_with("<task-notification>"), |k| k != "human") {
+        return UserLine::Wake;
+    }
+    let meta = e.get("isMeta").and_then(Value::as_bool) == Some(true);
+    if let (false, true, Some(name)) = (meta, text.starts_with("<command-"), tag(text, "command-name").map(str::trim)) {
+        let args = tag(text, "command-args").map(|a| unwrap_pastes(a.trim())).unwrap_or_default();
+        let line = format!("{}{name} {args}", if name.starts_with('/') { "" } else { "/" });
+        return UserLine::Command(line.trim_end().to_string());
+    }
+    if meta && !text.starts_with("<local-command") {
+        return UserLine::Injected;
+    }
+    UserLine::Other
+}
+
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let rest = &text[text.find(&format!("<{name}>"))? + name.len() + 2..];
+    Some(&rest[..rest.find(&format!("</{name}>"))?])
 }
 
 fn classify(e: &Value) -> Kind {

@@ -68,6 +68,9 @@ const COWORK: &str = "local-agent-mode-sessions";
 const PROOF_WAIT: f64 = 10.0;
 // An API error can be the last line of a turn. Agents were seen carrying on after one (after `/login`, say) within 40 s.
 const ERROR_WAIT: f64 = 60.0;
+// The model answers a wake-up within seconds (6 minutes at the longest in one person's logs), and a skill's text follows its command at once.
+const WAKE_WAIT: f64 = 600.0;
+const COMMAND_WAIT: f64 = 5.0;
 
 pub(crate) fn skip(p: &Path) -> bool {
     let has = |name: &str| p.components().any(|c| c.as_os_str() == name);
@@ -118,6 +121,12 @@ struct Turn {
     t3_prompt: Option<f64>,
     error_at: Option<f64>,
     errored: bool,
+    // The last turn came from something a person typed. A background task or subagent finishing, or a hook, can wake the
+    // agent after its reply, and what it does then is a turn that starts at that message.
+    resumable: bool,
+    woke: Option<f64>,
+    // A slash command a person typed, until the text its skill or command injects shows the agent has work to do.
+    command: Option<(f64, Value, String)>,
 }
 
 impl Turn {
@@ -129,7 +138,7 @@ impl Turn {
         json!({
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
-            "t3_prompt": self.t3_prompt,
+            "t3_prompt": self.t3_prompt, "open": self.open, "resumable": self.resumable, "woke": self.woke,
         })
     }
 
@@ -138,7 +147,9 @@ impl Turn {
             session: v.get("session").and_then(Value::as_str).unwrap_or_default().to_string(),
             cwd: v.get("cwd").and_then(Value::as_str).map(PathBuf::from),
             armed: v.get("armed").and_then(Value::as_bool).unwrap_or(false),
-            open: true,
+            open: v.get("open").and_then(Value::as_bool).unwrap_or(true),
+            resumable: v.get("resumable").and_then(Value::as_bool).unwrap_or(false),
+            woke: v.get("woke").and_then(Value::as_f64),
             last_ts: v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0),
             reply_words: v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize,
             tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
@@ -169,6 +180,7 @@ impl Turn {
             restoring: std::mem::take(&mut self.restoring),
             asks: std::mem::take(&mut self.asks),
             t3_prompt: self.t3_prompt,
+            resumable: self.resumable,
             open: true,
             ..Turn::default()
         }
@@ -484,28 +496,37 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         UserLine::Prompt(text) => {
             let last = turn.last_ts;
             turn.close(last.min(ts), out);
+            turn.woke = None;
+            turn.command = None;
             if sdk(e) && !typed {
+                turn.resumable = false;
                 return;
             }
             if t3_typed(turn, e, &text, ts, t3) == Some(false) {
+                if woke_thread(&text) {
+                    wake(turn, ts);
+                } else {
+                    turn.resumable = false;
+                }
                 return;
             }
-            let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
-            let (words, pasted) = prompt_stats(&text);
-            let shape = Some(prompt_shape(&text));
-            let text_hash = prompt_hash(&session, &text);
-            *turn = Turn { armed: true, last_ts: ts, ..turn.next(session.clone()) };
-            out.push(Found {
-                ts,
-                cwd: turn.start(),
-                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/origin/kind"), permissions: permissions(e), text_hash, sent: sent_at(e, ts) },
-            });
+            start(turn, e, &text, ts, ts, out);
             return;
         }
         UserLine::Interrupt => {
             turn.close(ts, out);
+            turn.woke = None;
+            turn.command = None;
             return;
         }
+        UserLine::Wake => wake(turn, ts),
+        UserLine::Command(text) => {
+            turn.command = (!turn.open && !sdk(e) && e.get("entrypoint").and_then(Value::as_str) != Some("t3-code")).then(|| (ts, e.clone(), text));
+        }
+        UserLine::Injected => match turn.command.take().filter(|c| ts - c.0 <= COMMAND_WAIT) {
+            Some((at, c, text)) => start(turn, &c, &text, at, ts, out),
+            None => wake(turn, ts),
+        },
         UserLine::Other => {}
     }
     if ty == "attachment" {
@@ -515,25 +536,21 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
                 turn.errored = false;
                 return;
             }
-            let text = unwrap_pastes(&text);
-            let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
-            let (words, pasted) = prompt_stats(&text);
-            let shape = Some(prompt_shape(&text));
-            let text_hash = prompt_hash(&session, &text);
-            out.push(Found {
-                ts,
-                cwd: turn.start(),
-                kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, "/attachment/origin/kind"), permissions: permissions(e), text_hash, sent: None },
-            });
+            out.push(prompt(turn, e, &unwrap_pastes(&text), ts, None, "/attachment/origin/kind"));
         }
         return;
     }
     let error = e.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
     let synthetic = e.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>");
-    if ty == "assistant" && !error && !synthetic && turn.errored && !turn.open {
-        let session = std::mem::take(&mut turn.session);
-        *turn = turn.next(session);
-        out.push(Found { ts, cwd: turn.start(), kind: Kind::AgentStart { session: turn.session.clone() } });
+    let carried = ty == "assistant" && !error && !synthetic;
+    if ty == "assistant" && !turn.open {
+        turn.command = None;
+        let woke = turn.woke.take().filter(|at| carried && ts - at <= WAKE_WAIT);
+        if woke.is_some() || (carried && turn.errored) {
+            let session = e.get("sessionId").and_then(Value::as_str).map_or_else(|| std::mem::take(&mut turn.session), str::to_string);
+            *turn = turn.next(session);
+            out.push(Found { ts: woke.unwrap_or(ts), cwd: turn.start(), kind: Kind::AgentStart { session: turn.session.clone() } });
+        }
     }
     if !turn.open {
         return;
@@ -602,6 +619,33 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         }
         _ => {}
     }
+}
+
+// A message that wakes the agent after its reply starts a turn when the model answers it, if a person's prompt came before.
+fn wake(turn: &mut Turn, ts: f64) {
+    turn.command = None;
+    if !turn.open && turn.resumable {
+        turn.woke = Some(ts);
+    }
+}
+
+fn prompt(turn: &Turn, e: &Value, text: &str, ts: f64, sent: Option<f64>, origin: &str) -> Found {
+    let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
+    let (words, pasted) = prompt_stats(text);
+    let shape = Some(prompt_shape(text));
+    let text_hash = prompt_hash(&session, text);
+    Found {
+        ts,
+        cwd: turn.start(),
+        kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, origin), permissions: permissions(e), text_hash, sent },
+    }
+}
+
+// A prompt a person typed opens a turn; the agent's first tool call says it began.
+fn start(turn: &mut Turn, e: &Value, text: &str, ts: f64, seen: f64, out: &mut Vec<Found>) {
+    let session = e.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
+    *turn = Turn { armed: true, last_ts: seen, resumable: true, ..turn.next(session) };
+    out.push(prompt(turn, e, text, ts, sent_at(e, ts), "/origin/kind"));
 }
 
 // A prompt typed while the agent was still running gets folded into the running turn.
@@ -680,7 +724,7 @@ impl Source for Claude {
         if let Some(m) = state.as_object_mut() {
             m.insert("seen".into(), json!(self.seen.order));
             let open: Map<String, Value> =
-                self.turns.iter().filter(|(_, t)| t.open).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
+                self.turns.iter().filter(|(_, t)| t.open || t.resumable).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
             m.insert("turns".into(), Value::Object(open));
         }
         state
@@ -1621,5 +1665,168 @@ mod tests {
         let result = decided(result("w1", "null"), "user_temporary");
         let got = answers(&run(&[P, &call, &result, DONE]));
         assert!(matches!(got[0].1, Kind::Answered { shown_words: SHOWN_CAP, .. }), "{got:?}");
+    }
+
+    const WAKE: &str = r#"{"type":"user","sessionId":"s1","cwd":"/w/p","timestamp":"2026-11-19T10:05:00Z","origin":{"kind":"task-notification","producer":"session-task"},"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
+    const INT: &str = r#"{"type":"user","timestamp":"2026-11-19T10:05:10Z","message":{"role":"user","content":"[Request interrupted by user]"}}"#;
+
+    fn later(line: &str, from: &str, to: &str) -> String {
+        line.replace(&format!("2026-11-19T{from}Z"), &format!("2026-11-19T{to}Z"))
+    }
+
+    fn typed_turn() -> Vec<String> {
+        [P, TOOL, RES, DONE, DUR].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn a_task_finishing_after_the_reply_wakes_the_agent_for_a_turn_nobody_typed() {
+        let (tool, done) = (later(TOOL, "10:00:05", "10:05:03"), later(DONE, "10:01:00", "10:05:30"));
+        let mut lines = typed_turn();
+        lines.extend([WAKE.to_string(), tool.clone(), later(RES, "10:00:06", "10:05:04"), done.clone(), DUR.to_string()]);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let out = run(&lines);
+        assert_eq!(
+            at(&out),
+            [
+                ("prompt", base("10:00:00")),
+                ("agent_start", base("10:00:05")),
+                ("reply_done", base("10:01:00")),
+                ("agent_start", base("10:05:00")),
+                ("reply_done", base("10:05:30"))
+            ]
+        );
+        let Kind::ReplyDone { reply_words, tools, files_changed, session, .. } = &out[4].kind else { panic!() };
+        assert_eq!((*reply_words, *tools, *files_changed, session.as_str()), (4, 1, 1, "s1"), "the wake's turn counts its own work");
+
+        let mid = [P, TOOL, WAKE, RES, &done];
+        assert_eq!(names(&run(&mid)).iter().map(|n| n.0).collect::<Vec<_>>(), ["prompt", "agent_start", "reply_done"], "a wake-up in a running turn is that turn");
+
+        assert_eq!(run(&lines[..6]).len(), 3, "a wake-up the model doesn't answer is nothing");
+        let slow = later(&tool, "10:05:03", "10:15:30");
+        assert_eq!(run(&[P, TOOL, DONE, DUR, WAKE, &slow]).len(), 3, "an answer minutes later isn't the wake-up's");
+        assert_eq!(run(&[WAKE, &tool, &done]).len(), 0, "no typed turn before it");
+    }
+
+    #[test]
+    fn a_wake_up_the_model_answers_starts_the_turn_at_the_newest_one_and_an_interrupt_drops_it() {
+        let (tool, done) = (later(TOOL, "10:00:05", "10:07:03"), later(DONE, "10:01:00", "10:07:30"));
+        let wake2 = later(WAKE, "10:05:00", "10:07:00");
+        let out = run(&[P, TOOL, DONE, DUR, WAKE, &wake2, &tool, &done]);
+        assert_eq!(at(&out)[3..], [("agent_start", base("10:07:00")), ("reply_done", base("10:07:30"))]);
+        assert_eq!(run(&[P, TOOL, DONE, DUR, WAKE, INT, &tool, &done]).len(), 3);
+        let again = later(WAKE, "10:05:00", "10:09:00");
+        let tool2 = later(TOOL, "10:00:05", "10:09:02");
+        let out = run(&[P, TOOL, DONE, DUR, WAKE, &tool, &done, DUR, &again, &tool2, &later(DONE, "10:01:00", "10:09:20")]);
+        assert_eq!(out.iter().filter(|f| f.kind.name() == "prompt").count(), 1, "wake-ups earn no typing");
+        assert_eq!(at(&out).iter().filter(|(k, _)| *k == "agent_start").count(), 3);
+    }
+
+    #[test]
+    fn a_wake_up_after_an_api_error_starts_where_it_woke_and_runs_once() {
+        let (tool, done) = (later(TOOL, "10:00:05", "10:05:03"), later(DONE, "10:01:00", "10:05:30"));
+        let dur = DUR.replace("10:01:01", "10:00:11");
+        let out = run(&[P, TOOL, RES, ERR, &dur, WAKE, &tool, &done]);
+        assert_eq!(at(&out)[3..], [("agent_start", base("10:05:00")), ("reply_done", base("10:05:30"))]);
+        let error = later(ERR, "10:00:10", "10:05:02");
+        let out = run(&[P, TOOL, DONE, DUR, WAKE, &error, &tool, &done]);
+        assert_eq!(at(&out).len(), 3, "an api error isn't the answer, and the wake-up doesn't wait for a later one");
+    }
+
+    #[test]
+    fn a_wake_up_survives_a_restart_in_any_line() {
+        let (tool, done) = (later(TOOL, "10:00:05", "10:05:03"), later(DONE, "10:01:00", "10:05:30"));
+        let mut lines = typed_turn();
+        lines.extend([WAKE.to_string(), tool, later(RES, "10:00:06", "10:05:04"), done, DUR.to_string()]);
+        let tagged: Vec<String> = lines.iter().enumerate().map(|(i, l)| tag(l, &format!("u{i}"), "s1")).collect();
+        let whole = {
+            let (dir, f, mut src) = source("wake-whole");
+            append(&f, &tagged);
+            let out = src.poll_at(base("10:10:00"));
+            let _ = std::fs::remove_dir_all(&dir);
+            at(&out)
+        };
+        assert_eq!(whole.len(), 5);
+        for cut in 1..tagged.len() {
+            let (dir, f, mut src) = source(&format!("wake-{cut}"));
+            append(&f, &tagged[..cut]);
+            let mut out = src.poll_at(base("10:10:00"));
+            let state = src.state();
+            let mut src = Claude::without_t3(vec![dir.join("projects")]);
+            src.restore(&state);
+            append(&f, &tagged[cut..]);
+            out.extend(src.poll_at(base("10:10:00")));
+            assert_eq!(at(&out), whole, "cut after {cut}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    const CMD: &str = r#"{"type":"user","sessionId":"s1","cwd":"/w/p","version":"2.1.330","timestamp":"2026-11-19T10:00:00Z","message":{"role":"user","content":"<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>the parser change</command-args>"}}"#;
+    const STDOUT: &str = r#"{"type":"user","sessionId":"s1","timestamp":"2026-11-19T10:00:00Z","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}}"#;
+    const META: &str = r#"{"type":"user","sessionId":"s1","isMeta":true,"timestamp":"2026-11-19T10:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Review the parser change and report what you find."}]}}"#;
+
+    fn typed_words(out: &[Found]) -> Vec<usize> {
+        out.iter().filter_map(|f| if let Kind::Prompt { words, .. } = f.kind { Some(words) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_slash_command_a_person_typed_is_a_typed_prompt_and_what_it_injects_is_not() {
+        let out = run(&[CMD, STDOUT, META, TOOL, RES, DONE, DUR]);
+        assert_eq!(at(&out), [("prompt", base("10:00:00")), ("agent_start", base("10:00:05")), ("reply_done", base("10:01:00"))]);
+        assert_eq!(typed_words(&out), [4], "the command and its arguments, not the text it injects");
+        assert!(matches!(&out[0].kind, Kind::Prompt { version: Some(v), .. } if v == "2.1.330"));
+
+        let clear = later(CMD, "10:00:00", "10:05:00").replace("review", "clear").replace("the parser change", "");
+        let human = later(P, "10:00:00", "10:05:20");
+        let out = run(&[&clear, &later(STDOUT, "10:00:00", "10:05:00"), &human, TOOL, DONE]);
+        assert_eq!(typed_words(&out), [7], "a command that only runs locally is no prompt");
+
+        let wake = later(META, "10:00:00", "10:05:00");
+        let (tool, done) = (later(TOOL, "10:00:05", "10:05:03"), later(DONE, "10:01:00", "10:05:30"));
+        let out = run(&[P, TOOL, DONE, DUR, &wake, &tool, &done]);
+        assert_eq!(at(&out)[3..], [("agent_start", base("10:05:00")), ("reply_done", base("10:05:30"))], "text a hook or skill adds on its own wakes the agent");
+        assert_eq!(typed_words(&out), [7]);
+
+        let (cmd, slow) = (later(CMD, "10:00:00", "10:05:00"), later(META, "10:00:00", "10:05:30"));
+        let (tool, done) = (later(&tool, "10:05:03", "10:05:33"), later(&done, "10:05:30", "10:05:50"));
+        let out = run(&[P, TOOL, DONE, DUR, &cmd, &slow, &tool, &done]);
+        assert_eq!(typed_words(&out), [7], "text long after a command isn't its own");
+        assert_eq!(at(&out)[3..], [("agent_start", base("10:05:30")), ("reply_done", base("10:05:50"))]);
+
+        let sdk_out = run(&[&sdk(CMD), STDOUT, META, TOOL, DONE]);
+        assert!(sdk_out.is_empty(), "{:?}", at(&sdk_out));
+        let mid = run(&[P, TOOL, &later(CMD, "10:00:00", "10:00:06"), META, DONE]);
+        assert_eq!(typed_words(&mid), [7], "a command typed over a running turn is not a prompt");
+    }
+
+    #[test]
+    fn a_wake_up_t3_code_sends_is_no_prompt_and_the_turn_the_agent_answers_it_with_is_agent_time() {
+        let mut store = super::super::t3code::tests::store("claude-woke-turn");
+        store.thread("p1", "s1");
+        store.message("p1", 10, "user", "web", "");
+        let mut t3 = T3Code::new(vec![store.path.clone()]);
+        let day = |l: &str| l.replace("2026-11-19T10:", "2026-11-07T05:");
+        let from_t3 = |l: &str| l.replacen(r#"{"type":"#, r#"{"entrypoint":"t3-code","type":"#, 1);
+        let wake = r#"{"type":"user","sessionId":"s1","timestamp":"2026-11-07T05:05:00Z","message":{"role":"user","content":"Delegated task node:delegate-1 finished, here is what it found"}}"#;
+        let lines = [
+            from_t3(&day(&P.replace("10:00:00", "10:00:11"))),
+            day(TOOL),
+            day(DONE),
+            from_t3(wake),
+            day(&later(TOOL, "10:00:05", "10:05:03")),
+            day(&later(DONE, "10:01:00", "10:05:30")),
+        ];
+        let (mut t, mut out) = (Turn::default(), Vec::new());
+        for l in &lines {
+            feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
+        }
+        assert_eq!(out.iter().map(|f| f.kind.name()).collect::<Vec<_>>(), ["prompt", "agent_start", "reply_done", "agent_start", "reply_done"]);
+        assert_eq!(out[3].ts, crate::parse::timestamp(&serde_json::from_str::<Value>(wake).unwrap()).unwrap());
+        let unknown = from_t3(&day(&P.replace("10:00:00", "10:04:00")));
+        let mut t = Turn::load(Path::new("/x/s1.jsonl"), &t.save());
+        let mut out = Vec::new();
+        for l in [&unknown, &day(&later(TOOL, "10:00:05", "10:04:03")), &day(&later(DONE, "10:01:00", "10:04:30"))] {
+            feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
+        }
+        assert!(out.is_empty(), "a prompt the store doesn't show typed is no wake-up and ends them: {:?}", at(&out));
     }
 }
