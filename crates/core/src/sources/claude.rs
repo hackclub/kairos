@@ -329,8 +329,8 @@ fn sdk_prompt<'a>(turn: &Turn, e: &'a Value) -> Option<(&'a str, f64)> {
     Some((e.get("sessionId").and_then(Value::as_str).unwrap_or_default(), timestamp(e)?))
 }
 
-// Whether T3 Code's store says a person typed the prompt T3 Code handed to Claude Code on this line. `None` off T3 Code or
-// when the store doesn't show it.
+// Whether T3 Code's store says a person typed the prompt T3 Code handed to Claude Code on this line. `None` off T3 Code
+// (or while its store is locked); a store that can't say counts as nobody typing it.
 fn t3_typed(turn: &mut Turn, e: &Value, text: &str, ts: f64, t3: &mut T3Code) -> Option<bool> {
     if e.get("entrypoint").and_then(Value::as_str) != Some("t3-code") {
         return None;
@@ -660,7 +660,9 @@ fn queued_prompt(e: &Value) -> Option<(String, bool)> {
 
 impl Source for Claude {
     fn health(&mut self) -> super::Health {
-        self.tail.health()
+        let mut health = self.tail.health();
+        health.unreadable += self.t3.take_unreadable();
+        health
     }
 
     fn harness(&self) -> &'static str {
@@ -1039,13 +1041,15 @@ mod tests {
     }
 
     #[test]
-    fn desktop_vscode_and_t3_prompts_count_but_sdk_compact_and_sidechains_do_not() {
-        for ep in ["claude-desktop", "claude-vscode", "t3-code", "local-agent"] {
+    fn desktop_and_vscode_prompts_count_but_sdk_compact_sidechains_and_t3_without_its_store_do_not() {
+        for ep in ["claude-desktop", "claude-vscode", "local-agent"] {
             let p = P.replace(r#""type":"user","#, &format!(r#""type":"user","entrypoint":"{ep}","#));
             assert_eq!(run(&[&p, TOOL, RES, DONE]).len(), 3, "{ep}");
         }
         let sdk = P.replace(r#""type":"user","#, r#""type":"user","entrypoint":"sdk-cli","#);
         assert!(run(&[&sdk, TOOL, RES, DONE]).is_empty());
+        let t3 = P.replace(r#""type":"user","#, r#""type":"user","entrypoint":"t3-code","#);
+        assert!(run(&[&t3]).is_empty(), "nothing says a person typed it");
         let compact = P.replace(r#""type":"user","#, r#""type":"user","isCompactSummary":true,"#);
         assert!(run(&[&compact, TOOL, RES, DONE]).is_empty());
         let side = P.replace(r#""type":"user","#, r#""type":"user","isSidechain":true,"#);
@@ -1086,12 +1090,18 @@ mod tests {
             }
             assert_eq!(out.iter().map(|f| f.kind.name()).collect::<Vec<_>>(), kinds, "{first} {second}");
         }
-        // A session T3 Code's store does not know stays as it was.
+        // A session T3 Code's store does not know is not one a person typed in the app.
         let s = super::super::t3code::tests::store("claude-other");
         let mut t3 = T3Code::new(vec![s.path.clone()]);
         let (mut t, mut out) = (Turn::default(), Vec::new());
         feed(&mut t, &serde_json::from_str(&lines[0]).unwrap(), false, &mut t3, &mut out);
-        assert_eq!(out.len(), 1);
+        assert!(out.is_empty());
+        assert_eq!(t3.take_unreadable(), 0, "a store that reads fine is no problem");
+        // Nor is one when there is no store to ask.
+        let mut gone = T3Code::new(vec![s.path.with_file_name("gone.sqlite")]);
+        feed(&mut t, &serde_json::from_str(&lines[0]).unwrap(), false, &mut gone, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(gone.take_unreadable(), 1);
     }
 
     #[test]

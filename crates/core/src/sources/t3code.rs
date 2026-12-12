@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -95,42 +95,61 @@ struct Item {
 
 pub struct T3Code {
     dbs: Vec<PathBuf>,
-    unknown: HashSet<String>,
+    // Sessions the store didn't list, by how many prompts asked: the second miss, or one that was no longer fresh, is final.
+    unknown: HashMap<String, u8>,
+    unreadable: u64,
 }
 
 impl T3Code {
     pub fn new(dbs: Vec<PathBuf>) -> T3Code {
-        T3Code { dbs, unknown: HashSet::new() }
+        T3Code { dbs, unknown: HashMap::new(), unreadable: 0 }
+    }
+
+    /// The prompts since the last call that T3 Code's store couldn't judge (no store, a layout this does not know, messages
+    /// with no sender), for the reader's health.
+    pub fn take_unreadable(&mut self) -> u64 {
+        std::mem::take(&mut self.unreadable)
     }
 
     /// Whether the prompt an agent got at `ts` in `session` is one a person typed in the T3 Code app. `after` is the
-    /// prompt before it in the session. `None` when T3 Code's store does not say: no store, a layout this does not
-    /// know, a session it never heard of, or a store it has locked.
+    /// prompt before it in the session. Not typed when the store can't say: no store, a layout this does not know, messages
+    /// with no sender, or a session it never heard of. `None` only while the store is locked.
     pub fn typed(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
-        if self.unknown.contains(session) {
-            return None;
+        if self.unknown.get(session).is_some_and(|&misses| misses >= 2) {
+            return Some(false);
         }
         let fresh = SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| now.as_secs_f64() - ts < FRESH_SECS);
-        let mut locked = false;
+        let (mut locked, mut broken) = (false, false);
         for attempt in 0..TRIES {
-            locked = false;
+            (locked, broken) = (false, false);
             for db in &self.dbs {
                 match items(db, session) {
-                    Ok(Some(items)) => return verdict(&items, after, ts),
+                    Ok(Some(items)) => {
+                        return Some(verdict(&items, after, ts).unwrap_or_else(|| {
+                            self.unreadable += 1;
+                            false
+                        }));
+                    }
                     Ok(None) => {}
-                    Err(e) => locked |= matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)),
+                    Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) => locked = true,
+                    Err(_) => broken = true,
                 }
             }
-            if !fresh || attempt + 1 == TRIES || !self.dbs.iter().any(|db| db.exists()) {
+            let stored = self.dbs.iter().any(|db| db.exists());
+            broken |= !stored && !self.dbs.is_empty();
+            if !fresh || attempt + 1 == TRIES || !stored {
                 break;
             }
             thread::sleep(WAIT);
         }
         // A store T3 Code had locked may know the session next time.
-        if !locked {
-            self.unknown.insert(session.to_string());
+        if locked {
+            return None;
         }
-        None
+        self.unreadable += u64::from(broken);
+        // A new session's id can reach the store later than the wait, so the next prompt asks again.
+        *self.unknown.entry(session.to_string()).or_default() += if fresh { 1 } else { 2 };
+        Some(false)
     }
 }
 
@@ -324,8 +343,8 @@ pub(crate) mod tests {
         assert_eq!(t3.typed("s1", None, secs(11)), None);
         lock.execute_batch("COMMIT").unwrap();
         assert_eq!(t3.typed("s1", None, secs(11)), Some(true));
-        assert_eq!(t3.typed("nobody", None, secs(11)), None);
-        assert!(t3.unknown.contains("nobody"));
+        assert_eq!(t3.typed("nobody", None, secs(11)), Some(false));
+        assert!(t3.unknown.contains_key("nobody"));
     }
 
     #[test]
@@ -447,20 +466,47 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nothing_is_said_about_what_the_store_does_not_show() {
+    fn a_store_that_cannot_say_who_sent_a_prompt_means_nobody_typed_it() {
         let mut s = store("unknown");
         s.thread("p1", "s1");
-        assert_eq!(s.typed("other", None, 11), None);
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        assert_eq!(t3.typed("other", None, secs(11)), Some(false), "a session the store never heard of");
+        assert_eq!(t3.take_unreadable(), 0, "that is no problem with the store");
         // Written before T3 Code recorded who sent a message.
         s.message("p1", 10, "", "", "");
-        assert_eq!(s.typed("s1", None, 11), None);
+        assert_eq!(t3.typed("s1", None, secs(11)), Some(false));
+        assert_eq!(t3.take_unreadable(), 1);
+        assert_eq!(t3.take_unreadable(), 0, "taken once");
 
         let dir = scratch("missing");
-        assert_eq!(T3Code::new(vec![dir.join("statev2.sqlite")]).typed("s1", None, secs(11)), None);
+        let mut missing = T3Code::new(vec![dir.join("statev2.sqlite")]);
+        assert_eq!(missing.typed("s1", None, secs(11)), Some(false));
+        assert_eq!(missing.take_unreadable(), 1);
         let other = dir.join("other.sqlite");
         Connection::open(&other).unwrap().execute_batch("CREATE TABLE unrelated (x)").unwrap();
-        assert_eq!(T3Code::new(vec![other]).typed("s1", None, secs(11)), None);
+        let mut changed = T3Code::new(vec![other]);
+        assert_eq!(changed.typed("s1", None, secs(11)), Some(false));
+        assert_eq!(changed.take_unreadable(), 1);
+        let mut none = T3Code::new(Vec::new());
+        assert_eq!(none.typed("s1", None, secs(11)), Some(false));
+        assert_eq!(none.take_unreadable(), 0, "nothing was meant to be read");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_session_the_store_learns_a_moment_late_is_asked_about_again() {
+        let mut s = store("late");
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        assert_eq!(t3.typed("s1", None, now), Some(false));
+        s.thread("p1", "s1");
+        s.message("p1", 10, "user", "web", "");
+        let sent = secs(10) + 0.5;
+        assert_eq!(t3.typed("s1", None, sent + 0.5), Some(true), "not given up on after one miss");
+        assert_eq!(t3.typed("never", None, secs(11)), Some(false));
+        s.thread("p2", "never");
+        s.message("p2", 20, "user", "web", "");
+        assert_eq!(t3.typed("never", None, secs(21)), Some(false), "a session that was long gone stays so");
     }
 
     #[test]

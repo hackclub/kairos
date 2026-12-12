@@ -555,7 +555,9 @@ impl Antigravity {
 
 impl Source for Antigravity {
     fn health(&mut self) -> super::Health {
-        self.tail.health()
+        let mut health = self.tail.health();
+        health.unreadable += self.t3.as_mut().map_or(0, T3Code::take_unreadable);
+        health
     }
 
     fn name(&self) -> &'static str {
