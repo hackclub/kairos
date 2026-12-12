@@ -56,6 +56,22 @@ fn request(content: &str) -> &str {
     &rest[..end]
 }
 
+// A voice handoff is written by the app's voice agent. It quotes the conversation as `[time] user: "words"` (what the
+// person said, the same lines the app saves in voice_chats/<conversation>.json) and `[time] talker: "words"` (the voice
+// agent). Only the person's lines count. A line that doesn't parse, like one cut by the transcript, adds nothing.
+fn spoken_words(req: &str) -> Option<usize> {
+    let req = req.trim_start();
+    if !["<talker_agent_context>", "<voice_instructions>"].iter().any(|tag| req.starts_with(tag)) {
+        return None;
+    }
+    let said = |line: &str| -> Option<usize> {
+        let (stamp, rest) = line.strip_prefix('[')?.split_once("] ")?;
+        chrono::DateTime::parse_from_rfc3339(stamp).ok()?;
+        Some(words(rest.strip_prefix("user: \"")?.strip_suffix('"')?))
+    };
+    Some(req.lines().filter_map(|l| said(l.trim_end())).sum())
+}
+
 // "The user changed setting `Model Selection` from A to B. ..." The person's own words come first and may quote anything.
 pub(crate) fn selected_model(content: &str) -> Option<String> {
     const SAID: &str = "changed setting `Model Selection` from ";
@@ -453,9 +469,12 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
                 return;
             }
         }
-        let (words, pasted) = prompt_stats(req);
-        let shape = Some(prompt_shape(req));
-        if words == 0 {
+        let voice = spoken_words(req);
+        let ((words, pasted), shape) = match voice {
+            Some(spoken) => ((spoken, false), None),
+            None => (prompt_stats(req), Some(prompt_shape(req))),
+        };
+        if words == 0 && voice.is_none() {
             return;
         }
         c.armed = true;
@@ -847,6 +866,59 @@ mod tests {
         feed(&mut c, &serde_json::from_str(USER).unwrap(), None, &mut out);
         assert!(out.is_empty());
         assert_eq!(c.model.as_deref(), Some("Gemini 3.8 Flash (High)"));
+    }
+
+    fn voice(spoken: &[&str]) -> String {
+        let mut lines = String::from("<talker_agent_context>\n");
+        for (i, said) in spoken.iter().enumerate() {
+            lines += &format!("[2026-11-18T02:00:{:02}-08:00] talker: \"the voice agent talks on and on about the plan for the day\"\n", i * 2);
+            lines += &format!("[2026-11-18T02:00:{:02}-08:00] user: \"{said}\"\n", i * 2 + 1);
+        }
+        lines += "Hand off: please fix the failing parser test and then run every other check we have in this repo\n</talker_agent_context>";
+        USER.replace("please fix the failing parser test now", &lines.replace('\n', "\\n").replace('"', "\\\""))
+    }
+
+    #[test]
+    fn a_voice_handoff_counts_what_the_person_said_and_never_the_voice_agents_text() {
+        let spoken = voice(&["fix the parser", "and run the tests please"]);
+        let out = run(&[&spoken, PLAN, DONE]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        match &out[0].kind {
+            Kind::Prompt { words, pasted, shape, .. } => {
+                assert_eq!((*words, *pasted, shape.is_none()), (8, false, true));
+            }
+            k => panic!("{k:?}"),
+        }
+        let silent = run(&[&voice(&[]), PLAN, DONE]);
+        assert_eq!(names(&silent), ["prompt", "agent_start", "reply_done"]);
+        assert!(matches!(&silent[0].kind, Kind::Prompt { words: 0, .. }));
+        let cut = "<talker_agent_context>\n[2026-11-18T02:00:01-08:00] user: \"one two <truncated 9 bytes>\n[late] user: \"no\"\nuser: \"no\"\n[2026-11-18T02:00:02-08:00] user: \"three\"";
+        assert_eq!(spoken_words(cut), Some(1));
+        let typed = USER.replace("please fix the failing parser test now", "why does <talker_agent_context> show up in my prompt");
+        assert!(matches!(&run(&[&typed])[0].kind, Kind::Prompt { words: 8, shape: Some(_), .. }));
+    }
+
+    #[test]
+    fn a_voice_handoff_read_before_a_restart_keeps_its_spoken_words() {
+        let lines = [voice(&["fix the parser", "and run the tests please"]), PLAN.to_string(), DONE.to_string()];
+        let dir = std::env::temp_dir().join(format!("kairos-agy-voice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("antigravity");
+        let main = root.join("brain/c1").join(TRANSCRIPT);
+        write(&main, "");
+        write(&root.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+        let mut src = Antigravity::new(vec![root.clone()]);
+        assert!(src.poll().is_empty());
+        let text = |n: usize| lines[..n].iter().map(|l| format!("{l}\n")).collect::<String>();
+        write(&main, &text(1));
+        let mut out = src.poll();
+        let mut src2 = Antigravity::new(vec![root.clone()]);
+        src2.restore(&src.state());
+        write(&main, &text(3));
+        out.extend(src2.poll());
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        assert!(matches!(&out[0].kind, Kind::Prompt { words: 8, shape: None, .. }));
     }
 
     #[test]
