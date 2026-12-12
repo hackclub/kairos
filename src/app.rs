@@ -823,7 +823,8 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, folder: &Path) 
     // It asks whether to trust the folder.
     let trusted = page.ax_click(&["button"], "Trust folder")?;
     log += &format!("Trust folder clicked {trusted}\n");
-    sleep(Duration::from_secs(3));
+    sleep(Duration::from_secs(5));
+    ax_lines(page, &run.join("ax-added.txt"));
     Ok(log)
 }
 
