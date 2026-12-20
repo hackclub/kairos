@@ -205,7 +205,7 @@ pub fn harnesses() -> Vec<Harness> {
             file: |root, i| root.join("2026").join("11").join(format!("rollout-2026-11-19T10-00-00-{i:08x}.jsonl")),
             head: codex_head,
             turn: codex_turn,
-            make: |roots| Box::new(sources::codex::Codex::new(roots)),
+            make: |roots| Box::new(sources::codex::Codex::without_t3(roots)),
         },
         Harness {
             name: "qwen-code",
@@ -219,7 +219,7 @@ pub fn harnesses() -> Vec<Harness> {
             file: |root, i| root.join(format!("proj{i}")).join(format!("pi-{i}.jsonl")),
             head: pi_head,
             turn: pi_turn,
-            make: |roots| Box::new(sources::pi::Pi::new(roots)),
+            make: |roots| Box::new(sources::pi::Pi::without_t3(roots)),
         },
         Harness {
             name: "copilot-cli",

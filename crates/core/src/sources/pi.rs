@@ -3,8 +3,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use super::t3code::{woke_thread, T3Code};
 use super::{snapshot, uri_path, work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::parse::timestamp;
@@ -33,6 +34,9 @@ pub fn default_roots() -> Vec<PathBuf> {
 struct Turn {
     known: bool,
     foreign: bool,
+    path: String,
+    t3: bool,
+    t3_prompt: Option<f64>,
     session: String,
     cwd: Option<PathBuf>,
     // A fork copies the old session's entries, times and all, after its own header; anything older than the newest
@@ -72,6 +76,7 @@ impl Turn {
     // Tail skips history on first run, so the header line may never reach feed().
     fn head(&mut self, path: &Path) {
         self.known = true;
+        self.path = path.to_string_lossy().into_owned();
         let mut line = String::new();
         if let Ok(f) = File::open(path) {
             let _ = BufReader::new(f).read_line(&mut line);
@@ -112,6 +117,29 @@ impl Turn {
 
     fn file(&mut self, p: &str) {
         self.files.insert(self.cwd.clone().unwrap_or_default().join(p));
+    }
+
+    fn t3_typed(&mut self, text: &str, ts: f64, t3: &mut T3Code) -> Option<bool> {
+        if self.path.is_empty() {
+            return None;
+        }
+        if woke_thread(text) {
+            if self.t3 || t3.knows(&self.path) {
+                self.t3 = true;
+                return Some(false);
+            }
+            return None;
+        }
+        let res = if self.t3 {
+            t3.typed(&self.path, self.t3_prompt, ts)
+        } else {
+            t3.typed_now(&self.path, self.t3_prompt, ts)
+        };
+        if self.t3 || res.is_some() {
+            self.t3 = true;
+            self.t3_prompt = Some(ts);
+        }
+        res
     }
 }
 
@@ -164,10 +192,17 @@ fn tool_path(p: &str) -> Option<String> {
     (!p.is_empty()).then(|| p.to_string())
 }
 
-fn prompt(t: &mut Turn, m: &Value, ts: f64, out: &mut Vec<Found>) {
+fn prompt(t: &mut Turn, m: &Value, ts: f64, t3: &mut T3Code, out: &mut Vec<Found>) {
     let text = typed(&text(m));
     let image = blocks(m).iter().any(|b| b.get("type").and_then(Value::as_str) == Some("image"));
     if text.trim().is_empty() && !image {
+        return;
+    }
+    if t.t3_typed(&text, ts, t3) == Some(false) {
+        if !woke_thread(&text) {
+            let last = t.last_ts;
+            t.close(last.min(ts), out);
+        }
         return;
     }
     let last = t.last_ts;
@@ -276,7 +311,7 @@ fn result(t: &mut Turn, m: &Value, ts: f64, out: &mut Vec<Found>) {
     }
 }
 
-fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
+fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
     if ty == "session" {
         t.header(e);
@@ -302,7 +337,7 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
         "message" => {
             let Some(m) = e.get("message") else { return };
             match m.get("role").and_then(Value::as_str) {
-                Some("user") => prompt(t, m, ts, out),
+                Some("user") => prompt(t, m, ts, t3, out),
                 Some("assistant") => reply(t, e.get("id").and_then(Value::as_str), m, ts, out),
                 Some("toolResult") => result(t, m, ts, out),
                 _ => {}
@@ -315,11 +350,21 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
 pub struct Pi {
     tail: Tail,
     turns: HashMap<PathBuf, Turn>,
+    t3: T3Code,
+    t3_prompts: HashMap<String, f64>,
 }
 
 impl Pi {
     pub fn new(roots: Vec<PathBuf>) -> Pi {
-        Pi { tail: Tail::new(roots, "jsonl", |_| false), turns: HashMap::new() }
+        Pi::with_t3(roots, T3Code::new(super::t3code::default_dbs()))
+    }
+
+    pub fn without_t3(roots: Vec<PathBuf>) -> Pi {
+        Pi::with_t3(roots, T3Code::new(Vec::new()))
+    }
+
+    fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Pi {
+        Pi { tail: Tail::new(roots, "jsonl", |_| false), turns: HashMap::new(), t3, t3_prompts: HashMap::new() }
     }
 }
 
@@ -334,17 +379,24 @@ impl Source for Pi {
 
     fn poll(&mut self) -> Vec<Found> {
         let mut out = Vec::new();
-        let turns = &mut self.turns;
+        let (turns, t3, t3_prompts) = (&mut self.turns, &mut self.t3, &mut self.t3_prompts);
         self.tail.poll(|path, line| {
             let t = turns.entry(path.to_path_buf()).or_default();
             if !t.known {
                 t.head(path);
+                if let Some(&at) = t3_prompts.get(&t.path) {
+                    t.t3 = true;
+                    t.t3_prompt = Some(at);
+                }
             }
             if t.foreign {
                 return;
             }
             if let Ok(e) = serde_json::from_str::<Value>(line) {
-                feed(t, &e, &mut out);
+                feed(t, &e, t3, &mut out);
+            }
+            if let Some(at) = t.t3_prompt {
+                t3_prompts.insert(t.path.clone(), at);
             }
         });
         let now = snapshot::now();
@@ -352,16 +404,24 @@ impl Source for Pi {
             t.settle(now, &mut out);
         }
         self.turns.retain(|p, _| p.exists());
+        self.t3_prompts.retain(|p, _| Path::new(p).exists());
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
     }
 
     fn state(&self) -> Value {
-        self.tail.state()
+        let mut state = self.tail.state();
+        if !self.t3_prompts.is_empty() {
+            state["t3_prompts"] = json!(self.t3_prompts);
+        }
+        state
     }
 
     fn restore(&mut self, state: &Value) {
         self.tail.restore(state);
+        if let Some(prompts) = state.get("t3_prompts").and_then(Value::as_object) {
+            self.t3_prompts.extend(prompts.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))));
+        }
     }
 }
 
@@ -373,7 +433,7 @@ mod tests {
         let mut t = Turn::default();
         let mut out = Vec::new();
         for l in lines {
-            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut out);
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &mut out);
         }
         out
     }
@@ -474,7 +534,7 @@ mod tests {
         let mut t = Turn::default();
         let mut out = Vec::new();
         for l in [HEADER, USER, &failed("ffff0002", "45.000")] {
-            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut out);
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &mut out);
         }
         let at = timestamp(&serde_json::json!({ "timestamp": "2026-11-24T10:15:45.000Z" })).unwrap();
         t.settle(at + 5.0, &mut out);
@@ -631,5 +691,48 @@ mod tests {
             Kind::Prompt { words, .. } => assert_eq!(*words, 3),
             k => panic!("{k:?}"),
         }
+    }
+
+    #[test]
+    fn t3_code_pi_sessions_count_only_typed_prompts_and_survive_restarts() {
+        let dir = std::env::temp_dir().join(format!("kairos-pi-t3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("--home-u-proj--").join("2026-11-07T05-00-01-000Z_s1.jsonl");
+        let other = dir.join("--home-u-proj--").join("2026-11-07T05-00-01-000Z_s2.jsonl");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let at = |l: &str, s: u32| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            l.replacen(v["timestamp"].as_str().unwrap(), &format!("2026-11-07T05:{:02}:{:02}.000Z", s / 60, s % 60), 1)
+        };
+        let header = at(HEADER, 1);
+        std::fs::write(&f, format!("{header}\n")).unwrap();
+        std::fs::write(&other, format!("{header}\n")).unwrap();
+
+        let mut s = super::super::t3code::tests::store("pi");
+        s.thread_for("p1", "pi", &f.to_string_lossy());
+        s.message("p1", 10, "user", "web", "");
+        let mut src = Pi::with_t3(vec![dir.clone()], T3Code::new(vec![s.path.clone()]));
+        assert!(src.poll().is_empty());
+
+        let mut body = format!("{header}\n{}\n{}\n", at(USER, 11), at(DONE, 15));
+        std::fs::write(&f, &body).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "reply_done"]);
+
+        // Restart after the turn closed: an agent message at 20 with a user message at 25 must still block the prompt at 26.
+        s.message("p1", 20, "agent", "mcp", "");
+        s.message("p1", 25, "user", "web", "");
+        let mut again = Pi::with_t3(vec![dir.clone()], T3Code::new(vec![s.path.clone()]));
+        again.restore(&src.state());
+        body.push_str(&format!("{}\n{}\n", at(USER, 26), at(DONE, 28)));
+        std::fs::write(&f, &body).unwrap();
+        assert!(again.poll().is_empty());
+
+        // A typed prompt after that counts, and a session T3 does not know is unchanged.
+        s.message("p1", 40, "user", "web", "");
+        body.push_str(&format!("{}\n{}\n", at(USER, 41), at(DONE, 45)));
+        std::fs::write(&f, &body).unwrap();
+        std::fs::write(&other, format!("{header}\n{}\n{}\n", at(USER, 42), at(DONE, 46))).unwrap();
+        assert_eq!(names(&again.poll()), ["prompt", "prompt", "reply_done", "reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

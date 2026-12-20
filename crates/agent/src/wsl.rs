@@ -169,7 +169,7 @@ fn readers(distro: &str, home: &str, copies: &Path) -> Vec<Box<dyn Source>> {
     let inside = |inner: Box<dyn Source>| -> Box<dyn Source> { Box::new(Wsl::new(distro, home, inner)) };
     vec![
         inside(Box::new(claude::Claude::without_t3(vec![win.join(".claude").join("projects")]))),
-        inside(Box::new(codex::Codex::new(vec![win.join(".codex").join("sessions")]))),
+        inside(Box::new(codex::Codex::without_t3(vec![win.join(".codex").join("sessions")]))),
         inside(Box::new(Copied::new(db, copy.clone(), Box::new(opencode::OpenCode::new(copy))))),
     ]
 }

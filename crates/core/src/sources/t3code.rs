@@ -8,7 +8,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::antigravity;
 
-// T3 Code runs Claude Code through the SDK and Antigravity over ACP, so the transcript shows one kind of prompt whether a
+// T3 Code runs Claude Code, Codex, Pi and Antigravity, so the transcript shows one kind of prompt whether a
 // person typed it in the app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's
 // own store says which: each message has `createdBy` (user, agent, system) and `creationSource` (web, mobile, mcp,
 // provider, server), and each user message is a turn item stamped when it was sent, before the agent writes it down.
@@ -107,6 +107,24 @@ impl T3Code {
     /// prompt before it in the session. `None` when T3 Code's store does not say: no store, a layout this does not
     /// know, a session it never heard of, or a store it has locked.
     pub fn typed(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
+        self.check(session, after, ts, true)
+    }
+
+    /// Same as `typed`, without waiting for a fresh session to appear in the store: for logs that do not say whether
+    /// T3 Code started them.
+    pub fn typed_now(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
+        self.check(session, after, ts, false)
+    }
+
+    /// Whether T3 Code's store knows `session`, without waiting.
+    pub fn knows(&mut self, session: &str) -> bool {
+        if self.unknown.contains(session) {
+            return false;
+        }
+        self.dbs.iter().any(|db| matches!(items(db, session), Ok(Some(_))))
+    }
+
+    fn check(&mut self, session: &str, after: Option<f64>, ts: f64, wait: bool) -> Option<bool> {
         if self.unknown.contains(session) {
             return None;
         }
@@ -121,13 +139,13 @@ impl T3Code {
                     Err(e) => locked |= matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)),
                 }
             }
-            if !fresh || attempt + 1 == TRIES || !self.dbs.iter().any(|db| db.exists()) {
+            if !wait || !fresh || attempt + 1 == TRIES || !self.dbs.iter().any(|db| db.exists()) {
                 break;
             }
             thread::sleep(WAIT);
         }
-        // A store T3 Code had locked may know the session next time.
-        if !locked {
+        // A store T3 Code had locked may know the session next time. Same for a fresh session we didn't wait for.
+        if !locked && (wait || !fresh) {
             self.unknown.insert(session.to_string());
         }
         None
@@ -250,7 +268,16 @@ pub(crate) mod tests {
 
     impl Store {
         pub(crate) fn thread(&self, id: &str, session: &str) {
-            let payload = format!(r#"{{"id":"{id}","driver":"claudeAgent","nativeThreadRef":{{"driver":"claudeAgent","nativeId":"{session}","strength":"strong"}}}}"#);
+            self.thread_for(id, "claudeAgent", session);
+        }
+
+        pub(crate) fn thread_for(&self, id: &str, driver: &str, session: &str) {
+            let payload = serde_json::json!({
+                "id": id,
+                "driver": driver,
+                "nativeThreadRef": { "driver": driver, "nativeId": session, "strength": "strong" },
+            })
+            .to_string();
             self.conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1, ?2)", [id, &payload]).unwrap();
         }
 
@@ -468,5 +495,21 @@ pub(crate) mod tests {
         let s = store("empty");
         s.thread("p1", "s1");
         assert_eq!(s.typed("s1", None, 11), Some(false));
+    }
+
+    #[test]
+    fn typed_now_does_not_cache_a_fresh_unknown_session_or_wait() {
+        let mut s = store("now");
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        assert_eq!(t3.typed_now("s1", None, now), None);
+        assert!(!t3.unknown.contains("s1"));
+        assert!(!t3.knows("s1"));
+        s.thread_for("p1", "codex", "s1");
+        s.message("p1", 10, "user", "web", "");
+        assert!(t3.knows("s1"));
+        assert_eq!(t3.typed_now("s1", None, secs(11)), Some(true));
+        assert_eq!(t3.typed_now("old", None, secs(11)), None);
+        assert!(t3.unknown.contains("old"));
     }
 }

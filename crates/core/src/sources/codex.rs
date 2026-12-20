@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use walkdir::WalkDir;
 
+use super::t3code::{woke_thread, T3Code};
 use super::tail::now;
 use super::{string_words, uri_path, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind};
@@ -46,6 +47,8 @@ struct Turn {
     // for automations, reviews and reconnects, which say so).
     desktop: bool,
     composer: bool,
+    t3: bool,
+    t3_prompt: Option<f64>,
     // Inside a task (task_started to task_complete), and whether a prompt began it: one typed while it runs is steered
     // into the same task, so the agent's turn goes on.
     task: bool,
@@ -139,6 +142,7 @@ impl Turn {
             self.version = Some(v.to_string());
         }
         self.desktop = p.get("originator").and_then(Value::as_str) == Some("Codex Desktop");
+        self.t3 = p.get("originator").and_then(Value::as_str) == Some("T3 Code");
     }
 
     // Tail skips history on first run, so a session's metadata line may never reach feed().
@@ -178,9 +182,39 @@ impl Turn {
         });
     }
 
-    fn prompt(&mut self, ts: f64, text: &str, image: bool, out: &mut Vec<Found>) {
+    fn t3_typed(&mut self, text: &str, ts: f64, t3: &mut T3Code) -> Option<bool> {
+        if self.session.is_empty() {
+            return None;
+        }
+        if woke_thread(text) {
+            if self.t3 || t3.knows(&self.session) {
+                self.t3 = true;
+                return Some(false);
+            }
+            return None;
+        }
+        let res = if self.t3 {
+            t3.typed(&self.session, self.t3_prompt, ts)
+        } else {
+            t3.typed_now(&self.session, self.t3_prompt, ts)
+        };
+        if self.t3 || res.is_some() {
+            self.t3 = true;
+            self.t3_prompt = Some(ts);
+        }
+        res
+    }
+
+    fn prompt(&mut self, ts: f64, text: &str, image: bool, t3: &mut T3Code, out: &mut Vec<Found>) {
         let text = text.split_once(IDE_REQUEST).map_or(text, |(_, r)| r).trim();
         if INJECTED.iter().any(|p| text.starts_with(p)) || (text.is_empty() && !image) {
+            return;
+        }
+        if self.t3_typed(text, ts, t3) == Some(false) {
+            if !(self.task && self.prompted && self.open) {
+                let last = self.last_ts;
+                self.close(last.min(ts), out);
+            }
             return;
         }
         let (words, pasted) = prompt_stats(text);
@@ -399,7 +433,7 @@ fn agent_work(t: &mut Turn, ts: f64, ty: &str, p: &Value, out: &mut Vec<Found>) 
     }
 }
 
-fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
+fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
     let Some(ts) = timestamp(e) else { return };
     let Some(p) = e.get("payload") else { return };
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -433,7 +467,7 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
             (t.task, t.prompted) = (false, false);
         }
         ("event_msg", "user_message") if !t.items => {
-            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, out);
+            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, t3, out);
         }
         ("event_msg", "item_completed") => {
             let Some(item) = p.get("item") else { return };
@@ -448,7 +482,7 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
                         .filter_map(|c| c.get("text").and_then(Value::as_str))
                         .collect();
                     let image = content.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("image"));
-                    t.prompt(ts, &text.join("\n"), image, out);
+                    t.prompt(ts, &text.join("\n"), image, t3, out);
                 }
                 Some("FileChange") if t.open => {
                     t.last_ts = ts;
@@ -535,6 +569,8 @@ pub struct Codex {
     listed: bool,
     roots: Vec<PathBuf>,
     archived: Vec<PathBuf>,
+    t3: T3Code,
+    t3_prompts: HashMap<String, f64>,
 }
 
 // An archived thread can be opened again months later.
@@ -542,9 +578,18 @@ const READ_KEPT: f64 = 365.0 * 86400.0;
 
 impl Codex {
     pub fn new(roots: Vec<PathBuf>) -> Codex {
+        Codex::with_t3(roots, T3Code::new(super::t3code::default_dbs()))
+    }
+
+    /// Codex inside WSL: T3 Code on Windows starts its sessions on Windows.
+    pub fn without_t3(roots: Vec<PathBuf>) -> Codex {
+        Codex::with_t3(roots, T3Code::new(Vec::new()))
+    }
+
+    fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Codex {
         let archived = roots.iter().filter_map(|r| Some(r.parent()?.join("archived_sessions"))).collect();
         let tail = Tail::new(roots.clone(), "jsonl", |_| false);
-        Codex { tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived }
+        Codex { tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, t3, t3_prompts: HashMap::new() }
     }
 
     fn seed(&mut self, files: impl IntoIterator<Item = PathBuf>, at: f64) {
@@ -581,7 +626,7 @@ impl Source for Codex {
             self.seed(files, now());
         }
         let floor = self.floor;
-        let (turns, read) = (&mut self.turns, &mut self.read);
+        let (turns, read, t3, t3_prompts) = (&mut self.turns, &mut self.read, &mut self.t3, &mut self.t3_prompts);
         // A rollout read from its start still sets up its turn from the lines already read, but reports only what's newer.
         let mut cuts: HashMap<PathBuf, Option<f64>> = HashMap::new();
         self.tail.poll_lines(|path, line, from_start| {
@@ -596,10 +641,23 @@ impl Source for Codex {
             } else {
                 None
             };
+            let replaying = cut.is_some_and(|c| ts <= c);
+            if !replaying && t.t3_prompt.is_none() && !t.session.is_empty() {
+                if let Some(&at) = t3_prompts.get(&t.session) {
+                    t.t3 = true;
+                    t.t3_prompt = Some(at);
+                }
+            }
             let before = out.len();
-            feed(t, &e, &mut out);
-            if cut.is_some_and(|c| ts <= c) {
+            feed(t, &e, t3, &mut out);
+            if replaying {
                 out.truncate(before);
+            }
+            if let Some(at) = t.t3_prompt {
+                if !t.session.is_empty() {
+                    let p = t3_prompts.entry(t.session.clone()).or_insert(at);
+                    *p = p.max(at);
+                }
             }
             if !t.session.is_empty() {
                 let r = read.entry(t.session.clone()).or_insert(ts);
@@ -610,6 +668,7 @@ impl Source for Codex {
         let newest = self.read.values().copied().fold(f64::MIN, f64::max).min(now());
         self.floor = self.floor.max(newest - READ_KEPT);
         self.read.retain(|_, ts| *ts > newest - READ_KEPT);
+        self.t3_prompts.retain(|_, ts| *ts > newest - READ_KEPT);
         self.turns.retain(|p, _| p.exists());
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
@@ -619,6 +678,7 @@ impl Source for Codex {
         let mut state = self.tail.state();
         state["read"] = json!(self.read);
         state["floor"] = json!(self.floor);
+        state["t3_prompts"] = json!(self.t3_prompts);
         let open: Map<String, Value> =
             self.turns.iter().filter(|(_, t)| t.open).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
         state["turns"] = Value::Object(open);
@@ -636,6 +696,9 @@ impl Source for Codex {
         self.listed = since.is_some();
         if let Some(read) = state.get("read").and_then(Value::as_object) {
             self.read.extend(read.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))));
+        }
+        if let Some(prompts) = state.get("t3_prompts").and_then(Value::as_object) {
+            self.t3_prompts.extend(prompts.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))));
         }
         if let Some(floor) = state.get("floor").and_then(Value::as_f64) {
             self.floor = floor;
@@ -659,7 +722,7 @@ mod tests {
         let mut t = Turn::default();
         let mut out = Vec::new();
         for l in lines {
-            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut out);
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &mut out);
         }
         out
     }
@@ -1272,5 +1335,142 @@ mod tests {
     fn exec_sessions_make_no_answers() {
         let exec = META.replace(r#""source":"cli""#, r#""source":"exec""#);
         assert!(!names(&run(&[&exec, START, CTX, USER, ASK, ANSWER, DONE])).contains(&"answered"));
+    }
+
+    #[test]
+    fn t3_code_prompts_count_only_when_its_store_shows_them_typed_in_the_app() {
+        let at = |l: &str, s: u32| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            l.replacen(v["timestamp"].as_str().unwrap(), &format!("2026-11-07T05:{:02}:{:02}Z", s / 60, s % 60), 1)
+        };
+        let meta = at(&META.replace(r#""source":"cli","thread_source":"user""#, r#""originator":"T3 Code","source":"vscode""#), 1);
+        let turn = |s: u32, text: &str| {
+            [
+                at(START, s),
+                at(CTX, s),
+                at(&USER.replace("please fix the failing parser test now", text), s + 1),
+                at(TOOL, s + 2),
+                at(FINAL, s + 3),
+                at(DONE, s + 4),
+            ]
+        };
+        let feed_all = |lines: &[String], t3: &mut T3Code| {
+            let (mut t, mut out) = (Turn::default(), Vec::new());
+            for l in lines {
+                feed(&mut t, &serde_json::from_str(l).unwrap(), t3, &mut out);
+            }
+            out
+        };
+
+        let mut s = super::super::t3code::tests::store("codex-mix");
+        s.thread_for("p1", "codex", "s1");
+        s.message("p1", 10, "user", "web", "");
+        s.message("p1", 30, "agent", "mcp", "");
+        s.message("p1", 50, "user", "mobile", "");
+        s.message("p1", 70, "user", "web", r#","scheduledTaskId":"task-1""#);
+        s.message("p1", 90, "user", "web", "");
+        let mut lines = vec![meta.clone()];
+        lines.extend(turn(10, "first typed prompt"));
+        lines.extend(turn(30, "agent sent this"));
+        lines.extend(turn(50, "sent from phone"));
+        lines.extend(turn(70, "nightly scheduled run"));
+        lines.extend(turn(90, "second typed prompt"));
+        let out = feed_all(&lines, &mut T3Code::new(vec![s.path.clone()]));
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt", "agent_start", "reply_done"]);
+
+        // A delegated task wake-up steered into a running turn keeps the turn open and does not consume the typed message after it.
+        let mut s = super::super::t3code::tests::store("codex-wake");
+        s.thread_for("p1", "codex", "s1");
+        s.message("p1", 10, "user", "web", "");
+        s.message("p1", 24, "user", "web", "");
+        let wake = at(&USER.replace("please fix the failing parser test now", "Delegated task node:delegate-1 [completed]: done"), 25);
+        let follow = at(&USER.replace("please fix the failing parser test now", "now add a test"), 26);
+        let lines = vec![meta.clone(), at(START, 10), at(CTX, 10), at(USER, 11), at(TOOL, 12), wake, follow, at(FINAL, 28), at(DONE, 29)];
+        let out = feed_all(&lines, &mut T3Code::new(vec![s.path.clone()]));
+        assert_eq!(names(&out), ["prompt", "agent_start", "prompt", "reply_done"]);
+
+        // A Codex session T3's store does not know stays unchanged, whether or not originator is "T3 Code".
+        let s = super::super::t3code::tests::store("codex-unknown");
+        let lines = vec![meta.clone(), at(START, 10), at(CTX, 10), at(USER, 11), at(TOOL, 12), at(DONE, 15)];
+        assert_eq!(names(&feed_all(&lines, &mut T3Code::new(vec![s.path.clone()]))), ["prompt", "agent_start", "reply_done"]);
+        let cli_meta = at(META, 1);
+        let cli_wake = at(&USER.replace("please fix the failing parser test now", "Delegated task node: what is this"), 11);
+        let cli_lines = vec![cli_meta.clone(), at(START, 10), at(CTX, 10), cli_wake, at(DONE, 15)];
+        assert_eq!(names(&feed_all(&cli_lines, &mut T3Code::new(vec![s.path.clone()]))), ["prompt", "reply_done"]);
+
+        // Even without originator "T3 Code" (for instance a resumed CLI thread), a session in T3's store is still checked.
+        let mut s = super::super::t3code::tests::store("codex-resumed");
+        s.thread_for("p1", "codex", "s1");
+        s.message("p1", 10, "agent", "mcp", "");
+        let resumed = vec![cli_meta, at(START, 10), at(CTX, 10), at(USER, 11), at(TOOL, 12), at(DONE, 15)];
+        assert!(feed_all(&resumed, &mut T3Code::new(vec![s.path.clone()])).is_empty());
+    }
+
+    #[test]
+    fn t3_prompt_survives_a_restart_after_a_closed_turn() {
+        let dir = rollouts("t3-restart");
+        let f = dir.join(ROLLOUT);
+        let at = |l: &str, s: u32| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            l.replacen(v["timestamp"].as_str().unwrap(), &format!("2026-11-07T05:{:02}:{:02}Z", s / 60, s % 60), 1)
+        };
+        let meta = at(&META.replace(r#""source":"cli","thread_source":"user""#, r#""originator":"T3 Code","source":"vscode""#), 1);
+        let block = |s: u32, text: &str| {
+            [
+                at(START, s),
+                at(CTX, s),
+                at(&USER.replace("please fix the failing parser test now", text), s + 1),
+                at(TOOL, s + 2),
+                at(FINAL, s + 3),
+                at(DONE, s + 4),
+            ]
+            .into_iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+        };
+
+        let mut s = super::super::t3code::tests::store("codex-restart");
+        s.thread_for("p1", "codex", "s1");
+        s.message("p1", 10, "user", "web", "");
+        let mut src = Codex::with_t3(vec![dir.join("sessions")], T3Code::new(vec![s.path.clone()]));
+        assert!(src.poll().is_empty());
+
+        let mut body = format!("{meta}\n{}", block(10, "first typed prompt"));
+        std::fs::write(&f, &body).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start", "reply_done"]);
+        let saved = src.state();
+        assert!(saved["turns"].as_object().unwrap().is_empty(), "turn closed before restart");
+
+        // After restart, an agent message at 20 sits in the same stretch as a user message at 25: the prompt at 26 must not count.
+        s.message("p1", 20, "agent", "mcp", "");
+        s.message("p1", 25, "user", "web", "");
+        let mut again = Codex::with_t3(vec![dir.join("sessions")], T3Code::new(vec![s.path.clone()]));
+        again.restore(&saved);
+        body.push_str(&block(25, "maybe queued agent message"));
+        std::fs::write(&f, &body).unwrap();
+        assert!(again.poll().is_empty());
+
+        // A prompt with no new T3 message after a restart also stays out instead of reusing the older typed message.
+        let mut third = Codex::with_t3(vec![dir.join("sessions")], T3Code::new(vec![s.path.clone()]));
+        third.restore(&again.state());
+        body.push_str(&block(35, "background notice with no t3 message"));
+        std::fs::write(&f, &body).unwrap();
+        assert!(third.poll().is_empty());
+
+        // A real typed message after those still counts.
+        s.message("p1", 50, "user", "web", "");
+        body.push_str(&block(50, "real follow up"));
+        std::fs::write(&f, &body).unwrap();
+        assert_eq!(names(&third.poll()), ["prompt", "agent_start", "reply_done"]);
+
+        // Unarchiving a rollout replays history from the start silently and checks only the new prompt.
+        s.message("p1", 70, "user", "web", "");
+        std::fs::rename(&f, dir.join(ARCHIVED)).unwrap();
+        assert!(third.poll().is_empty());
+        std::fs::rename(dir.join(ARCHIVED), &f).unwrap();
+        body.push_str(&block(70, "after unarchive"));
+        std::fs::write(&f, &body).unwrap();
+        assert_eq!(names(&third.poll()), ["prompt", "agent_start", "reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
