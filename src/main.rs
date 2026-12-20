@@ -1198,6 +1198,19 @@ fn run() -> Result<bool> {
     let start = || daemon_with_home(&args, &p, &daemon_home);
     let mut daemon = start()?;
     sleep(Duration::from_secs(2));
+    // BUGS #173: what each of kairosd's threads is doing while the agent's title is on the window.
+    if in_wsl && cfg!(windows) {
+        let (pid, out) = (daemon.0.id(), run.join("stacks.txt"));
+        std::thread::spawn(move || {
+            sleep(Duration::from_secs(80));
+            let cdb = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe";
+            let text = match Command::new(cdb).args(["-pv", "-p", &pid.to_string(), "-c", "~*k 40; qd"]).stdin(Stdio::null()).output() {
+                Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+                Err(e) => format!("{cdb}: {e}"),
+            };
+            let _ = fs::write(out, text);
+        });
+    }
 
     let prepare_project = wsl.as_ref().map(|w| Path::new(&w.linux_project)).unwrap_or(project.as_path());
     let mut launch = (h.prepare)(home, prepare_project, &url, &version)?;
