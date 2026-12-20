@@ -349,8 +349,16 @@ impl Schema {
             }
         };
         let mut st = c.prepare(sql)?;
-        let rows = st.query_map([cursor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.collect()
+        let rows = st.query_map([cursor], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1).ok().flatten(), r.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok(session) => out.push(session),
+                Err(rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) | rusqlite::Error::Utf8Error(..)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 
     // T3 Code names a thread or writes a commit message in a session of its own, titled "T3 Code generate...", which
@@ -1289,6 +1297,36 @@ mod tests {
         db.msg("s1", "m5", 2_000_300, r#"{"role":"assistant","agent":"compaction","time":{"created":2000300,"completed":2000400},"finish":"stop"}"#);
         db.user("child", "c1", 2_002_000, "look into the parser module");
         db.assistant("child", "c2", 2_002_100, Some((2_003_000, "stop")));
+        assert!(src.poll().is_empty());
+    }
+
+    #[test]
+    fn a_bad_session_row_does_not_block_the_other_sessions() {
+        let db = Db::new("bad-session-row", true);
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        assert!(src.poll().is_empty());
+
+        db.c.execute("INSERT INTO session_v2 (id, parent_id, directory) VALUES ('bad', NULL, X'FF')", []).unwrap();
+        db.user("bad", "b1", 2_000_000, "prompt in bad dir session");
+        db.c.execute("INSERT INTO session_v2 (id, parent_id, directory) VALUES (X'FF', NULL, '/w/x')", []).unwrap();
+        db.c.execute(
+            "INSERT INTO session_message VALUES ('x1', X'FF', 'user', 2000500, 2000500, 2000500, '{\"text\":\"bad id\"}')",
+            [],
+        )
+        .unwrap();
+        db.session("s2", None);
+        db.user("s2", "m3", 2_001_000, "please fix the failing parser test now");
+
+        let out = src.poll();
+        let prompts: Vec<(&str, Option<&Path>)> = out
+            .iter()
+            .filter_map(|f| match &f.kind {
+                Kind::Prompt { session, .. } => Some((session.as_str(), f.cwd.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prompts, [("bad", None), ("s2", Some(Path::new("/w/p")))]);
         assert!(src.poll().is_empty());
     }
 
