@@ -70,16 +70,28 @@ pub fn found(name: &str) -> bool {
     !name.is_empty() && name != "none"
 }
 
+fn headless(s: &Live) -> bool {
+    !found(&s.focus)
+        && !found(&s.idle)
+        && s.focus_error.as_deref() == Some("no desktop session found")
+        && s.idle_error.as_deref() == Some("no desktop session found")
+}
+
 /// The focus and presence backends kairosd reports, once it answers. Waits up to `wait` for it to have found both, and
 /// returns what it last said (None when it never answered).
-pub fn watching(wait: Duration) -> Option<(String, String)> {
+pub fn watching(wait: Duration, desktop: bool) -> Option<(String, String)> {
     let http = client().ok()?;
     let deadline = Instant::now() + wait;
     let mut pause_ms = 50u64;
     loop {
-        let seen = live_with(&http).map(|s| (s.focus, s.idle));
-        if seen.as_ref().is_some_and(|(f, i)| found(f) && found(i)) || Instant::now() >= deadline {
-            return seen;
+        let live = live_with(&http);
+        if let Some(s) = &live {
+            if (found(&s.focus) && found(&s.idle)) || (!desktop && headless(s)) {
+                return Some((s.focus.clone(), s.idle.clone()));
+            }
+        }
+        if Instant::now() >= deadline {
+            return live.map(|s| (s.focus, s.idle));
         }
         thread::sleep(Duration::from_millis(pause_ms));
         pause_ms = (pause_ms * 2).min(250);
@@ -118,30 +130,45 @@ fn offline_today_secs() -> f64 {
     total_credit_secs(&credits)
 }
 
+fn status_lines(s: &Live) -> Vec<String> {
+    let mut lines = vec![format!("kairosd  running {}", s.version)];
+    if headless(s) {
+        if let Some(until) = s.paused_until {
+            lines.push(format!("paused   until {}", clock(until)));
+        }
+        lines.push("watching agent logs and git only (no desktop session)".into());
+        lines.push("         windows and input are tracked on the device you connect from".into());
+    } else {
+        lines.push(format!("today    {} of focus time", focus_time(s.today_secs)));
+        if let Some(until) = s.paused_until {
+            lines.push(format!("paused   until {}", clock(until)));
+        }
+        lines.push(format!("watching focus {}, presence {}", s.focus, s.idle));
+        if let Some(e) = &s.focus_error {
+            lines.push(format!("         focus: {e}"));
+        }
+        if let Some(e) = &s.idle_error {
+            lines.push(format!("         presence: {e}"));
+        }
+        match s.extension_seen_secs_ago {
+            Some(secs) => lines.push(format!("browser  extension seen {secs}s ago")),
+            None => lines.push("browser  extension not connected".into()),
+        }
+    }
+    if let Some(e) = &s.upload_error {
+        lines.push(format!("upload   {e}"));
+    }
+    if let Some(u) = &s.update {
+        lines.push(format!("update   {u}"));
+    }
+    lines
+}
+
 pub fn print_status() {
     match live() {
         Some(s) => {
-            println!("kairosd  running {}", s.version);
-            println!("today    {} of focus time", focus_time(s.today_secs));
-            if let Some(until) = s.paused_until {
-                println!("paused   until {}", clock(until));
-            }
-            println!("watching focus {}, presence {}", s.focus, s.idle);
-            if let Some(e) = s.focus_error {
-                println!("         focus: {e}");
-            }
-            if let Some(e) = s.idle_error {
-                println!("         presence: {e}");
-            }
-            match s.extension_seen_secs_ago {
-                Some(secs) => println!("browser  extension seen {secs}s ago"),
-                None => println!("browser  extension not connected"),
-            }
-            if let Some(e) = s.upload_error {
-                println!("upload   {e}");
-            }
-            if let Some(u) = s.update {
-                println!("update   {u}");
+            for line in status_lines(&s) {
+                println!("{line}");
             }
         }
         None => {
@@ -210,6 +237,35 @@ mod tests {
         assert_eq!(focus_time(3600.0), "1h 00m");
         assert_eq!(focus_time(5000.0), "1h 23m");
         assert_eq!(focus_time(-3.0), "0m");
+    }
+
+    #[test]
+    fn headless_status_says_what_it_watches_without_browser_or_zero_focus() {
+        let s: Live = serde_json::from_str(
+            r#"{"version":"0.5.6","focus":"none","idle":"none","today_secs":0.0,"paused_until":null,
+                "extension_seen_secs_ago":null,"upload_error":null,"update":null,
+                "focus_error":"no desktop session found","idle_error":"no desktop session found"}"#,
+        )
+        .unwrap();
+        let lines = status_lines(&s);
+        assert_eq!(
+            lines,
+            vec![
+                "kairosd  running 0.5.6",
+                "watching agent logs and git only (no desktop session)",
+                "         windows and input are tracked on the device you connect from",
+            ]
+        );
+
+        let desktop: Live = serde_json::from_str(
+            r#"{"version":"0.5.6","focus":"hyprland","idle":"wayland-idle","today_secs":3600.0,"paused_until":null,
+                "extension_seen_secs_ago":null,"upload_error":null,"update":null,
+                "focus_error":null,"idle_error":null}"#,
+        )
+        .unwrap();
+        let lines = status_lines(&desktop);
+        assert!(lines.iter().any(|l| l.contains("today    1h 00m")));
+        assert!(lines.iter().any(|l| l.contains("browser  extension not connected")));
     }
 
     #[test]

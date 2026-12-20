@@ -37,13 +37,25 @@ pub(crate) fn open_browser(url: &str) -> bool {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
 
-/// Whether a browser opened from here shows up in front of the person: not over SSH, and on Linux only in a desktop session.
-pub(crate) fn browser_here() -> bool {
-    let set = |v: &str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
-    if set("SSH_CONNECTION") || set("SSH_TTY") {
+fn browser_in(ssh_connection: Option<&str>, ssh_client: Option<&str>, ssh_tty: Option<&str>, linux: bool, display: Option<&str>, wayland: Option<&str>) -> bool {
+    let set = |v: Option<&str>| v.is_some_and(|x| !x.is_empty());
+    if set(ssh_connection) || set(ssh_client) || set(ssh_tty) {
         return false;
     }
-    !cfg!(target_os = "linux") || set("DISPLAY") || set("WAYLAND_DISPLAY")
+    !linux || set(display) || set(wayland)
+}
+
+/// Whether a browser opened from here shows up in front of the person: not over SSH, and on Linux only in a desktop session.
+pub(crate) fn browser_here() -> bool {
+    let env = |v: &str| std::env::var(v).ok();
+    browser_in(
+        env("SSH_CONNECTION").as_deref(),
+        env("SSH_CLIENT").as_deref(),
+        env("SSH_TTY").as_deref(),
+        cfg!(target_os = "linux"),
+        env("DISPLAY").as_deref(),
+        env("WAYLAND_DISPLAY").as_deref(),
+    )
 }
 
 #[derive(Debug)]
@@ -203,6 +215,18 @@ fn waiting_line(n: usize, host: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_here_is_false_over_ssh_or_on_headless_linux() {
+        assert!(!browser_in(Some("1 2 3 4"), None, None, false, None, None));
+        assert!(!browser_in(None, Some("1 2 3"), None, false, None, None));
+        assert!(!browser_in(None, None, Some("/dev/pts/0"), false, None, None));
+        assert!(!browser_in(None, None, None, true, None, None));
+        assert!(!browser_in(None, None, None, true, Some(""), Some("")));
+        assert!(browser_in(None, None, None, true, Some(":0"), None));
+        assert!(browser_in(None, None, None, true, None, Some("wayland-0")));
+        assert!(browser_in(None, None, None, false, None, None));
+    }
 
     #[test]
     fn waiting_heartbeats_are_only_mentioned_when_there_are_some() {

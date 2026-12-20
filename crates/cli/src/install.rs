@@ -489,6 +489,14 @@ mod reg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+enum Autostart {
+    Login,
+    Systemd { linger: bool },
+    DesktopEntry,
+}
+
 #[cfg(windows)]
 mod os {
     use super::gen::{self, RegValue};
@@ -508,11 +516,12 @@ mod os {
         start(daemon, &[])
     }
 
-    pub fn enable(daemon: &Path) -> Result<()> {
+    pub fn enable(daemon: &Path, _desktop: bool) -> Result<Autostart> {
         reg::set(gen::RUN_KEY, &[("Kairos", RegValue::Str(gen::run_value(daemon)))])
             .context("could not register Kairos to start when you log in")?;
         write_entry(daemon.parent().context("bad install folder")?, env!("CARGO_PKG_VERSION"))?;
-        start(daemon, &[])
+        start(daemon, &[])?;
+        Ok(Autostart::Login)
     }
 
     fn write_entry(dir: &Path, version: &str) -> Result<()> {
@@ -601,7 +610,7 @@ mod os {
         stop_running();
     }
 
-    pub fn enable(daemon: &Path) -> Result<()> {
+    pub fn enable(daemon: &Path, _desktop: bool) -> Result<Autostart> {
         let path = plist_path()?;
         fs::create_dir_all(path.parent().unwrap())?;
         fs::create_dir_all(paths::data_dir())?;
@@ -612,12 +621,13 @@ mod os {
         let domain = service.rsplit_once('/').map_or("", |(d, _)| d);
         for _ in 0..3 {
             if run("launchctl", &["bootstrap", domain, &file]) {
-                return Ok(());
+                return Ok(Autostart::Login);
             }
             thread::sleep(Duration::from_secs(1));
         }
         println!("Could not register Kairos to start at login, starting it for now only.");
-        start(daemon, &[])
+        start(daemon, &[])?;
+        Ok(Autostart::Login)
     }
 
     pub fn refresh_entry(_: &str) -> Result<()> {
@@ -706,21 +716,45 @@ mod os {
         fs::write(path, text).with_context(|| format!("writing {}", path.display()))
     }
 
-    pub fn enable(daemon: &Path) -> Result<()> {
-        let desktop = desktop_path()?;
+    pub(super) fn current_user() -> Option<String> {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .ok()
+            .or_else(|| output("id", &["-un"]))
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && !u.contains('/') && u != "." && u != "..")
+    }
+
+    fn linger_enabled(user: &str) -> bool {
+        Path::new("/var/lib/systemd/linger").join(user).is_file()
+            || output("loginctl", &["show-user", user, "-p", "Linger", "--value"]).as_deref() == Some("yes")
+    }
+
+    pub fn enable(daemon: &Path, desktop: bool) -> Result<Autostart> {
+        let desktop_entry = desktop_path()?;
         if systemd_user() {
             write(&unit_path()?, gen::systemd_unit(daemon))?;
             if run("systemctl", &["--user", "daemon-reload"]) && run("systemctl", &["--user", "enable", "--now", UNIT]) {
-                let _ = fs::remove_file(&desktop);
-                return Ok(());
+                let _ = fs::remove_file(&desktop_entry);
+                let mut linger = current_user().is_some_and(|u| linger_enabled(&u));
+                if !desktop && !linger {
+                    if let Some(u) = current_user() {
+                        run("loginctl", &["enable-linger", &u]);
+                        linger = linger_enabled(&u);
+                    }
+                }
+                return Ok(Autostart::Systemd { linger });
             }
             remove_unit()?;
-            println!("Could not register Kairos with systemd, using an autostart entry instead.");
+            if desktop {
+                println!("Could not register Kairos with systemd, using an autostart entry instead.");
+            }
         } else {
             let _ = fs::remove_file(unit_path()?);
         }
-        write(&desktop, gen::desktop_entry(daemon))?;
-        start(daemon, &[])
+        write(&desktop_entry, gen::desktop_entry(daemon))?;
+        start(daemon, &[])?;
+        Ok(Autostart::DesktopEntry)
     }
 
     pub fn refresh_entry(_: &str) -> Result<()> {
@@ -740,7 +774,13 @@ mod os {
     pub fn autostart() -> String {
         if unit_path().is_ok_and(|p| p.is_file()) {
             let state = output("systemctl", &["--user", "is-enabled", UNIT]).filter(|s| !s.is_empty());
-            return format!("systemd user unit {UNIT} ({})", state.as_deref().unwrap_or("systemd not reachable"));
+            let base = state.as_deref().unwrap_or("systemd not reachable");
+            let linger = match current_user().map(|u| linger_enabled(&u)) {
+                Some(true) => ", linger on",
+                Some(false) => ", linger off",
+                None => "",
+            };
+            return format!("systemd user unit {UNIT} ({base}{linger})");
         }
         match desktop_path() {
             Ok(p) if p.is_file() => format!("XDG autostart entry {}", p.display()),
@@ -915,19 +955,57 @@ fn is_wsl(proc_version: Option<&str>, distro: Option<&str>) -> bool {
     distro.is_some_and(|d| !d.is_empty()) || proc_version.is_some_and(|v| v.to_ascii_lowercase().contains("microsoft"))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn has_local_desktop(display: Option<&str>, wayland: Option<&str>) -> bool {
+    wayland.is_some_and(|v| !v.is_empty()) || display.is_some_and(|v| v.starts_with(':'))
+}
+
 #[cfg(target_os = "linux")]
 fn here() -> Here {
-    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     Here {
         wsl: is_wsl(fs::read_to_string("/proc/version").ok().as_deref(), std::env::var("WSL_DISTRO_NAME").ok().as_deref()),
         gnome: kairos_core::gnome_extension::is_gnome_session(),
-        desktop: set("DISPLAY") || set("WAYLAND_DISPLAY"),
+        desktop: has_local_desktop(std::env::var("DISPLAY").ok().as_deref(), std::env::var("WAYLAND_DISPLAY").ok().as_deref()),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn here() -> Here {
     Here { wsl: false, gnome: false, desktop: true }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn user_for_hint() -> Option<String> {
+    os::current_user()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn user_for_hint() -> Option<String> {
+    None
+}
+
+fn started_line(autostart: Autostart, desktop: bool, user: Option<&str>) -> String {
+    if desktop {
+        return "Kairos is running now and will start by itself when you log in.".into();
+    }
+    match autostart {
+        Autostart::Login => "Kairos is running now and will start by itself when you log in.".into(),
+        Autostart::Systemd { linger: true } => {
+            "Kairos is running now and stays running in the background after you disconnect.".into()
+        }
+        Autostart::Systemd { linger: false } => {
+            let who = user.filter(|u| !u.is_empty()).unwrap_or("$USER");
+            format!(
+                "Kairos is running now and starts whenever you sign in. \
+                 To keep it running after you disconnect, run: sudo loginctl enable-linger {who}"
+            )
+        }
+        Autostart::DesktopEntry => "Kairos is running now. Run kairos start after a reboot.".into(),
+    }
+}
+
+fn should_offer_hackatime(desktop: bool, browser: bool, has_oauth: bool) -> bool {
+    desktop && browser && !has_oauth
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -950,7 +1028,11 @@ fn tracking_note(seen: Option<(&str, &str)>, here: &Here, site: &str) -> Closing
     } else if here.gnome && !found(focus) {
         Closing::Nothing
     } else if !here.desktop {
-        Closing::Note("Install Kairos on the device you work on to track your time.".into())
+        Closing::Note(
+            "This device has no desktop, so Kairos reads AI agent logs and git activity here, not windows or input. \
+             Sign in with the same Hack Club account on the device you connect from."
+                .into(),
+        )
     } else if !found(focus) {
         Closing::Note("Kairos can't see which app you're using on this desktop yet.".into())
     } else {
@@ -1018,15 +1100,16 @@ pub fn install(args: &[String]) -> Result<()> {
     }
     let dir = install_dir()?;
 
+    let env = here();
     println!("Installing Kairos...");
     os::stop();
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     place(&me, &dir.join(exe("kairos")))?;
     let daemon = dir.join(exe("kairosd"));
     place(&daemon_src, &daemon)?;
-    os::enable(&daemon)?;
+    let started = os::enable(&daemon, env.desktop)?;
     desktop_integration();
-    println!("Kairos is running now and will start by itself when you log in.");
+    println!("{}", started_line(started, env.desktop, user_for_hint().as_deref()));
     match onpath::add(&dir) {
         Ok(Some(line)) => println!("{line}"),
         Ok(None) => {}
@@ -1042,7 +1125,7 @@ pub fn install(args: &[String]) -> Result<()> {
     // With nobody at a terminal (a script, CI) there is no one to answer the browser, and the wait would only stall.
     let asked = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let oauth = crate::hackatime::Oauth::new().filter(|_| browser && needs_hackatime && asked);
-    let pasted = oauth.is_none() && crate::hackatime::offer();
+    let pasted = should_offer_hackatime(env.desktop, browser, oauth.is_some()) && crate::hackatime::offer();
     let add_plugins = if take_wakatime {
         match crate::wakatime::take() {
             Ok(_) => true,
@@ -1057,7 +1140,7 @@ pub fn install(args: &[String]) -> Result<()> {
 
     // Editor plugins and wakatime-cli download go in while the person signs in: adding them can take minutes with
     // nothing on screen, and the sign-in page shouldn't wait for that.
-    let plugins = add_plugins.then(|| thread::spawn(crate::editors::add_missing));
+    let plugins = (add_plugins && env.desktop).then(|| thread::spawn(crate::editors::add_missing));
     let waka_data = data.clone();
     let waka_cli = thread::spawn(move || {
         // No editor plugin may ever bring wakatime-cli, and kairosd tries again by itself if this fails.
@@ -1070,8 +1153,8 @@ pub fn install(args: &[String]) -> Result<()> {
         let _ = p.join();
     }
     let _ = waka_cli.join();
-    let seen = crate::daemon::watching(Duration::from_secs(10));
-    match tracking_note(seen.as_ref().map(|(f, i)| (f.as_str(), i.as_str())), &here(), &site) {
+    let seen = crate::daemon::watching(Duration::from_secs(10), env.desktop);
+    match tracking_note(seen.as_ref().map(|(f, i)| (f.as_str(), i.as_str())), &env, &site) {
         Closing::AllSet if connected => println!("All set, Kairos is tracking in the background."),
         Closing::Note(note) => println!("{note}"),
         _ => {}
@@ -1230,12 +1313,34 @@ mod tests {
             "Kairos tracks WSL from Windows. Run this in PowerShell: irm https://kairos.example/install.ps1 | iex"
         );
         assert_eq!(tracking(none, false, true, true), super::Closing::Nothing);
-        assert!(note(tracking(none, false, false, false)).contains("device you work on"));
+        let headless = note(tracking(none, false, false, false));
+        assert!(headless.contains("AI agent logs") && headless.contains("not windows or input") && headless.contains("Hack Club"), "{headless}");
         assert!(note(tracking(None, false, false, true)).contains("still starting"));
         assert!(note(tracking(none, false, false, true)).contains("can't see which app"));
         // WSL wins over a desktop the session variables point at, and GNOME only matters when the focus is what is missing.
         assert!(note(tracking(none, true, true, true)).contains("PowerShell"));
         assert!(note(tracking(Some(("gnome", "none")), false, true, true)).contains("still starting"));
+    }
+
+    #[test]
+    fn headless_install_asks_no_hackatime_question_and_describes_autostart_plainly() {
+        assert!(!super::should_offer_hackatime(false, false, false));
+        assert!(!super::should_offer_hackatime(false, true, false));
+        assert!(!super::should_offer_hackatime(true, false, false));
+        assert!(!super::should_offer_hackatime(true, true, true));
+        assert!(super::should_offer_hackatime(true, true, false));
+
+        assert!(!super::has_local_desktop(None, None));
+        assert!(!super::has_local_desktop(Some("localhost:10.0"), None), "forwarded X11 over SSH is not a local desktop");
+        assert!(super::has_local_desktop(Some(":0"), None));
+        assert!(super::has_local_desktop(None, Some("wayland-0")));
+
+        use super::Autostart;
+        assert!(super::started_line(Autostart::Systemd { linger: true }, false, Some("ada")).contains("after you disconnect"));
+        assert!(super::started_line(Autostart::Systemd { linger: false }, false, Some("ada")).contains("sudo loginctl enable-linger ada"));
+        assert!(super::started_line(Autostart::Systemd { linger: false }, false, None).contains("sudo loginctl enable-linger $USER"));
+        assert!(super::started_line(Autostart::DesktopEntry, false, Some("ada")).contains("kairos start after a reboot"));
+        assert!(super::started_line(Autostart::DesktopEntry, true, Some("ada")).contains("when you log in"));
     }
 
     #[test]

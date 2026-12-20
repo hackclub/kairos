@@ -151,8 +151,19 @@ fn error_line(e: &anyhow::Error) -> String {
     line.chars().take(ERROR_MAX).collect()
 }
 
+fn headless(b: &Backends) -> bool {
+    b.focus == "none"
+        && b.idle == "none"
+        && b.focus_error.as_deref() == Some(NO_SESSION)
+        && b.idle_error.as_deref() == Some(NO_SESSION)
+}
+
 fn log(b: &Backends) {
     diag!("kairosd: focus backend: {}, idle backend: {}", b.focus, b.idle);
+    if headless(b) {
+        diag!("kairosd: no desktop session found, reading agent logs and git only");
+        return;
+    }
     if b.focus == "none" {
         diag!("kairosd: warning: focus is not tracked ({})", b.focus_error.as_deref().unwrap_or("no supported desktop found"));
     }
@@ -358,6 +369,14 @@ mod tests {
         assert_eq!(sup.tick(secs(t, 30)), None);
         *why.lock().unwrap() = "no session bus".into();
         assert_eq!(error(sup.tick(secs(t, 60))), Some("gnome-shell: cannot start: no session bus".into()));
+    }
+
+    #[test]
+    fn headless_matches_only_when_both_backends_report_no_session() {
+        let why = Some(NO_SESSION.to_string());
+        assert!(headless(&Backends { focus_error: why.clone(), idle_error: why.clone(), ..Backends::NONE }));
+        assert!(!headless(&Backends { focus: "x11", focus_error: None, idle_error: why.clone(), ..Backends::NONE }));
+        assert!(!headless(&Backends { focus_error: Some("gnome-shell: off".into()), idle_error: why, ..Backends::NONE }));
     }
 
     #[test]
