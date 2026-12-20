@@ -19,8 +19,9 @@ env:
   # macos). Empty means all.
   ONLY: ''
   SYSTEMS: ''
-  # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), or ci/plain.txt for agents in a
-  # folder that is no project, in a terminal and in VS Code (needs 0.1.39).
+  # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), ci/plain.txt for agents in a
+  # folder that is no project, in a terminal and in VS Code (needs 0.1.39), or ci/wsl.txt for Codex in WSL on Windows
+  # (fails until BUGS #172 and #173 are fixed).
   VERSIONS: versions.txt
   # A VS Code version for the editor runs, empty for the newest.
   VSCODE: '1.149.0'
@@ -68,7 +69,7 @@ jobs:
           mkdir dist
           tar -xzf dist.tgz -C dist
       - name: set up WSL (Windows)
-        if: runner.os == 'Windows' && (env.SYSTEMS == '' || contains(env.SYSTEMS, 'windows')) && (env.ONLY == '' || contains(env.ONLY, 'wsl'))
+        if: runner.os == 'Windows' && (env.SYSTEMS == '' || contains(env.SYSTEMS, 'windows')) && contains(env.VERSIONS, 'wsl')
         uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
