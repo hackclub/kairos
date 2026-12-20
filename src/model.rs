@@ -146,6 +146,15 @@ fn route(state: &Mutex<State>, raw: &str) -> Option<usize> {
     }
 }
 
+fn join_path(project: &Path, rel: &str) -> String {
+    let p = project.to_string_lossy();
+    if p.starts_with('/') {
+        format!("{}/{}", p.trim_end_matches('/'), rel.trim_start_matches('/'))
+    } else {
+        project.join(rel).to_string_lossy().into_owned()
+    }
+}
+
 fn project(state: &Mutex<State>, lane: Option<usize>) -> PathBuf {
     state.lock().unwrap().lanes[lane.unwrap_or(0)].project.clone()
 }
@@ -297,7 +306,7 @@ fn anthropic(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &s
         .filter_map(|b| b["tool_use_id"].as_str().map(str::to_string))
         .collect();
     let project = project(state, lane);
-    let file = |p: &str| project.join(p).to_string_lossy().into_owned();
+    let file = |p: &str| join_path(&project, p);
     let planned = if is_child(state, lane, newest) { child_plan(state, lane, &answered) } else { plan(state, lane, main, &answered) };
     let (note, block) = match planned {
         Plan::Side => ("side".to_string(), json!({ "type": "text", "text": "ok" })),
@@ -538,7 +547,7 @@ fn responses(state: &Mutex<State>, lane: Option<usize>, body: &Value, side: bool
 fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)> {
     let find = |names: &[&str]| names.iter().find_map(|n| tools.iter().find(|t| t["name"] == *n));
     let key = |tool: &Value, names: &[&str]| names.iter().find(|n| tool["parameters"]["properties"].get(**n).is_some()).map(|n| n.to_string());
-    let file = |path: &str| json!(project.join(path).to_string_lossy());
+    let file = |path: &str| json!(join_path(&project, path));
     const PATH: &[&str] = &["path", "filePath", "Path", "file_path"];
     if let Act::Spawn { task, .. } = act {
         let tool = find(&["task", "subagent", "invoke_subagent"])?;
@@ -601,7 +610,7 @@ fn read_first(tools: &[Value], id: &str, act: Act, project: &Path, answered: &[S
         return None;
     }
     let key = ["file_path", "absolute_path", "path"].into_iter().find(|k| read["parameters"]["properties"].get(*k).is_some()).unwrap_or("file_path");
-    let args = json!({ key: project.join(path).to_string_lossy() });
+    let args = json!({ key: join_path(&project, path) });
     Some(json!({ "index": 0, "id": call, "type": "function", "function": { "name": "read_file", "arguments": args.to_string() } }))
 }
 

@@ -27,7 +27,7 @@ use scenario::{Act, Scenario, Turn, Want};
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen] [--work DIR] [--save DIR] [--real-home] [--window]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen|wsl] [--work DIR] [--save DIR] [--real-home] [--window]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -373,10 +373,10 @@ fn front(all: &[Value], harness: &str, class: &str, project: Option<&str>, close
 }
 
 /// `version` is the harness's, when the lab knows which one runs (an app brings its own).
-fn check(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path) -> Result<Vec<String>> {
+fn check(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path, wsl: Option<&Wsl>) -> Result<Vec<String>> {
     let mine: Vec<&Value> = all.iter().filter(|e| e["harness"] == h.id).collect();
     let saves: Vec<&Value> = all.iter().filter(|e| e["kind"] == "file_save").collect();
-    check_session(h, version, scenario, esc, &mine, &saves, project, "proj")
+    check_session_with(h, version, scenario, esc, &mine, &saves, project, "proj", wsl)
 }
 
 /// One session's events (`mine`) against its script, and the file saves in its project, named `name` by Kairos.
@@ -391,6 +391,21 @@ fn check_session(
     project: &Path,
     name: &str,
 ) -> Result<Vec<String>> {
+    check_session_with(h, version, scenario, esc, mine, saves, project, name, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_session_with(
+    h: &Harness,
+    version: Option<&str>,
+    scenario: &Scenario,
+    esc: &[Option<f64>],
+    mine: &[&Value],
+    saves: &[&Value],
+    project: &Path,
+    name: &str,
+    wsl: Option<&Wsl>,
+) -> Result<Vec<String>> {
     let marks = version.is_some_and(|v| h.marks(v));
     let mut problems = Vec::new();
     let files = scenario.files();
@@ -402,12 +417,22 @@ fn check_session(
         }
     }
     for (path, content) in files {
+        let got = match wsl {
+            Some(w) => wsl_read_file(w, &path).unwrap_or_default(),
+            None => fs::read_to_string(project.join(&path)).unwrap_or_default(),
+        };
         // Some agents on Windows (Copilot CLI) write the lines with Windows line endings.
-        if fs::read_to_string(project.join(&path)).unwrap_or_default().replace("\r\n", "\n") != content {
+        if got.replace("\r\n", "\n") != content {
             problems.push(format!("{path} on disk is not what the script wrote, so {} did not follow it", h.id));
         }
     }
-    let log = if plain(scenario) { "init".to_string() } else { git(project, &["log", "--format=%H"])? };
+    let log = if plain(scenario) {
+        "init".to_string()
+    } else if let Some(w) = wsl {
+        wsl_run(&w.distro, &["git", "-C", &w.linux_project, "log", "--format=%H"])?
+    } else {
+        git(project, &["log", "--format=%H"])?
+    };
     if log.lines().count() != 1 + scenario.commits() {
         problems.push(format!("the project has {} commits, the script makes {}", log.lines().count() - 1, scenario.commits()));
     }
@@ -636,9 +661,13 @@ impl Drop for Daemon {
 }
 
 fn daemon(args: &Args, p: &Place) -> Result<Daemon> {
+    daemon_with_home(args, p, &p.home)
+}
+
+fn daemon_with_home(args: &Args, p: &Place, home: &Path) -> Result<Daemon> {
     let log = |name: &str| OpenOptions::new().create(true).append(true).open(p.run.join(name));
     let mut daemon = Command::new(&args.kairosd);
-    daemon.env("HOME", &p.home).env("USERPROFILE", &p.home).env("KAIROS_DIR", &p.kd);
+    daemon.env("HOME", home).env("USERPROFILE", home).env("KAIROS_DIR", &p.kd);
     daemon.stdin(Stdio::null()).stdout(log("kairosd.out")?).stderr(log("kairosd.err")?);
     for k in STRAY_ENV {
         daemon.env_remove(k);
@@ -844,6 +873,160 @@ fn archive_and_back(bin: &Path, project: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
+struct Wsl {
+    distro: String,
+    linux_home: String,
+    linux_project: String,
+    linux_bin: String,
+}
+
+impl Drop for Wsl {
+    fn drop(&mut self) {
+        let _ = Command::new("wsl.exe").args(["--terminate", &self.distro]).stdin(Stdio::null()).output();
+    }
+}
+
+fn wsl_cmd(distro: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new("wsl.exe");
+    cmd.arg("-d").arg(distro).arg("--").args(args).stdin(Stdio::null());
+    cmd
+}
+
+fn wsl_run(distro: &str, args: &[&str]) -> Result<String> {
+    let out = wsl_cmd(distro, args).output().with_context(|| format!("wsl {args:?}"))?;
+    if !out.status.success() {
+        bail!("wsl {args:?} failed ({}): {}{}", out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn wsl_distro() -> Result<String> {
+    let out = Command::new("wsl.exe").args(["-l", "-q"]).env("WSL_UTF8", "1").stdin(Stdio::null()).output().context("wsl.exe -l -q")?;
+    if !out.status.success() {
+        bail!("wsl.exe -l -q failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr));
+    }
+    let text = if out.stdout.contains(&0) {
+        String::from_utf16_lossy(&out.stdout.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+    } else {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    text.lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+        .find(|l| !l.is_empty())
+        .map(String::from)
+        .context("no WSL distro installed")
+}
+
+fn wsl_read_file(w: &Wsl, rel: &str) -> Result<String> {
+    let path = format!("{}/{}", w.linux_project.trim_end_matches('/'), rel.trim_start_matches('/'));
+    let out = wsl_cmd(&w.distro, &["cat", &path]).output().with_context(|| format!("wsl cat {path}"))?;
+    if !out.status.success() {
+        bail!("wsl cat {path} failed");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, String)> {
+    let distro = wsl_distro()?;
+    let version = if args.version == "latest" || args.version.ends_with(".x") { h.newest(&args.version)? } else { args.version.clone() };
+    let linux_home = wsl_run(&distro, &["sh", "-c", "printf %s \"$HOME\""])?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let run = root.join(format!("{}-{version}-{stamp}-wsl", h.id));
+    let kd = run.join("kd");
+    fs::create_dir_all(&kd)?;
+    let linux_project = format!("{linux_home}/kairos-lab/{}-{version}-{stamp}/proj", h.id);
+    let win_home = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_home.replace('/', r"\")));
+    let win_project = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_project.replace('/', r"\")));
+    let tools_dir = root.join("tools").join(format!("{}-linux-{version}", h.id));
+    fs::create_dir_all(&tools_dir)?;
+    let archive = tools_dir.join("codex.tar.gz");
+    let url = format!("https://github.com/openai/codex/releases/download/rust-v{version}/codex-x86_64-unknown-linux-musl.tar.gz");
+    if !archive.exists() {
+        harness::output(harness::github(&url).args(["-o"]).arg(&archive)).with_context(|| url.clone())?;
+    }
+    let archive_win = archive.to_string_lossy().into_owned();
+    let archive_linux = wsl_run(&distro, &["wslpath", "-u", &archive_win])?;
+    let linux_bin_dir = format!("{linux_home}/.kairos-lab/codex-{version}");
+    let linux_bin = format!("{linux_bin_dir}/codex");
+    let install = r#"set -eu
+mkdir -p "$1"
+rm -rf "$1"/*
+tar -xzf "$2" -C "$1"
+if [ ! -f "$1/codex" ]; then
+  bin=$(find "$1" -maxdepth 2 -type f -name 'codex*' | head -n 1)
+  [ -n "$bin" ] && mv "$bin" "$1/codex"
+fi
+chmod +x "$1/codex"
+"$1/codex" --version"#;
+    let reported = wsl_run(&distro, &["sh", "-c", install, "sh", &linux_bin_dir, &archive_linux])?;
+    let init = r#"set -eu
+rm -rf "$HOME/.codex"
+mkdir -p "$HOME/.codex" "$1"
+cd "$1"
+git init -q -b main
+git config user.name lab
+git config user.email lab@example.invalid
+printf '# demo\n' > README.md
+git add -A
+git commit -q -m init"#;
+    wsl_run(&distro, &["sh", "-c", init, "sh", &linux_project])?;
+    let wslpath = wsl_run(&distro, &["wslpath", "-w", &linux_home]).unwrap_or_default();
+    eprintln!(
+        "lab: wsl distro={distro} linux_home={linux_home} win_home={} win_home_exists={} wslpath={wslpath}",
+        win_home.display(),
+        win_home.is_dir(),
+    );
+    eprintln!("lab: wsl codex={linux_bin} version={reported}");
+    let w = Wsl { distro, linux_home, linux_project, linux_bin };
+    let p = Place { run, home: win_home, project: win_project, kd };
+    Ok((w, p, version))
+}
+
+fn wsl_archive_and_back(w: &Wsl) -> Result<()> {
+    let find = r#"find "$HOME/.codex/sessions" -name '*.jsonl' -printf '%T@ %f\n' | sort -n | tail -n 1 | cut -d' ' -f2-"#;
+    let file = wsl_run(&w.distro, &["sh", "-c", find]).context("finding Codex session in WSL")?;
+    let stem = file.strip_suffix(".jsonl").unwrap_or(&file);
+    let id = stem.get(stem.len().saturating_sub(36)..).unwrap_or_default();
+    if id.is_empty() {
+        bail!("Codex left no session in WSL");
+    }
+    for step in ["archive", "unarchive"] {
+        let out = wsl_cmd(&w.distro, &["--cd", &w.linux_project, "--", "env", &format!("HOME={}", w.linux_home), &w.linux_bin, step, id])
+            .output()
+            .with_context(|| format!("wsl codex {step}"))?;
+        if !out.status.success() {
+            bail!("wsl codex {step} {id} failed: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+        sleep(Duration::from_secs(7));
+    }
+    Ok(())
+}
+
+fn wsl_command(w: &Wsl, args: &[String], run: &Path, env: &[(String, String)]) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new("wsl.exe");
+    cmd.args(["-d", &w.distro, "--cd", &w.linux_project, "--", "env"]);
+    cmd.arg(format!("HOME={}", w.linux_home));
+    for (k, v) in env {
+        cmd.arg(format!("{k}={v}"));
+    }
+    cmd.arg("TERM=xterm-256color");
+    cmd.arg(&w.linux_bin);
+    cmd.args(args);
+    cmd.cwd(run);
+    cmd
+}
+
+fn wsl_keep(w: &Wsl, run: &Path, stores: &[&str]) -> Result<()> {
+    let to_win = run.join("store");
+    fs::create_dir_all(&to_win)?;
+    let to_linux = wsl_run(&w.distro, &["wslpath", "-u", &to_win.to_string_lossy()])?;
+    for store in stores {
+        let script = r#"if [ -e "$HOME/$1" ]; then mkdir -p "$2/$(dirname "$1")" && cp -r "$HOME/$1" "$2/$(dirname "$1")/"; fi"#;
+        wsl_run(&w.distro, &["sh", "-c", script, "sh", store, &to_linux])?;
+    }
+    Ok(())
+}
+
 fn command(bin: &Path, args: &[String], project: &Path, home: &Path, env: &[(String, String)]) -> CommandBuilder {
     // npm's launchers on Windows are batch files, which only cmd can start.
     let mut cmd = if bin.extension().is_some_and(|e| e == "cmd") {
@@ -922,12 +1105,22 @@ fn run() -> Result<bool> {
     if args.scenario == "two" {
         return two::run(h, &args);
     }
+    let in_wsl = args.scenario == "wsl";
+    if in_wsl {
+        if !cfg!(windows) {
+            println!("SKIP {} {} wsl: WSL only runs on Windows", h.id, args.version);
+            return Ok(true);
+        }
+        if h.id != "codex" {
+            bail!("the wsl scenario only supports codex, not {}", h.id);
+        }
+    }
     // Runs the agent in a pane of tmux or screen, whose server runs it away from the window.
     let mux = ["tmux", "screen"].into_iter().find(|m| args.scenario == *m);
     // Runs it in VS Code's own terminal, in VS Code's window.
     let in_editor = ["vscode", "vscode-plain"].contains(&args.scenario.as_str());
-    if !["basic", "plain", "sdk", "queued", "subagent"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
-        bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, subagent, two, tmux, screen, vscode and vscode-plain", args.scenario);
+    if !["basic", "plain", "sdk", "queued", "subagent", "wsl"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
+        bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, subagent, two, tmux, screen, vscode, vscode-plain and wsl", args.scenario);
     }
     if in_editor && !args.window {
         bail!("the vscode scenario runs the agent in VS Code's window, so it needs --window");
@@ -939,8 +1132,15 @@ fn run() -> Result<bool> {
         }
     }
     let root = std::path::absolute(&args.work)?;
-    let (bin, version) = h.install(&args.version, &root.join("tools"))?;
-    let p = place(&args, h.id, &version, h.state)?;
+    let (wsl, bin, version, p) = if in_wsl {
+        let (w, p, version) = wsl_setup(h, &args, &root)?;
+        let bin = PathBuf::from(&w.linux_bin);
+        (Some(w), bin, version, p)
+    } else {
+        let (bin, version) = h.install(&args.version, &root.join("tools"))?;
+        let p = place(&args, h.id, &version, h.state)?;
+        (None, bin, version, p)
+    };
     let Place { run, home, project, kd } = &p;
 
     let mut scenario = if args.scenario.ends_with("plain") {
@@ -961,18 +1161,28 @@ fn run() -> Result<bool> {
     if args.scenario == "sdk" {
         scenario.name = "sdk";
     }
+    if in_wsl {
+        scenario.name = "wsl";
+    }
     let scenario = Arc::new(scenario);
-    let model = Model::start(scenario.clone(), project.clone())?.reads_first(h.reads_first).renames_calls(h.renames_calls);
+    let model_project = wsl.as_ref().map_or_else(|| project.clone(), |w| PathBuf::from(&w.linux_project));
+    let model = Model::start(scenario.clone(), model_project)?.reads_first(h.reads_first).renames_calls(h.renames_calls);
     let url = format!("http://127.0.0.1:{}", model.port);
     eprintln!("lab: {} {version}, scenario {}, run folder {}", h.id, scenario.name, run.display());
 
     let code = if in_editor { Some(app::Editor::install(&root.join("tools"))?) } else { None };
     let person = Person::new(args.window)?;
-    let start = || daemon(&args, &p);
+    let daemon_home = if in_wsl {
+        std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| run.join("win-home"))
+    } else {
+        home.clone()
+    };
+    let start = || daemon_with_home(&args, &p, &daemon_home);
     let mut daemon = start()?;
     sleep(Duration::from_secs(2));
 
-    let mut launch = (h.prepare)(home, project, &url, &version)?;
+    let prepare_project = wsl.as_ref().map(|w| Path::new(&w.linux_project)).unwrap_or(project.as_path());
+    let mut launch = (h.prepare)(home, prepare_project, &url, &version)?;
     // Claude Code typed in, but marked as driven by a program, the way some people set it up (BUGS #143).
     if args.scenario == "sdk" {
         launch.env.push(("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-cli".into()));
@@ -991,6 +1201,9 @@ fn run() -> Result<bool> {
         None => {}
     }
     let mut open = |args: &[String], raw: &str| -> Result<Term> {
+        if let Some(w) = &wsl {
+            return Term::spawn(wsl_command(w, args, run, &launch.env), &run.join(raw));
+        }
         if let Some(editor) = editor.as_mut() {
             // A new terminal in the editor, and the agent typed into it.
             let mut pane = editor.terminal(&panes)?;
@@ -1025,7 +1238,10 @@ fn run() -> Result<bool> {
     }
     let mut reopen = || {
         if launch.archive {
-            archive_and_back(&bin, project, home)?;
+            match &wsl {
+                Some(w) => wsl_archive_and_back(w)?,
+                None => archive_and_back(&bin, project, home)?,
+            }
         }
         open(&launch.resume, "pty2.raw")
     };
@@ -1072,13 +1288,16 @@ fn run() -> Result<bool> {
     let _ = Command::new("pkill").arg("-f").arg(run).status();
     let requests: String = model.requests().iter().map(|r| format!("{r}\n")).collect();
     fs::write(run.join("requests.jsonl"), requests)?;
-    keep(&p, h.stores)?;
+    match &wsl {
+        Some(w) => wsl_keep(w, run, h.stores)?,
+        None => keep(&p, h.stores)?,
+    }
     let done = drove?;
 
     let all = events(kd)?;
     let mine: Vec<Value> = all.iter().filter(|e| e["harness"] == h.id).cloned().collect();
     let mut problems = model.problems();
-    problems.extend(check(h, h.writes_version.then_some(version.as_str()), &scenario, &done.esc, &all, project)?);
+    problems.extend(check(h, h.writes_version.then_some(version.as_str()), &scenario, &done.esc, &all, project, wsl.as_ref())?);
     problems.extend(hashes(kd, &kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {
@@ -1087,6 +1306,7 @@ fn run() -> Result<bool> {
         problems.extend(wrong);
         summary = Some(said);
     }
+    drop(wsl);
     let mut notes = Vec::new();
     if args.scenario == "queued" {
         let kairosd = kairosd_version(&args.kairosd)?;

@@ -14,11 +14,11 @@ env:
   # Empty means the version kairos.hackclub.com serves, the one people run.
   KAIROS: ""
   # A ci run on main, to try its kairosd before it becomes a release.
-  CANDIDATE: ""
+  CANDIDATE: "50669117604"
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all.
-  ONLY: ''
-  SYSTEMS: ''
+  ONLY: 'wsl'
+  SYSTEMS: 'windows'
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), or ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39).
   VERSIONS: versions.txt
@@ -60,6 +60,13 @@ jobs:
           curl -fsSL -o dist.tgz "https://github.com/hackclub/kairos/releases/download/v$KAIROS/kairos-dist-$KAIROS.tar.gz"
           mkdir dist
           tar -xzf dist.tgz -C dist
+      - name: set up WSL (Windows)
+        if: runner.os == 'Windows' && (env.SYSTEMS == '' || contains(env.SYSTEMS, 'windows')) && (env.ONLY == '' || contains(env.ONLY, 'wsl'))
+        uses: Vampire/setup-wsl@v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 1
+          additional-packages: git
       # Each run happens in a terminal window in front, where Kairos has to find the agent.
       - name: every version (Windows)
         if: runner.os == 'Windows' && (env.SYSTEMS == '' || contains(env.SYSTEMS, 'windows'))

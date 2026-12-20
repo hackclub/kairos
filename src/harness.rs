@@ -523,7 +523,7 @@ impl Harness {
     }
 
     /// `latest` is what the harness hands out as its newest, `2.x` the highest 2 it has released.
-    fn newest(&self, want: &str) -> Result<String> {
+    pub fn newest(&self, want: &str) -> Result<String> {
         let major = want.strip_suffix(".x");
         let version = match (&self.source, major) {
             (Source::Npm(package), None) => output(npm().args(["view", package, "version"]))?,

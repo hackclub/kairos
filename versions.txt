@@ -59,3 +59,4 @@ antigravity latest subagent
 codex latest queued
 fx latest queued
 fx latest subagent
+codex latest wsl
