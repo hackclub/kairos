@@ -948,7 +948,7 @@ fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, Strin
     if !archive.exists() {
         harness::output(harness::github(&url).args(["-o"]).arg(&archive)).with_context(|| url.clone())?;
     }
-    let archive_win = archive.to_string_lossy().into_owned();
+    let archive_win = archive.to_string_lossy().replace('\\', "/");
     let archive_linux = wsl_run(&distro, &["wslpath", "-u", &archive_win])?;
     let linux_bin_dir = format!("{linux_home}/.kairos-lab/codex-{version}");
     let linux_bin = format!("{linux_bin_dir}/codex");
@@ -1023,7 +1023,7 @@ fn wsl_command(w: &Wsl, args: &[String], run: &Path, env: &[(String, String)]) -
 fn wsl_keep(w: &Wsl, run: &Path, stores: &[&str]) -> Result<()> {
     let to_win = run.join("store");
     fs::create_dir_all(&to_win)?;
-    let to_linux = wsl_run(&w.distro, &["wslpath", "-u", &to_win.to_string_lossy()])?;
+    let to_linux = wsl_run(&w.distro, &["wslpath", "-u", &to_win.to_string_lossy().replace('\\', "/")])?;
     for store in stores {
         let script = r#"if [ -e "$HOME/$1" ]; then mkdir -p "$2/$(dirname "$1")" && cp -r "$HOME/$1" "$2/$(dirname "$1")/"; fi"#;
         wsl_run(&w.distro, &["sh", "-c", script, "sh", store, &to_linux])?;
