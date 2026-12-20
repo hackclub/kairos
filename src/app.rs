@@ -1753,9 +1753,15 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
                     return open_link(&exe, &link(&p.project), &p.home, &p.run);
                 }
                 // From 2.4.3 the link asks "Open as a project?" with Cancel in focus.
+                eprintln!("lab: confirming opencode-desktop link {}", link(&p.project));
+                screenshot(&p.run.join("opencode-before.png"));
                 person.tab()?;
                 sleep(Duration::from_millis(300));
-                person.enter()
+                screenshot(&p.run.join("opencode-tab.png"));
+                person.enter()?;
+                sleep(Duration::from_secs(2));
+                screenshot(&p.run.join("opencode-after.png"));
+                Ok(())
             }),
             _ => Ok(()),
         }),
@@ -1769,9 +1775,11 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             sleep(Duration::from_secs(1));
         }
     }
+    if drove.is_err() {
+        screenshot(&p.run.join("screen.png"));
+    }
     if drove.is_err() && !cfg!(windows) {
         // What was on screen and what was still running when the lab gave up.
-        screenshot(&p.run.join("screen.png"));
         if let Ok(ps) = Command::new("ps").args(["-A", "-o", "pid,stat,etime,args"]).output() {
             let _ = fs::write(p.run.join("ps.txt"), ps.stdout);
         }
@@ -1844,6 +1852,12 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     }
     if drove.is_err() {
         keep_logs(&p.home, &p.run);
+        if cfg!(windows) && app.id == "opencode-desktop" {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                keep_logs(&local.join("rune-opencode.stable").join("Logs"), &p.run);
+                keep_logs(&local.join("rune-opencode").join("Logs"), &p.run);
+            }
+        }
         // A macOS app logs under the account's own Library, not $HOME.
         if let Some(own) = std::env::var_os("HOME").filter(|_| OS == "macos") {
             keep_logs(&PathBuf::from(own).join("Library").join("Logs"), &p.run);
