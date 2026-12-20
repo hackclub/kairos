@@ -1753,10 +1753,15 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
                     return open_link(&exe, &link(&p.project), &p.home, &p.run);
                 }
                 // From 2.4.3 the link asks "Open as a project?" with Cancel in focus.
+                // On Windows Rune 2.6.6 opens it with neither button focused, so the first Tab lands on Cancel.
                 eprintln!("lab: confirming opencode-desktop link {}", link(&p.project));
                 screenshot(&p.run.join("opencode-before.png"));
                 person.tab()?;
                 sleep(Duration::from_millis(300));
+                if cfg!(windows) {
+                    person.tab()?;
+                    sleep(Duration::from_millis(300));
+                }
                 screenshot(&p.run.join("opencode-tab.png"));
                 person.enter()?;
                 sleep(Duration::from_secs(2));
