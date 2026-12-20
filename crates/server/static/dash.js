@@ -21,14 +21,31 @@
       testing: 'testing',
       terminal: 'in the terminal',
     };
+    const TODAY_CAPTION = 'focus time today';
     const SVG_NS = 'http://www.w3.org/2000/svg';
     const svg = document.getElementById('dial');
     const timeEl = document.getElementById('dial-b');
     const captionEl = document.getElementById('dial-s');
-    const defaultCaption = captionEl.textContent;
     let minuteKinds;
     let clockOffset;
     let hovering = false;
+
+    function isPast() {
+      return !!snapshot.day;
+    }
+
+    function centerText() {
+      return isPast() ? snapshot.day.total : snapshot.today;
+    }
+
+    function centerCaption() {
+      return isPast() ? snapshot.day.label : TODAY_CAPTION;
+    }
+
+    function dialLabel() {
+      const when = isPast() ? snapshot.day.label : 'Today';
+      return `${when} as a pixel clock. Colored cells are focus time, by kind of work.`;
+    }
 
     function addSvg(name, attrs) {
       const node = document.createElementNS(SVG_NS, name);
@@ -72,7 +89,8 @@
     }
 
     function draw() {
-      const now = nowHours();
+      const past = isPast();
+      const now = past ? 24 : nowHours();
       svg.textContent = '';
 
       for (let y = 0; y < 25; y++) {
@@ -120,14 +138,16 @@
         }
       }
 
-      const nowAngle = (Math.min(now, 23.99) / 24) * Math.PI * 2;
-      addSvg('rect', {
-        x: Math.round(12 + Math.sin(nowAngle) * 12) + 0.15,
-        y: Math.round(12 - Math.cos(nowAngle) * 12) + 0.15,
-        width: 0.7,
-        height: 0.7,
-        fill: '#fff',
-      });
+      if (!past) {
+        const nowAngle = (Math.min(now, 23.99) / 24) * Math.PI * 2;
+        addSvg('rect', {
+          x: Math.round(12 + Math.sin(nowAngle) * 12) + 0.15,
+          y: Math.round(12 - Math.cos(nowAngle) * 12) + 0.15,
+          width: 0.7,
+          height: 0.7,
+          fill: '#fff',
+        });
+      }
     }
 
     function showHour(hour) {
@@ -135,7 +155,7 @@
       const hours = Math.floor(hour);
       const minutes = Math.floor((hour - hours) * 60);
       timeEl.textContent = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
-      captionEl.textContent = hour > nowHours()
+      captionEl.textContent = !isPast() && hour > nowHours()
         ? 'later today'
         : kind ? `focus time, ${LABELS[kind]}` : 'no focus time';
     }
@@ -147,6 +167,7 @@
         if (!day) return;
         day.title = bar.title;
         day.className = `wk-day${bar.today ? ' now' : ''}`;
+        if (day.hasAttribute('data-day')) day.dataset.day = bar.day;
         day.querySelector('.l').textContent = bar.label;
         day.querySelector('.f').style.height = `${bar.focus}%`;
         const agent = day.querySelector('.a');
@@ -154,15 +175,31 @@
       });
     }
 
-    function apply(next) {
-      load(next);
+    function updateStats(next) {
       document.querySelectorAll('[data-live]').forEach((el) => {
-        const value = snapshot[el.dataset.live];
+        const value = next[el.dataset.live];
         if (typeof value === 'string') el.textContent = value;
       });
-      if (!hovering) timeEl.textContent = snapshot.today;
-      renderWeek(snapshot.bars);
+      renderWeek(next.bars);
+    }
+
+    function renderDial(next) {
+      load(next);
+      box.setAttribute('aria-label', dialLabel());
+      if (!hovering) {
+        timeEl.textContent = centerText();
+        captionEl.textContent = centerCaption();
+      }
       draw();
+    }
+
+    function applyLive(next) {
+      updateStats(next);
+      if (isPast()) {
+        clockOffset = next.now * 1000 - Date.now();
+        return;
+      }
+      renderDial(next);
     }
 
     load(snapshot);
@@ -177,11 +214,12 @@
     });
     box.addEventListener('pointerleave', () => {
       hovering = false;
-      timeEl.textContent = snapshot.today;
-      captionEl.textContent = defaultCaption;
+      timeEl.textContent = centerText();
+      captionEl.textContent = centerCaption();
     });
 
     setInterval(() => {
+      if (isPast()) return;
       if (nowHours() >= 24) location.reload();
       else draw();
     }, 30000);
@@ -190,7 +228,7 @@
       const source = new EventSource('/me/live');
       source.addEventListener('snapshot', (e) => {
         try {
-          apply(JSON.parse(e.data));
+          applyLive(JSON.parse(e.data));
         } catch {
           // A bad event leaves the page as it was.
         }
@@ -200,9 +238,11 @@
       };
       addEventListener('pagehide', () => source.close());
     }
+
+    return renderDial;
   }
 
-  function datePicker() {
+  function datePicker(onSnap) {
     const $ = (id) => document.getElementById(id);
     const parse = (s) => {
       const [y, m, d] = s.split('-').map(Number);
@@ -246,6 +286,14 @@
         const refocus = $('dates').contains(document.activeElement);
         parts.forEach(([old, fresh]) => old && old.replaceWith(fresh));
         if (refocus) $('pick').focus();
+        const freshSnap = doc.getElementById('snap');
+        if (onSnap && freshSnap) {
+          try {
+            onSnap(JSON.parse(freshSnap.textContent));
+          } catch {
+            // Leave the current dial as it was.
+          }
+        }
         history.replaceState(null, '', url);
       } catch {
         location.href = url;
@@ -336,7 +384,7 @@
         go(chip.getAttribute('href'));
         return;
       }
-      const bar = t.closest('#days div[data-day], #tokdays div[data-day]');
+      const bar = t.closest('#days div[data-day], #tokdays div[data-day], #wk .wk-day[data-day]');
       if (bar) {
         const d = parse(bar.dataset.day);
         pick(d, d);
@@ -386,8 +434,8 @@
 
   const box = document.getElementById('dialbox');
   const snapEl = document.getElementById('snap');
-  if (box && snapEl) dashboard(box, snapEl);
-  if (document.getElementById('dates')) datePicker();
+  const onSnap = box && snapEl ? dashboard(box, snapEl) : null;
+  if (document.getElementById('dates')) datePicker(onSnap);
 
   document.querySelectorAll('.heat').forEach((heat) => {
     heat.scrollLeft = heat.scrollWidth;

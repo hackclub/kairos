@@ -7,7 +7,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use futures_util::stream;
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -27,11 +27,19 @@ const MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Serialize)]
 pub struct Bar {
+    pub day: String,
     pub label: String,
     pub title: String,
     pub focus: f64,
     pub agent: f64,
     pub today: bool,
+}
+
+#[derive(Serialize)]
+pub struct DayView {
+    pub date: String,
+    pub label: String,
+    pub total: String,
 }
 
 #[derive(Serialize)]
@@ -44,7 +52,9 @@ pub struct Snapshot {
     pub agent_week: String,
     pub streak: String,
     pub bars: Vec<Bar>,
-    /// Today's focus as `[start hour, end hour, class]`, hours counted from local midnight.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day: Option<DayView>,
+    /// Today's (or the picked day's) focus as `[start hour, end hour, class]`, hours counted from local midnight.
     pub spans: Vec<(f64, f64, String)>,
 }
 
@@ -89,6 +99,7 @@ pub fn bars(days: &[(NaiveDate, f64, f64)], agents: bool) -> Vec<Bar> {
                 title.push_str(&format!(" · agents ran {}", human(a)));
             }
             Bar {
+                day: d.to_string(),
                 label: if last { "Today".into() } else { d.format("%a").to_string() },
                 title,
                 focus: pct(f),
@@ -107,16 +118,37 @@ pub fn streak_label(n: u32) -> String {
     format!("{n}-day streak")
 }
 
-pub async fn snapshot(st: &St, u: &User) -> Res<Snapshot> {
+pub fn day_label(d: NaiveDate, today: NaiveDate) -> String {
+    d.format(if d.year() == today.year() { "%a, %b %-d" } else { "%a, %b %-d, %Y" }).to_string()
+}
+
+pub async fn snapshot(st: &St, u: &User, day: Option<NaiveDate>) -> Res<Snapshot> {
     let tz = u.tz();
     let t = now();
     let today = local_day(tz, t);
-    let day0 = day_start(tz, today);
+    let picked = day.filter(|&d| d < today);
+    let target = picked.unwrap_or(today);
+    let day0 = day_start(tz, target);
+    let end = match picked.and_then(NaiveDate::succ_opt) {
+        Some(next) => day_start(tz, next),
+        None => t + 60.0,
+    };
     let days = week(st, u.id, today).await?;
-    let spans = load_spans(st, u.id, day0, t + 60.0).await?;
-    let streak = {
-        let c = st.pool.get().await?;
-        streak::current(&c, u.id, today).await?
+    let spans = load_spans(st, u.id, day0, end).await?;
+    let c = st.pool.get().await?;
+    let streak = streak::current(&c, u.id, today).await?;
+    let day_view = match picked {
+        None => None,
+        Some(d) => {
+            let secs: f64 = c
+                .query_one(
+                    "SELECT COALESCE(sum(seconds), 0)::float8 FROM user_days WHERE user_id = $1 AND day = $2 AND class <> 'agent'",
+                    &[&u.id, &d],
+                )
+                .await?
+                .get(0);
+            Some(DayView { date: d.to_string(), label: day_label(d, today), total: short(secs) })
+        }
     };
     let (f, a) = days.last().map_or((0.0, 0.0), |d| (d.1, d.2));
     Ok(Snapshot {
@@ -128,6 +160,7 @@ pub async fn snapshot(st: &St, u: &User) -> Res<Snapshot> {
         agent_week: short(days.iter().map(|d| d.2).sum()),
         streak: days_text(streak),
         bars: bars(&days, true),
+        day: day_view,
         spans: spans.iter().map(|s| ((s.start - day0) / 3600.0, (s.end - day0) / 3600.0, s.class.clone())).collect(),
     })
 }
@@ -199,7 +232,7 @@ pub fn publish(st: &St, user_id: i64) {
             let c = st.pool.get().await?;
             let row = c.query_one(&format!("SELECT {USER_COLUMNS} FROM users u WHERE u.id = $1"), &[&user_id]).await?;
             drop(c);
-            let snap = snapshot(&st, &User::from_row(&row)).await.map_err(|e| anyhow::anyhow!("{}", e.body))?;
+            let snap = snapshot(&st, &User::from_row(&row), None).await.map_err(|e| anyhow::anyhow!("{}", e.body))?;
             anyhow::Ok(serde_json::to_string(&snap)?)
         }
         .await;
@@ -231,7 +264,7 @@ pub async fn stream(State(st): State<St>, MaybeSignedIn(s): MaybeSignedIn) -> Re
         .join(s.user.id)
         .ok_or_else(|| err(StatusCode::TOO_MANY_REQUESTS, "Too many dashboards are open. Close one and try again."))?;
     let mut watch = Watch { st: st.clone(), user_id: s.user.id, rx, first: None, until: Instant::now() + MAX_AGE };
-    watch.first = Some(serde_json::to_string(&snapshot(&st, &s.user).await?)?);
+    watch.first = Some(serde_json::to_string(&snapshot(&st, &s.user, None).await?)?);
 
     let events = stream::unfold(watch, |mut w| async move {
         let data = match w.first.take() {
@@ -273,11 +306,19 @@ mod tests {
         let days = [(d("2026-11-19"), 3600.0, 7200.0), (d("2026-11-20"), 1800.0, 0.0)];
         let b = bars(&days, true);
         assert_eq!((b[0].focus, b[0].agent, b[1].focus), (50.0, 100.0, 25.0));
+        assert_eq!((b[0].day.as_str(), b[1].day.as_str()), ("2026-11-19", "2026-11-20"));
         assert_eq!((b[0].label.as_str(), b[1].label.as_str()), ("Thu", "Today"));
         let b = bars(&days, false);
         assert_eq!((b[0].focus, b[0].agent), (100.0, 0.0));
         assert!(!b[0].title.contains("agents"));
         assert_eq!(bars(&[(d("2026-11-20"), 0.0, 0.0)], true)[0].focus, 0.0);
+    }
+
+    #[test]
+    fn day_labels_name_the_year_only_when_different() {
+        let today = d("2026-12-21");
+        assert_eq!(day_label(d("2026-12-16"), today), "Wed, Dec 16");
+        assert_eq!(day_label(d("2025-03-04"), today), "Tue, Mar 4, 2025");
     }
 
     #[test]

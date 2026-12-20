@@ -9,9 +9,9 @@
       <p class="sub">Focus time this week · {{ all }} all time</p>
     </div>
     <div class="dialbox">
-      <div class="dial" id="dialbox" role="img" aria-label="Today as a pixel clock. Colored cells are focus time, by kind of work.">
+      <div class="dial" id="dialbox" role="img" aria-label="{% if let Some(d) = snap.day %}{{ d.label }} as a pixel clock. Colored cells are focus time, by kind of work.{% else %}Today as a pixel clock. Colored cells are focus time, by kind of work.{% endif %}">
         <svg id="dial" viewBox="0 0 25 25" shape-rendering="crispEdges" aria-hidden="true"></svg>
-        <div class="mid"><b id="dial-b">{{ snap.today }}</b><span id="dial-s">focus time today</span></div>
+        <div class="mid"><b id="dial-b">{% if let Some(d) = snap.day %}{{ d.total }}{% else %}{{ snap.today }}{% endif %}</b><span id="dial-s">{% if let Some(d) = snap.day %}{{ d.label }}{% else %}focus time today{% endif %}</span></div>
       </div>
       <p class="agentline">Your agents ran <b data-live="agent">{{ snap.agent }}</b> today</p>
     </div>
@@ -68,7 +68,7 @@
   <section>
     <h2>This week</h2>
     <div class="card px">
-      {% call m::week(snap.bars, true) %}{% endcall %}
+      {% call m::week(snap.bars, true, true) %}{% endcall %}
       <p class="legend"><span><i class="f"></i>Focus time</span><span><i class="a"></i>Agents ran</span></p>
     </div>
   </section>

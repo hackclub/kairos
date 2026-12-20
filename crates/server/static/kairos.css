@@ -1108,6 +1108,10 @@ p code {
   min-width: 0;
 }
 
+.wk.pickable .wk-day {
+  cursor: pointer;
+}
+
 .wk .cols {
   display: flex;
   align-items: flex-end;
