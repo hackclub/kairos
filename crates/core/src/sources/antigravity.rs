@@ -22,6 +22,7 @@ const HISTORY_SLACK: f64 = 3.0;
 const SETTLE: f64 = 5.0;
 // Set on a line that showed up while the reader was already watching its file, to when it was read.
 const SEEN: &str = "_kairos_seen";
+const OFFSET: &str = "_kairos_offset";
 
 // The 1.x IDE's encrypted .pb conversations are skipped; it only gets transcripts once it moves to the 2.0 format.
 pub fn default_roots() -> Vec<PathBuf> {
@@ -662,34 +663,18 @@ impl Antigravity {
         let tail = Tail::with(roots, t3code::list_antigravity, t3code::wants_antigravity);
         Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)) }
     }
-}
 
-impl Source for Antigravity {
-    fn health(&mut self) -> super::Health {
-        self.tail.health()
-    }
-
-    fn name(&self) -> &'static str {
-        if self.t3.is_some() {
-            "t3code_antigravity"
-        } else {
-            "antigravity"
-        }
-    }
-
-    fn harness(&self) -> &'static str {
-        "antigravity"
-    }
-
-    fn poll(&mut self) -> Vec<Found> {
+    fn poll_at(&mut self, now: f64) -> Vec<Found> {
         let convs = &mut self.convs;
         // Lines from the first poll were written any time while kairosd was not running.
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let seen = self.watching.then_some(now);
-        self.tail.poll(|path, line| {
+        self.tail.poll_lines_at(|path, line, at, _| {
             if let Ok(mut e) = serde_json::from_str::<Value>(line) {
-                if let (Some(seen), Some(o)) = (seen, e.as_object_mut()) {
-                    o.insert(SEEN.to_string(), json!(seen));
+                if let Some(o) = e.as_object_mut() {
+                    if let Some(seen) = seen {
+                        o.insert(SEEN.to_string(), json!(seen));
+                    }
+                    o.insert(OFFSET.to_string(), json!(at));
                 }
                 convs.entry(path.to_path_buf()).or_default().pending.push(e);
             }
@@ -726,11 +711,46 @@ impl Source for Antigravity {
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
     }
+}
+
+impl Source for Antigravity {
+    fn health(&mut self) -> super::Health {
+        self.tail.health()
+    }
+
+    fn name(&self) -> &'static str {
+        if self.t3.is_some() {
+            "t3code_antigravity"
+        } else {
+            "antigravity"
+        }
+    }
+
+    fn harness(&self) -> &'static str {
+        "antigravity"
+    }
+
+    fn poll(&mut self) -> Vec<Found> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        self.poll_at(now)
+    }
 
     fn state(&self) -> Value {
         let models: Map<String, Value> =
             self.models.iter().map(|(p, m)| (p.to_string_lossy().into_owned(), json!(m))).collect();
         let mut state = self.tail.state();
+        if let Some(files) = state.get_mut("files").and_then(Value::as_object_mut) {
+            for (path, c) in &self.convs {
+                let Some(at) = c.pending.iter().filter_map(|e| e.get(OFFSET).and_then(Value::as_u64)).min() else {
+                    continue;
+                };
+                if let Some(off) = files.get_mut(path.to_string_lossy().as_ref()) {
+                    if let Some(cur) = off.as_u64() {
+                        *off = json!(cur.min(at));
+                    }
+                }
+            }
+        }
         state["models"] = Value::Object(models);
         let convs: Map<String, Value> = self
             .convs
@@ -1106,6 +1126,52 @@ mod tests {
             let Kind::ReplyDone { reply_words, tools, files_changed, .. } = &out.last().unwrap().kind else { panic!("{out:?}") };
             assert_eq!((*reply_words, *tools, *files_changed), (7, 2, 1), "cut after {cut}");
         }
+    }
+
+    #[test]
+    fn a_prompt_held_at_a_restart_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("antigravity-cli");
+        let main = root.join("brain/c1").join(TRANSCRIPT);
+        write(&main, "");
+        write(&root.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+        let t = ts(&serde_json::from_str(USER).unwrap()).unwrap();
+
+        let mut src = Antigravity::new(vec![root.clone()]);
+        assert!(src.poll_at(t).is_empty());
+        write(&main, &format!("{USER}\n"));
+        assert!(src.poll_at(t + 1.0).is_empty());
+        let saved = src.state();
+        assert_eq!(names(&src.poll_at(t + SETTLE + 1.0)), ["prompt"]);
+        assert!(src.poll_at(t + SETTLE + 2.0).is_empty());
+
+        let mut again = Antigravity::new(vec![root.clone()]);
+        again.restore(&saved);
+        assert!(again.poll_at(t + 2.0).is_empty());
+        assert_eq!(names(&again.poll_at(t + SETTLE + 1.0)), ["prompt"]);
+        assert!(again.poll_at(t + SETTLE + 2.0).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("antigravity-cli");
+        let main = root.join("brain/c1").join(TRANSCRIPT);
+        write(&main, "");
+        write(&root.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+        let earlier = USER.replace("10:00:00", "09:59:00");
+        let later = USER.replace(r#""step_index":0"#, r#""step_index":1"#);
+        let mut src = Antigravity::new(vec![root.clone()]);
+        assert!(src.poll_at(t).is_empty());
+        write(&main, &format!("{earlier}\n{later}\n"));
+        assert_eq!(names(&src.poll_at(t + 1.0)), ["prompt"]);
+        let saved = src.state();
+        assert_eq!(names(&src.poll_at(t + SETTLE + 1.0)), ["reply_done", "prompt"]);
+        assert!(src.poll_at(t + SETTLE + 2.0).is_empty());
+
+        let mut again = Antigravity::new(vec![root]);
+        again.restore(&saved);
+        let out = again.poll_at(t + SETTLE + 1.0);
+        assert_eq!(names(&out), ["reply_done", "prompt"]);
+        assert_eq!(out[1].ts, t);
+        assert!(again.poll_at(t + SETTLE + 2.0).is_empty());
     }
 
     #[test]

@@ -274,6 +274,10 @@ impl Tail {
     /// Also says whether the read began at the file's start: a new file, or one rewritten or put back since the last
     /// poll, which can hold lines already read before the rewrite or under another name.
     pub fn poll_lines(&mut self, mut each: impl FnMut(&Path, &str, bool)) {
+        self.poll_lines_at(|path, line, _, from_start| each(path, line, from_start));
+    }
+
+    pub(crate) fn poll_lines_at(&mut self, mut each: impl FnMut(&Path, &str, u64, bool)) {
         let started = now();
         let changed = self.changed(started);
         self.walked = changed.is_none();
@@ -328,13 +332,19 @@ impl Tail {
                 self.offsets.insert(path, off);
                 continue;
             };
-            for line in String::from_utf8_lossy(&buf[..end]).lines() {
+            let mut pos = 0;
+            for raw in buf[..=end].split_inclusive(|&b| b == b'\n') {
+                let at = off + pos as u64;
+                pos += raw.len();
+                let text = String::from_utf8_lossy(raw);
+                let line = text.strip_suffix('\n').unwrap_or(&text);
+                let line = line.strip_suffix('\r').unwrap_or(line);
                 if !line.trim().is_empty() {
                     self.health.read += 1;
                     if serde_json::from_str::<IgnoredAny>(line).is_err() {
                         self.health.unreadable += 1;
                     }
-                    each(&path, line, off == 0);
+                    each(&path, line, at, off == 0);
                 }
             }
             self.offsets.insert(path, off + end as u64 + 1);
