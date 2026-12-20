@@ -1007,7 +1007,9 @@ fn wsl_archive_and_back(w: &Wsl) -> Result<()> {
         bail!("Codex left no session in WSL");
     }
     for step in ["archive", "unarchive"] {
-        let out = wsl_cmd(&w.distro, &["--cd", &w.linux_project, "--", "env", &format!("HOME={}", w.linux_home), &w.linux_bin, step, id])
+        let out = Command::new("wsl.exe")
+            .args(["-d", &w.distro, "--cd", &w.linux_project, "--", "env", &format!("HOME={}", w.linux_home), &w.linux_bin, step, id])
+            .stdin(Stdio::null())
             .output()
             .with_context(|| format!("wsl codex {step}"))?;
         if !out.status.success() {
