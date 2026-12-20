@@ -9,6 +9,7 @@ mod term;
 mod two;
 
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
@@ -904,6 +905,21 @@ fn wsl_run(distro: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn wsl_sh(distro: &str, script: &str, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("wsl.exe");
+    cmd.arg("-d").arg(distro).arg("--").args(["sh", "-s", "--"]).args(args);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("wsl sh {args:?}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("wsl sh {args:?} failed ({}): {}{}", out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 fn wsl_distro() -> Result<String> {
     let out = Command::new("wsl.exe").args(["-l", "-q"]).env("WSL_UTF8", "1").stdin(Stdio::null()).output().context("wsl.exe -l -q")?;
     if !out.status.success() {
@@ -933,7 +949,7 @@ fn wsl_read_file(w: &Wsl, rel: &str) -> Result<String> {
 fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, String)> {
     let distro = wsl_distro()?;
     let version = if args.version == "latest" || args.version.ends_with(".x") { h.newest(&args.version)? } else { args.version.clone() };
-    let linux_home = wsl_run(&distro, &["sh", "-c", "printf %s \"$HOME\""])?;
+    let linux_home = wsl_sh(&distro, "printf '%s' \"$HOME\"", &[])?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let run = root.join(format!("{}-{version}-{stamp}-wsl", h.id));
     let kd = run.join("kd");
@@ -962,7 +978,7 @@ if [ ! -f "$1/codex" ]; then
 fi
 chmod +x "$1/codex"
 "$1/codex" --version"#;
-    let reported = wsl_run(&distro, &["sh", "-c", install, "sh", &linux_bin_dir, &archive_linux])?;
+    let reported = wsl_sh(&distro, install, &[&linux_bin_dir, &archive_linux])?;
     let init = r#"set -eu
 rm -rf "$HOME/.codex"
 mkdir -p "$HOME/.codex" "$1"
@@ -973,7 +989,7 @@ git config user.email lab@example.invalid
 printf '# demo\n' > README.md
 git add -A
 git commit -q -m init"#;
-    wsl_run(&distro, &["sh", "-c", init, "sh", &linux_project])?;
+    wsl_sh(&distro, init, &[&linux_project])?;
     let wslpath = wsl_run(&distro, &["wslpath", "-w", &linux_home]).unwrap_or_default();
     eprintln!(
         "lab: wsl distro={distro} linux_home={linux_home} win_home={} win_home_exists={} wslpath={wslpath}",
@@ -988,7 +1004,7 @@ git commit -q -m init"#;
 
 fn wsl_archive_and_back(w: &Wsl) -> Result<()> {
     let find = r#"find "$HOME/.codex/sessions" -name '*.jsonl' -printf '%T@ %f\n' | sort -n | tail -n 1 | cut -d' ' -f2-"#;
-    let file = wsl_run(&w.distro, &["sh", "-c", find]).context("finding Codex session in WSL")?;
+    let file = wsl_sh(&w.distro, find, &[]).context("finding Codex session in WSL")?;
     let stem = file.strip_suffix(".jsonl").unwrap_or(&file);
     let id = stem.get(stem.len().saturating_sub(36)..).unwrap_or_default();
     if id.is_empty() {
@@ -1026,7 +1042,7 @@ fn wsl_keep(w: &Wsl, run: &Path, stores: &[&str]) -> Result<()> {
     let to_linux = wsl_run(&w.distro, &["wslpath", "-u", &to_win.to_string_lossy().replace('\\', "/")])?;
     for store in stores {
         let script = r#"if [ -e "$HOME/$1" ]; then mkdir -p "$2/$(dirname "$1")" && cp -r "$HOME/$1" "$2/$(dirname "$1")/"; fi"#;
-        wsl_run(&w.distro, &["sh", "-c", script, "sh", store, &to_linux])?;
+        wsl_sh(&w.distro, script, &[store, &to_linux])?;
     }
     Ok(())
 }
