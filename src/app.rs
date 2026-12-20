@@ -23,6 +23,13 @@ use crate::scenario::{self, Scenario};
 use crate::{credit, Args, STRAY_ENV};
 
 const PORT: u16 = 9333;
+// The Antigravity app's own folders, where Electron puts them. Windows runs use the real home.
+#[cfg(windows)]
+const ANTIGRAVITY_STATE: &[&str] = &[".gemini", "AppData/Roaming/Antigravity"];
+#[cfg(target_os = "macos")]
+const ANTIGRAVITY_STATE: &[&str] = &[".gemini", "Library/Application Support/Antigravity", "Library/Logs/Antigravity"];
+#[cfg(not(any(windows, target_os = "macos")))]
+const ANTIGRAVITY_STATE: &[&str] = &[".gemini", ".config/Antigravity"];
 const RUNE: &str = if cfg!(windows) {
     "AppData/Roaming/rune-opencode.stable"
 } else if cfg!(target_os = "macos") {
@@ -191,9 +198,9 @@ pub const ALL: &[App] = &[
         id: "antigravity-app",
         source: Source::AntigravityApp,
         harness: "antigravity",
-        state: &[".gemini", ".config/Antigravity"],
+        state: ANTIGRAVITY_STATE,
         stores: &[".gemini/antigravity/brain", ".gemini/antigravity/conversation_summaries.db", ".gemini/config/projects"],
-        exe: |name| name == "antigravity-app",
+        exe: |name| name == "antigravity-app" || name.eq_ignore_ascii_case("antigravity.exe"),
         drive: Drive::Page,
         pick: None,
     },
@@ -336,6 +343,18 @@ impl App {
                 let tar = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?).join("System32").join("tar.exe");
                 output(Command::new(tar).arg("-xf").arg(&file).arg("-C").arg(&dir))?
             }
+            // The app is copied out of its disk image with ditto, which keeps the links inside its frameworks.
+            _ if name.ends_with(".dmg") => {
+                let mnt = dir.join("dmg");
+                output(Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(&mnt).arg(&file))?;
+                let app = fs::read_dir(&mnt)?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "app"));
+                let copied = match &app {
+                    Some(app) => output(Command::new("ditto").arg(app).arg(dir.join(app.file_name().unwrap_or_default()))),
+                    None => Err(anyhow::anyhow!("no app in {}", file.display())),
+                };
+                let _ = output(Command::new("hdiutil").args(["detach", "-force"]).arg(&mnt));
+                copied?
+            }
             "linux" => output(Command::new("dpkg-deb").arg("-x").arg(&file).arg(&dir))?,
             // ditto keeps the links inside the app's frameworks.
             "macos" => output(Command::new("ditto").args(["-x", "-k"]).arg(&file).arg(&dir))?,
@@ -373,20 +392,23 @@ fn antigravity_ide(want: &str) -> Result<(String, String)> {
 fn antigravity_app(want: &str) -> Result<(String, String)> {
     let page = output(Command::new("curl").args(["-fsSL", "--retry", "3", "https://antigravity.google/download/"]))?;
     let base = "https://storage.googleapis.com/antigravity-public/antigravity-hub/";
-    let tar = match ARCH {
-        "aarch64" => "linux-arm/Antigravity.tar.gz",
-        "x86_64" => "linux-x64/Antigravity.tar.gz",
-        _ => bail!("no Antigravity app for {ARCH}"),
+    let file = match (OS, ARCH) {
+        ("linux", "aarch64") => "linux-arm/Antigravity.tar.gz",
+        ("linux", _) => "linux-x64/Antigravity.tar.gz",
+        ("macos", "aarch64") => "darwin-arm/Antigravity.dmg",
+        ("macos", _) => "darwin-x64/Antigravity.dmg",
+        (_, "aarch64") => "windows-arm/Antigravity-arm64.exe",
+        _ => "windows-x64/Antigravity-x64.exe",
     };
     let (version, build) = page.split(base).skip(1).find_map(|part| {
         let (id, path) = part.split_once('/')?;
         let (version, build) = id.split_once('-')?;
-        (path.starts_with(tar) && version.split('.').all(|n| n.parse::<u32>().is_ok()) && build.parse::<u64>().is_ok()).then_some((version, build))
+        (path.starts_with(file) && version.split('.').all(|n| n.parse::<u32>().is_ok()) && build.parse::<u64>().is_ok()).then_some((version, build))
     }).context("no Antigravity app on the download page")?;
     if want != "latest" && want != version {
         bail!("Google offers Antigravity {version}, not {want}");
     }
-    Ok((version.to_owned(), format!("{base}{version}-{build}/{tar}")))
+    Ok((version.to_owned(), format!("{base}{version}-{build}/{file}")))
 }
 
 /// The newest VS Code and where to get it.
@@ -1369,7 +1391,46 @@ fn antigravity_setup(home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The lab drives the system's folder picker on Linux only. Elsewhere the project is saved before the app starts,
+/// the way the app saves one a person picked.
+fn antigravity_seed(home: &Path, project: &Path) -> Result<()> {
+    let dir = home.join(".gemini").join("config").join("projects");
+    fs::create_dir_all(&dir)?;
+    let path = project.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let uri = if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") };
+    let id = "1ab0c0de-0000-4000-8000-000000000001";
+    let saved = json!({
+        "id": id,
+        "name": project.file_name().context("the project has no name")?.to_string_lossy(),
+        "projectResources": { "resources": [{ "gitFolder": { "folderUri": uri, "defaultBranch": "main" } }] },
+        "permissionGrants": { "v2Migrated": true },
+        "settings": {},
+        "isWorkspaceOnly": false,
+    });
+    fs::write(dir.join(format!("{id}.json")), serde_json::to_string_pretty(&saved)?)?;
+    Ok(())
+}
+
 fn antigravity_project(page: &mut Page, person: &Person, project: &Path) -> Result<()> {
+    const PICKED: &str = "!!document.querySelector('button[aria-label=\"Select project, current: proj\"]')";
+    if OS != "linux" {
+        let until = Instant::now() + Duration::from_secs(90);
+        while page.eval(PICKED)? != json!(true) {
+            if Instant::now() > until {
+                bail!("Antigravity never opened proj. Page:\n{}", page.text()?);
+            }
+            if page.text()?.contains("No Project") {
+                page.click_at("document.querySelector('button[aria-label=\"Select project, current: No Project\"]')", "No Project")?;
+                page.wait_for(&["New Project"], Duration::from_secs(15))?;
+                sleep(Duration::from_millis(500));
+                page.click("proj")?;
+                sleep(Duration::from_secs(1));
+            }
+            sleep(Duration::from_millis(300));
+        }
+        page.wait_for(&["lab-model"], Duration::from_secs(30))?;
+        return Ok(());
+    }
     page.wait_for(&["No Project"], Duration::from_secs(90))?;
     page.click_at("document.querySelector('button[aria-label=\"Select project, current: No Project\"]')", "No Project")?;
     page.wait_for(&["New Project"], Duration::from_secs(15))?;
@@ -1518,10 +1579,6 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         println!("SKIP {}: no Linux build", app.id);
         return Ok(true);
     }
-    if matches!(app.source, Source::AntigravityApp) && OS != "linux" {
-        println!("SKIP {}: the lab drives its Linux folder picker only", app.id);
-        return Ok(true);
-    }
     let tools = std::path::absolute(&args.work)?.join("tools");
     let (exe, version) = app.install(&args.version, &tools)?;
     let h = harness::find(app.harness)?;
@@ -1542,6 +1599,19 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         let real = support(&own).join("ai.opencode.desktop");
         std::fs::create_dir_all(&real)?;
         std::os::unix::fs::symlink(&real, support(&p.home).join("ai.opencode.desktop"))?;
+    }
+    // The same for the Antigravity app, its log included, which kairosd reads under the run's home.
+    #[cfg(target_os = "macos")]
+    if app.id == "antigravity-app" {
+        let own = PathBuf::from(std::env::var_os("HOME").context("no HOME")?);
+        for dir in ["Library/Application Support/Antigravity", "Library/Logs/Antigravity"] {
+            let real = own.join(dir);
+            let _ = fs::remove_dir_all(&real);
+            fs::create_dir_all(&real)?;
+            let mine = p.home.join(dir);
+            fs::create_dir_all(mine.parent().context("no Library folder")?)?;
+            std::os::unix::fs::symlink(&real, &mine)?;
+        }
     }
     let person = Person::new(args.window)?;
     let mut daemon = crate::daemon(args, &p)?;
@@ -1569,6 +1639,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     };
     if matches!(app.source, Source::Antigravity | Source::AntigravityApp) {
         antigravity_setup(&p.home)?;
+    }
+    if matches!(app.source, Source::AntigravityApp) && OS != "linux" {
+        antigravity_seed(&p.home, &p.project)?;
     }
     if app.id == "antigravity-ide" {
         let bin = p.home.join(".gemini").join("bin");
