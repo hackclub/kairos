@@ -1218,6 +1218,8 @@ fn run() -> Result<bool> {
         Some(_) => fs::write(&conf, "startup_message off\nmaptimeout 0\n")?,
         None => {}
     }
+    // TITLES in lab.yml: the window shows the title the agent sets, as a person's terminal would.
+    let titles = std::env::var("TITLES").is_ok_and(|v| !v.is_empty());
     let mut open = |args: &[String], raw: &str| -> Result<Term> {
         if let Some(w) = &wsl {
             return Term::spawn_titled(wsl_command(w, args, run, &launch.env), &run.join(raw));
@@ -1228,7 +1230,8 @@ fn run() -> Result<bool> {
             return pane.start(&command(&bin, args, project, home, &launch.env), &run.join(raw));
         }
         let Some(m) = mux else {
-            return Term::spawn(command(&bin, args, project, home, &launch.env), &run.join(raw));
+            let cmd = command(&bin, args, project, home, &launch.env);
+            return if titles { Term::spawn_titled(cmd, &run.join(raw)) } else { Term::spawn(cmd, &run.join(raw)) };
         };
         let mut all: Vec<String> = if m == "tmux" {
             vec!["-L".into(), sock.clone(), "-f".into(), conf.to_string_lossy().into(), "new-session".into(), "--".into()]
