@@ -35,7 +35,7 @@ jobs:
           - { os: windows-latest, target: windows-x86_64 }
           - { os: macos-latest, target: macos-aarch64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 240
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,13 +86,13 @@ jobs:
         run: |
           if grep -q tmux "$VERSIONS"; then HOMEBREW_NO_AUTO_UPDATE=1 brew install -q tmux; fi
           swiftc -O ci/windows.swift -o "$RUNNER_TEMP/windows" || true
-          printf '#!/bin/bash\nexport PATH=%q CI=true GITHUB_TOKEN=%q ONLY=%q VSCODE=%q VERSIONS=%q RUNNER_TEMP=%q WINDOWS=%q\ncd %q\nci/all.sh %s --window\n' "$PATH" "$GITHUB_TOKEN" "$ONLY" "$VSCODE" "$VERSIONS" "$RUNNER_TEMP" "$RUNNER_TEMP/windows" "$PWD" "${{ matrix.target }}" > "$RUNNER_TEMP/run.command"
+          printf '#!/bin/bash\nexport PATH=%q CI=true GITHUB_TOKEN=%q ONLY=%q CANDIDATE=%q VSCODE=%q VERSIONS=%q RUNNER_TEMP=%q WINDOWS=%q\ncd %q\nci/all.sh %s --window\n' "$PATH" "$GITHUB_TOKEN" "$ONLY" "$CANDIDATE" "$VSCODE" "$VERSIONS" "$RUNNER_TEMP" "$RUNNER_TEMP/windows" "$PWD" "${{ matrix.target }}" > "$RUNNER_TEMP/run.command"
           chmod +x "$RUNNER_TEMP/run.command"
           open -a Terminal "$RUNNER_TEMP/run.command"
-          for i in $(seq 6600); do [ -f failed.txt ] && break; sleep 2; done
+          for i in $(seq 9000); do [ -f failed.txt ] && break; sleep 2; done
           cat result.txt
           [ "$(cat failed.txt 2>/dev/null)" = 0 ] || cat windows.txt 2>/dev/null
-          [ -f failed.txt ] || { echo "the runs did not finish in 220 minutes"; exit 1; }
+          [ -f failed.txt ] || { echo "the runs did not finish in 300 minutes"; exit 1; }
           exit "$(cat failed.txt)"
       # Bug 41: kairosd kept the folder it was started in, and Windows can't rename or delete a folder a process is in.
       # After the runs, which use the real home.
@@ -144,6 +144,6 @@ jobs:
           # The failed runs and what was wrong, without the screens.
           wrong=$(for f in results/*/result.txt; do
             t=${f#results/result-}
-            awk '/^FAIL/ { f = 1; print; next } /^lab: .*(quit|never|failed|could not)/ { f = 0; sub(/ Screen:$/, ""); print; next } /^  / && f { print; next } { f = 0 }' "$f" | cut -c 1-300 | sed "s|^|${t%/result.txt}  |"
+            awk '/^FAIL/ { f = 1; print; next } /^lab: .*(quit|never|failed|could not|found no program|Permission denied)/ { f = 0; sub(/ Screen:$/, ""); print; next } /^  / && f { print; next } { f = 0 }' "$f" | cut -c 1-300 | sed "s|^|${t%/result.txt}  |"
           done | head -40)
           jq -n --arg t "Harness lab is red: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"$'\n```\n'"$wrong"$'\n```' '{text: $t}' | curl -fsS -X POST -H 'Content-type: application/json' --data @- "$HOOK"

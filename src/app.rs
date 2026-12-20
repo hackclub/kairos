@@ -23,6 +23,13 @@ use crate::scenario::{self, Scenario};
 use crate::{credit, Args, STRAY_ENV};
 
 const PORT: u16 = 9333;
+const RUNE: &str = if cfg!(windows) {
+    "AppData/Roaming/rune-opencode.stable"
+} else if cfg!(target_os = "macos") {
+    "Library/Application Support/rune-opencode.stable"
+} else {
+    ".local/share/rune-opencode.stable"
+};
 
 pub struct App {
     pub id: &'static str,
@@ -55,6 +62,7 @@ enum Source {
     GitHub(&'static str, fn(&str) -> String),
     /// Google's updater, which hands out only the newest build.
     Antigravity,
+    AntigravityApp,
     /// OpenAI's feed for the Mac and the Windows package, newest only.
     Codex,
     /// Anthropic's apt repo, the Mac's feed and the Windows package list.
@@ -147,9 +155,12 @@ pub const ALL: &[App] = &[
             _ => "opencode-desktop-win-x64.exe".to_string(),
         }),
         harness: "opencode",
-        state: &[".config/opencode", ".config/ai.opencode.desktop", ".local/share/opencode", ".local/state/opencode"],
-        stores: &[".local/share/opencode/opencode.db", ".local/share/opencode/opencode.db-wal", ".config/ai.opencode.desktop/drafts.sqlite", ".config/ai.opencode.desktop/opencode.settings"],
-        exe: |name| if OS == "linux" { name == "ai.opencode" } else { name == "OpenCode.exe" },
+        state: &[".config/opencode", ".config/ai.opencode.desktop", ".local/share/opencode", ".local/state/opencode", RUNE],
+        stores: &[
+            ".local/share/opencode/opencode.db", ".local/share/opencode/opencode.db-wal",
+            ".config/ai.opencode.desktop/drafts.sqlite", ".config/ai.opencode.desktop/opencode.settings",
+        ],
+        exe: |name| if OS == "linux" { matches!(name, "ai.opencode" | "opencode") } else { matches!(name, "OpenCode.exe" | "opencode-desktop.exe") },
         drive: Drive::Keys(|p| format!("opencode://open-project?directory={}", p.display())),
         pick: None,
     },
@@ -174,6 +185,16 @@ pub const ALL: &[App] = &[
         stores: &[".claude/projects"],
         exe: |name| name == "claude-desktop" || name.eq_ignore_ascii_case("claude.exe"),
         drive: Drive::Keys(|p| format!("claude://code/new?folder={}", p.display())),
+        pick: None,
+    },
+    App {
+        id: "antigravity-app",
+        source: Source::AntigravityApp,
+        harness: "antigravity",
+        state: &[".gemini", ".config/Antigravity"],
+        stores: &[".gemini/antigravity/brain", ".gemini/antigravity/conversation_summaries.db", ".gemini/config/projects"],
+        exe: |name| name == "antigravity-app",
+        drive: Drive::Page,
         pick: None,
     },
     // The editor with Google's agent in a side panel, which runs agy from ~/.gemini/bin.
@@ -205,6 +226,35 @@ pub fn find(id: &str) -> Option<&'static App> {
     ALL.iter().find(|a| a.id == id)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn desktop_packages_pick_the_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("lab-apps-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = |path: &str, mode| {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        p
+    };
+    let claude = find("claude-desktop").unwrap().exe;
+    file("usr/share/lintian/overrides/claude-desktop", 0o644);
+    assert_eq!(program(&dir, claude), None);
+    let bin = file("opt/Claude/claude-desktop", 0o755);
+    assert_eq!(program(&dir, claude), Some(bin));
+    let desktop = find("opencode-desktop").unwrap().exe;
+    file("opt/OpenCode/resources/opencode-cli", 0o755);
+    let old = file("opt/OpenCode/ai.opencode", 0o755);
+    assert_eq!(program(&dir, desktop), Some(old.clone()));
+    fs::remove_file(&old).unwrap();
+    let bin = file("usr/bin/opencode", 0o755);
+    std::os::unix::fs::symlink("../../usr/bin/opencode", old).unwrap();
+    assert_eq!(program(&dir, desktop), Some(bin));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// The app's program in what its package unpacked to.
 fn program(dir: &Path, fits: fn(&str) -> bool) -> Option<PathBuf> {
     if OS == "macos" {
@@ -219,6 +269,14 @@ fn program(dir: &Path, fits: fn(&str) -> bool) -> Option<PathBuf> {
             if kind.is_dir() {
                 todo.push(e.path());
             } else if kind.is_file() && e.file_name().to_str().is_some_and(fits) {
+                // Debian also ships a non-executable lintian override named claude-desktop.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if !e.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
+                        continue;
+                    }
+                }
                 return Some(e.path());
             }
         }
@@ -235,6 +293,7 @@ impl App {
                 (version, url)
             }
             Source::Antigravity => antigravity_ide(want)?,
+            Source::AntigravityApp => antigravity_app(want)?,
             Source::Codex => codex_app(want)?,
             Source::Claude => claude_desktop(want)?,
             Source::VsCode => vs_code(want)?,
@@ -309,6 +368,25 @@ fn antigravity_ide(want: &str) -> Result<(String, String)> {
         bail!("Google only hands out the newest Antigravity IDE, {version}, not {want}");
     }
     Ok((version, url))
+}
+
+fn antigravity_app(want: &str) -> Result<(String, String)> {
+    let page = output(Command::new("curl").args(["-fsSL", "--retry", "3", "https://antigravity.google/download/"]))?;
+    let base = "https://storage.googleapis.com/antigravity-public/antigravity-hub/";
+    let tar = match ARCH {
+        "aarch64" => "linux-arm/Antigravity.tar.gz",
+        "x86_64" => "linux-x64/Antigravity.tar.gz",
+        _ => bail!("no Antigravity app for {ARCH}"),
+    };
+    let (version, build) = page.split(base).skip(1).find_map(|part| {
+        let (id, path) = part.split_once('/')?;
+        let (version, build) = id.split_once('-')?;
+        (path.starts_with(tar) && version.split('.').all(|n| n.parse::<u32>().is_ok()) && build.parse::<u64>().is_ok()).then_some((version, build))
+    }).context("no Antigravity app on the download page")?;
+    if want != "latest" && want != version {
+        bail!("Google offers Antigravity {version}, not {want}");
+    }
+    Ok((version.to_owned(), format!("{base}{version}-{build}/{tar}")))
 }
 
 /// The newest VS Code and where to get it.
@@ -677,6 +755,17 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
     person.enter()?;
     sleep(Duration::from_secs(5));
     screenshot(&run.join("start1.png"));
+    open_link(exe, link, home, run)?;
+    sleep(Duration::from_secs(6));
+    screenshot(&run.join("start2.png"));
+    person.tab()?;
+    person.enter()?;
+    sleep(Duration::from_secs(3));
+    screenshot(&run.join("start3.png"));
+    Ok(())
+}
+
+fn open_link(exe: &Path, link: &str, home: &Path, run: &Path) -> Result<()> {
     if OS == "macos" {
         // A Mac app takes links from the system, not from a second copy of itself.
         let bundle = exe.ancestors().nth(3).context("the app is in no bundle")?;
@@ -695,12 +784,6 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
         }
         again.spawn()?;
     }
-    sleep(Duration::from_secs(6));
-    screenshot(&run.join("start2.png"));
-    person.tab()?;
-    person.enter()?;
-    sleep(Duration::from_secs(3));
-    screenshot(&run.join("start3.png"));
     Ok(())
 }
 
@@ -1147,7 +1230,7 @@ impl Page {
 fn t3_start(page: &mut Page, project: &Path, pick: Option<&Pick>) -> Result<()> {
     // Each run starts from a fresh home, so the welcome page always comes, sometimes a moment after the app's frame.
     // 0.1.15 dropped the welcome title, its page starts with the agents.
-    page.wait_for(&["Welcome to T3 Code", "Add more agents"], Duration::from_secs(90))?;
+    page.wait_for(&["Welcome to T3 Code", "Add more agents", "Skip for now"], Duration::from_secs(90))?;
     // 0.1.16 asks to sign in before the agents.
     if page.text()?.contains("Skip for now") {
         page.press("Skip for now", "Start")?;
@@ -1274,10 +1357,7 @@ fn antigravity_start(port: u16) -> Result<Page> {
 
 /// A person who lets the agent run commands on its own picks Always Proceed. Its default runs them in a sandbox,
 /// which needs a kernel the lab's machines don't all have. agy itself comes with the editor's first run.
-fn antigravity_setup(home: &Path, agy: &Path) -> Result<()> {
-    let bin = home.join(".gemini").join("bin");
-    fs::create_dir_all(&bin)?;
-    fs::copy(agy, bin.join(agy.file_name().context("agy has no name")?))?;
+fn antigravity_setup(home: &Path) -> Result<()> {
     let config = home.join(".gemini").join("config");
     fs::create_dir_all(&config)?;
     let settings = json!({ "userSettings": {
@@ -1286,6 +1366,37 @@ fn antigravity_setup(home: &Path, agy: &Path) -> Result<()> {
         "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
     } });
     fs::write(config.join("config.json"), serde_json::to_string_pretty(&settings)?)?;
+    Ok(())
+}
+
+fn antigravity_project(page: &mut Page, person: &Person, project: &Path) -> Result<()> {
+    page.wait_for(&["No Project"], Duration::from_secs(90))?;
+    page.click_at("document.querySelector('button[aria-label=\"Select project, current: No Project\"]')", "No Project")?;
+    page.wait_for(&["New Project"], Duration::from_secs(15))?;
+    sleep(Duration::from_millis(500));
+    page.click("New Project")?;
+    let until = Instant::now() + Duration::from_secs(20);
+    while output(Command::new("xdotool").args(["getactivewindow", "getwindowname"]))?.trim() != "Open workspace" {
+        if Instant::now() > until {
+            bail!("Antigravity never opened its folder picker");
+        }
+        sleep(Duration::from_millis(200));
+    }
+    output(Command::new("xdotool").args(["key", "ctrl+l"]))?;
+    sleep(Duration::from_millis(300));
+    output(Command::new("xdotool").args(["key", "ctrl+a"]))?;
+    person.type_text(&project.to_string_lossy())?;
+    sleep(Duration::from_millis(500));
+    // Use GTK's Open button. Return in the location field can close the picker with no selection.
+    output(Command::new("xdotool").args(["key", "alt+o"]))?;
+    let until = Instant::now() + Duration::from_secs(30);
+    while page.eval("!!document.querySelector('button[aria-label=\"Select project, current: proj\"]')")? != json!(true) {
+        if Instant::now() > until {
+            bail!("Antigravity didn't select proj. Page:\n{}", page.text()?);
+        }
+        sleep(Duration::from_millis(300));
+    }
+    page.wait_for(&["lab-model"], Duration::from_secs(30))?;
     Ok(())
 }
 
@@ -1335,26 +1446,31 @@ fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce
 
 /// The link opens the project in a new tab, on a slow Mac well after the window shows, and what is typed before that
 /// is lost. The app saves the open tab a moment after its message box is up, and Kairos reads the window's project there.
-/// From 2.4.3 a folder opened by a link first asks "Open as a project?" with Cancel in focus, so a project that isn't open
-/// after a while gets Tab (to Open project) and Enter, once.
-fn opencode_tab(kd: &Path, person: &Person) -> Result<()> {
+fn opencode_tab(kd: &Path, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
     let started = Instant::now();
     let until = started + Duration::from_secs(60);
-    let mut confirmed = false;
-    while !crate::events(kd)?.iter().any(|e| e["kind"] == "focus" && e["class"] == "agent_app" && e["project"] == "proj") {
+    let mut confirm = Some(confirm);
+    let mut open = None;
+    loop {
+        let events = crate::events(kd)?;
+        let front = events.iter().rev().find(|e| e["kind"] == "focus");
+        if front.is_some_and(|e| e["class"] == "agent_app" && e["project"] == "proj") {
+            if open.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+                return Ok(());
+            }
+        } else {
+            open = None;
+            if started.elapsed() > Duration::from_secs(15) {
+                if let Some(accept) = confirm.take() {
+                    accept()?;
+                }
+            }
+        }
         if Instant::now() > until {
             bail!("Kairos never saw OpenCode desktop's window in the project");
         }
-        if !confirmed && started.elapsed() > Duration::from_secs(15) {
-            person.tab()?;
-            sleep(Duration::from_millis(300));
-            person.enter()?;
-            confirmed = true;
-        }
         sleep(Duration::from_millis(500));
     }
-    sleep(Duration::from_secs(2));
-    Ok(())
 }
 
 /// Stops every process whose program's path starts with one of `prefixes` (Windows).
@@ -1402,27 +1518,30 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         println!("SKIP {}: no Linux build", app.id);
         return Ok(true);
     }
+    if matches!(app.source, Source::AntigravityApp) && OS != "linux" {
+        println!("SKIP {}: the lab drives its Linux folder picker only", app.id);
+        return Ok(true);
+    }
     let tools = std::path::absolute(&args.work)?.join("tools");
     let (exe, version) = app.install(&args.version, &tools)?;
     let h = harness::find(app.harness)?;
     // People who use the app have the harness too, and the app asks it whether it is signed in.
-    let (cli, _) = if matches!(app.source, Source::VsCode) { (exe.clone(), String::new()) } else { h.install("latest", &tools)? };
+    let (cli, _) = if matches!(app.source, Source::VsCode | Source::AntigravityApp) { (exe.clone(), String::new()) } else { h.install("latest", &tools)? };
     let p = crate::place(args, app.id, &version, app.state)?;
     let scenario = Arc::new(scenario::app());
     let model = Model::start(scenario.clone(), p.project.clone())?;
     let url = format!("http://127.0.0.1:{}", model.port);
     eprintln!("lab: {} {version}, scenario {}, run folder {}", app.id, scenario.name, p.run.display());
 
-    // A macOS app finds Application Support from the account, not $HOME, so OpenCode desktop writes its open tabs under
-    // the runner's own home while kairosd, on the run's home, looks in the run's. On a real Mac both are one folder.
+    // Electron finds Application Support from the account. Rune respects the run's HOME.
     #[cfg(target_os = "macos")]
     if app.id == "opencode-desktop" {
         let support = |home: &Path| home.join("Library").join("Application Support");
         let own = PathBuf::from(std::env::var_os("HOME").context("no HOME")?);
-        let real = support(own.as_path()).join("ai.opencode.desktop");
-        std::fs::create_dir_all(&real)?;
         std::fs::create_dir_all(support(p.home.as_path()))?;
-        std::os::unix::fs::symlink(&real, support(p.home.as_path()).join("ai.opencode.desktop"))?;
+        let real = support(&own).join("ai.opencode.desktop");
+        std::fs::create_dir_all(&real)?;
+        std::os::unix::fs::symlink(&real, support(&p.home).join("ai.opencode.desktop"))?;
     }
     let person = Person::new(args.window)?;
     let mut daemon = crate::daemon(args, &p)?;
@@ -1448,8 +1567,13 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         Drive::Panel | Drive::Chat => cmd.arg(format!("--remote-debugging-port={PORT}")).args(["--disable-workspace-trust", "--password-store=basic"]).arg(&p.project),
         Drive::Keys(link) => cmd.arg(link(&p.project)),
     };
+    if matches!(app.source, Source::Antigravity | Source::AntigravityApp) {
+        antigravity_setup(&p.home)?;
+    }
     if app.id == "antigravity-ide" {
-        antigravity_setup(&p.home, &cli)?;
+        let bin = p.home.join(".gemini").join("bin");
+        fs::create_dir_all(&bin)?;
+        fs::copy(&cli, bin.join(cli.file_name().context("agy has no name")?))?;
         if OS == "macos" {
             // VS Code's socket in its settings folder can't take a path longer than 103 characters, and the run's home
             // is deep in the runner's work folder.
@@ -1466,7 +1590,8 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         // The run's own home has no keychain, and the app's main process waits on a keychain dialog nobody answers.
         cmd.arg("--use-mock-keychain");
     }
-    cmd.current_dir(&p.project).env("HOME", &p.home).env("USERPROFILE", &p.home).stdin(Stdio::null()).stdout(log()?).stderr(log()?);
+    let cwd = if matches!(app.source, Source::AntigravityApp) { &p.home } else { &p.project };
+    cmd.current_dir(cwd).env("HOME", &p.home).env("USERPROFILE", &p.home).stdin(Stdio::null()).stdout(log()?).stderr(log()?);
     for k in STRAY_ENV {
         cmd.env_remove(k);
     }
@@ -1520,10 +1645,13 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut turns = Turns { model: &model, person: &person, restart: &mut restart };
     let start = |page: &mut Page| match app.source {
         Source::Codex => codex_start(page, &p.run, &p.project.file_name().unwrap_or_default().to_string_lossy(), &person, &p.project),
+        Source::AntigravityApp => antigravity_project(page, &person, &p.project),
         _ => t3_start(page, &p.project, app.pick.as_ref()),
     };
     let drove = match app.drive {
-        Drive::Page => Page::open(PORT, Duration::from_secs(90)).and_then(|mut page| {
+        Drive::Page => Page::open_where(PORT, Duration::from_secs(90), |t| {
+            t["type"] == "page" && (!matches!(app.source, Source::AntigravityApp) || t["url"].as_str().is_some_and(|u| u.starts_with("http://127.0.0.1:")))
+        }).and_then(|mut page| {
             let r = start(&mut page).and_then(|()| drive(&mut page, COMPOSER, &scenario, &mut turns));
             if r.is_err() {
                 let _ = fs::write(p.run.join("page.txt"), page.text().unwrap_or_default());
@@ -1546,7 +1674,16 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
             "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
-            "opencode-desktop" => opencode_tab(&p.kd, &person),
+            "opencode-desktop" => opencode_tab(&p.kd, || {
+                // Older releases can open their default tab over the linked project during startup.
+                if crate::older(&version, "2.4.3") {
+                    return open_link(&exe, &link(&p.project), &p.home, &p.run);
+                }
+                // From 2.4.3 the link asks "Open as a project?" with Cancel in focus.
+                person.tab()?;
+                sleep(Duration::from_millis(300));
+                person.enter()
+            }),
             _ => Ok(()),
         }),
     };
@@ -1629,6 +1766,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let requests: String = model.requests().iter().map(|r| format!("{r}\n")).collect();
     fs::write(p.run.join("requests.jsonl"), requests)?;
     crate::keep(&p, app.stores)?;
+    if app.id == "opencode-desktop" {
+        crate::keep(&p, &[&format!("{RUNE}/opencode.sqlite"), &format!("{RUNE}/opencode.sqlite-wal")])?;
+    }
     if drove.is_err() {
         keep_logs(&p.home, &p.run);
         // A macOS app logs under the account's own Library, not $HOME.
@@ -1641,6 +1781,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let all = crate::events(&p.kd)?;
     let mine: Vec<Value> = all.iter().filter(|e| e["harness"] == h.id).cloned().collect();
     let mut problems = model.problems();
+    if matches!(app.source, Source::AntigravityApp) && mine.iter().any(|e| e["kind"] == "prompt" && e["via"] != "antigravity_app") {
+        problems.push("a prompt didn't name the Antigravity app it was typed in".to_string());
+    }
     problems.extend(crate::check(h, None, &scenario, &[], &all, &p.project)?);
     problems.extend(crate::hashes(&p.kd, &crate::kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;

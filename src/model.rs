@@ -244,6 +244,9 @@ fn child_plan(state: &Mutex<State>, lane: Option<usize>, answered: &[String]) ->
 /// The arguments of a subagent tool, by what its schema names: Claude Code's `Agent` and OpenCode's `task` take a
 /// description, a prompt and a type (OpenCode 2.5's `subagent` says `agent`), Codex's `spawn_agent` a message (its newer one also a task name).
 fn spawn_args(tool: &Value, task: &str) -> Value {
+    if tool["name"] == "invoke_subagent" {
+        return json!({ "TypeName": "self", "Role": "Code Editor", "Prompt": task });
+    }
     let props = if tool["input_schema"].is_null() { &tool["parameters"]["properties"] } else { &tool["input_schema"]["properties"] };
     let mut args = json!({});
     let kind = if tool["name"] == "task" || tool["name"] == "subagent" { "general" } else { "general-purpose" };
@@ -538,7 +541,7 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
     let file = |path: &str| json!(project.join(path).to_string_lossy());
     const PATH: &[&str] = &["path", "filePath", "Path", "file_path"];
     if let Act::Spawn { task, .. } = act {
-        let tool = find(&["task", "subagent"])?;
+        let tool = find(&["task", "subagent", "invoke_subagent"])?;
         return Some((tool["name"].clone(), spawn_args(tool, task)));
     }
     let (tool, wants): (&Value, Vec<(&[&str], Value)>) = match act {
@@ -615,8 +618,12 @@ fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &str) -
     let text = |t: &str| (json!({ "role": "assistant", "content": t }), "stop");
     let planned = if !tools.is_empty() && is_child(state, lane, newest) {
         child_plan(state, lane, &answered)
-    } else if newest.starts_with("<background-result") || newest.starts_with("Subagent report (") || newest.trim() == "Summarize what you just did." {
-        // OpenCode and fx hand a subagent's result to the model as one more message once it is done, which would add words
+    } else if newest.starts_with("<background-result")
+        || newest.starts_with("Subagent report (")
+        || newest.trim() == "Summarize what you just did."
+        || (newest.contains(" sender=system ") && newest.contains(" content=Subagent ") && newest.contains(" has gone idle."))
+    {
+        // OpenCode, agy and fx hand a subagent's result to the model as one more message once it is done, which would add words
         // to the turn's reply whenever Kairos reads the turn late enough to include it. fx answers that empty reply, after
         // the turn's silent steps, by asking once for a summary.
         Plan::Say(String::new())
@@ -758,7 +765,7 @@ fn handle(state: &Mutex<State>, mut req: Request) {
     for t in &all {
         let t = if t["function"].is_object() { &t["function"] } else { t };
         let name = t["name"].as_str().unwrap_or_default();
-        if ["Agent", "Task", "task", "subagent", "spawn_agent", "wait_agent"].contains(&name) && !s.schemas.iter().any(|n| n == name) {
+        if ["Agent", "Task", "task", "subagent", "invoke_subagent", "spawn_agent", "wait_agent"].contains(&name) && !s.schemas.iter().any(|n| n == name) {
             s.schemas.push(name.to_string());
             record["schemas"][name] = t.clone();
         }
