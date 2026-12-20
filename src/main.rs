@@ -959,25 +959,21 @@ fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, Strin
     let win_project = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_project.replace('/', r"\")));
     let tools_dir = root.join("tools").join(format!("{}-linux-{version}", h.id));
     fs::create_dir_all(&tools_dir)?;
-    let archive = tools_dir.join("codex.tar.gz");
-    let url = format!("https://github.com/openai/codex/releases/download/rust-v{version}/codex-x86_64-unknown-linux-musl.tar.gz");
+    let archive = tools_dir.join("codex-package.tar.gz");
+    let url = format!("https://github.com/openai/codex/releases/download/rust-v{version}/codex-package-x86_64-unknown-linux-musl.tar.gz");
     if !archive.exists() {
         harness::output(harness::github(&url).args(["-o"]).arg(&archive)).with_context(|| url.clone())?;
     }
     let archive_win = archive.to_string_lossy().replace('\\', "/");
     let archive_linux = wsl_run(&distro, &["wslpath", "-u", &archive_win])?;
     let linux_bin_dir = format!("{linux_home}/.kairos-lab/codex-{version}");
-    let linux_bin = format!("{linux_bin_dir}/codex");
+    let linux_bin = format!("{linux_bin_dir}/bin/codex");
     let install = r#"set -eu
 mkdir -p "$1"
 rm -rf "$1"/*
 tar -xzf "$2" -C "$1"
-if [ ! -f "$1/codex" ]; then
-  bin=$(find "$1" -maxdepth 2 -type f -name 'codex*' | head -n 1)
-  [ -n "$bin" ] && mv "$bin" "$1/codex"
-fi
-chmod +x "$1/codex"
-"$1/codex" --version"#;
+chmod +x "$1/bin/"*
+"$1/bin/codex" --version"#;
     let reported = wsl_sh(&distro, install, &[&linux_bin_dir, &archive_linux])?;
     let init = r#"set -eu
 rm -rf "$HOME/.codex"
