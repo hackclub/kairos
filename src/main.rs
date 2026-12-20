@@ -1339,6 +1339,37 @@ fn run() -> Result<bool> {
         }
     }
     let passed = report(h.id, &version, &scenario, &kairosd_version(&args.kairosd)?, &mine, &problems);
+    if in_wsl {
+        let t0 = all.first().and_then(|e| e["ts"].as_f64()).unwrap_or(0.0);
+        for e in all.iter().filter(|e| matches!(e["kind"].as_str(), Some("start" | "present" | "reader" | "idle"))) {
+            let dt = e["ts"].as_f64().unwrap_or(0.0) - t0;
+            println!("  daemon +{dt:.1}s kind={} harness={} {e}", e["kind"], e["harness"]);
+        }
+        for e in all.iter().filter(|e| e["kind"] == "focus") {
+            let dt = e["ts"].as_f64().unwrap_or(0.0) - t0;
+            println!("  focus +{dt:.1}s class={} project={} testing={} app={}", e["class"], e["project"], e["testing"], e["app"]);
+        }
+        for e in &mine {
+            let dt = e["ts"].as_f64().unwrap_or(0.0) - t0;
+            println!("  codex +{dt:.1}s kind={} project={}", e["kind"], e["project"]);
+        }
+        for (a, b) in &done.closed {
+            println!("  closed +{:.1}s..+{:.1}s", a - t0, b - t0);
+        }
+        if let Ok(text) = fs::read_to_string(kd.join("sources.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(m) = v.as_object() {
+                    let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                    println!("  sources.json keys: {keys:?}");
+                }
+            }
+        }
+        if let Ok(err) = fs::read_to_string(run.join("kairosd.err")) {
+            for line in err.lines().filter(|l| !l.trim().is_empty()).take(20) {
+                println!("  kairosd.err: {line}");
+            }
+        }
+    }
     if let Some(said) = summary {
         println!("  {said}");
     }
