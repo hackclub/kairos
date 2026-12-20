@@ -173,7 +173,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     wakatime::keep(dir.clone(), bound.clone());
     shadow::spawn(shadow.clone(), dir.clone(), bound.clone(), tx.clone());
     let (ftx, frx) = mpsc::channel();
-    focus::spawn(frx, tx.clone(), wtx, browser.clone(), excluded.clone());
+    focus::spawn(frx, tx.clone(), wtx, browser.clone(), excluded.clone(), dir.clone());
     let backends = platform::spawn(Sinks { foreground: ftx, events: tx.clone() });
     let upstream_of = dir.clone();
     let waka = api::Wakatime { shadow, sessions, bound, upstream: Box::new(move || kairos_core::wakatime::upstream(&upstream_of)) };

@@ -115,11 +115,12 @@ pub fn add_missing() {
 pub fn remove_added(on_hackatime: bool) {
     let data = paths::data_dir();
     let added = load(&data);
-    if added.is_empty() {
+    let has_godot = !kairos_core::godot::load(&data).is_empty();
+    if added.is_empty() && !has_godot {
         return;
     }
     let remove = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        print!("{}", question(&added, on_hackatime));
+        print!("{}", question(&added, has_godot, on_hackatime));
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         let read = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
@@ -138,12 +139,15 @@ fn editor(added: &Added) -> &str {
     }
 }
 
-fn question(added: &[Added], on_hackatime: bool) -> String {
+fn question(added: &[Added], has_godot: bool, on_hackatime: bool) -> String {
     let mut names: Vec<&str> = Vec::new();
     for a in added {
         if !names.contains(&editor(a)) {
             names.push(editor(a));
         }
+    }
+    if has_godot && !names.contains(&"Godot") {
+        names.push("Godot");
     }
     let names = match names.split_last() {
         Some((last, [])) => last.to_string(),
@@ -163,6 +167,7 @@ fn answer(line: &str, default: bool) -> bool {
 
 fn forget_added(data: &Path, remove: bool) -> Vec<String> {
     let mut out = Vec::new();
+    let has_godot = !kairos_core::godot::load(data).is_empty();
     if remove {
         for a in load(data) {
             let editor = editor(&a);
@@ -172,6 +177,15 @@ fn forget_added(data: &Path, remove: bool) -> Vec<String> {
                 format!("Could not take Hackatime's plugin out of {editor}. Remove it in the editor's plugin settings if you don't want it.")
             });
         }
+        if has_godot {
+            out.push(if kairos_core::godot::remove_all(data) {
+                "Took Hackatime's plugin out of Godot.".into()
+            } else {
+                "Could not take Hackatime's plugin out of Godot. Remove it in the editor's plugin settings if you don't want it.".into()
+            });
+        }
+    } else if has_godot {
+        kairos_core::godot::forget(data);
     }
     let _ = fs::remove_file(data.join(ADDED));
     out
@@ -606,12 +620,37 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         record(&data, Added::Folder { editor: "PyCharm".into(), path: folder.clone() }).unwrap();
 
-        assert_eq!(question(&load(&data), true), "Kairos added Hackatime's plugin to VS Code and PyCharm. Remove it? [y/N] ");
-        assert_eq!(question(&load(&data), false), "Kairos added Hackatime's plugin to VS Code and PyCharm. Remove it? [Y/n] ");
+        assert_eq!(question(&load(&data), false, true), "Kairos added Hackatime's plugin to VS Code and PyCharm. Remove it? [y/N] ");
+        assert_eq!(question(&load(&data), false, false), "Kairos added Hackatime's plugin to VS Code and PyCharm. Remove it? [Y/n] ");
+        assert_eq!(question(&load(&data), true, true), "Kairos added Hackatime's plugin to VS Code, PyCharm and Godot. Remove it? [y/N] ");
         assert!(forget_added(&data, false).is_empty());
         assert_eq!(fs::read_to_string(&log).unwrap(), format!("--install-extension {EXTENSION}\n"));
         assert!(folder.exists());
         assert!(load(&data).is_empty());
+    }
+
+    #[test]
+    fn uninstall_removes_or_keeps_godot_addons_kairos_added() {
+        let t = Temp::new("godot");
+        let data = t.0.join("data");
+        let proj = t.0.join("game");
+        fs::create_dir_all(&proj).unwrap();
+        let cfg = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\n";
+        fs::write(proj.join("project.godot"), cfg).unwrap();
+
+        assert_eq!(kairos_core::godot::ensure_addon(&data, &proj).unwrap(), kairos_core::godot::Outcome::Added);
+        assert_eq!(question(&[], true, false), "Kairos added Hackatime's plugin to Godot. Remove it? [Y/n] ");
+        let lines = forget_added(&data, true);
+        assert_eq!(lines, vec!["Took Hackatime's plugin out of Godot."]);
+        assert!(!proj.join("addons").exists());
+        assert_eq!(fs::read_to_string(proj.join("project.godot")).unwrap(), cfg);
+        assert!(kairos_core::godot::load(&data).is_empty());
+
+        // Re-add and verify keep leaves the addon intact and forgets the record.
+        assert_eq!(kairos_core::godot::ensure_addon(&data, &proj).unwrap(), kairos_core::godot::Outcome::Added);
+        assert!(forget_added(&data, false).is_empty());
+        assert!(proj.join("addons").join(kairos_core::godot::ADDON_DIR).is_dir());
+        assert!(kairos_core::godot::load(&data).is_empty());
     }
 
     #[test]
