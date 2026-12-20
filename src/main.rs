@@ -373,7 +373,11 @@ fn front(all: &[Value], harness: &str, class: &str, project: Option<&str>, close
 }
 
 /// `version` is the harness's, when the lab knows which one runs (an app brings its own).
-fn check(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path, wsl: Option<&Wsl>) -> Result<Vec<String>> {
+fn check(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path) -> Result<Vec<String>> {
+    check_with(h, version, scenario, esc, all, project, None)
+}
+
+fn check_with(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path, wsl: Option<&Wsl>) -> Result<Vec<String>> {
     let mine: Vec<&Value> = all.iter().filter(|e| e["harness"] == h.id).collect();
     let saves: Vec<&Value> = all.iter().filter(|e| e["kind"] == "file_save").collect();
     check_session_with(h, version, scenario, esc, &mine, &saves, project, "proj", wsl)
@@ -1297,7 +1301,7 @@ fn run() -> Result<bool> {
     let all = events(kd)?;
     let mine: Vec<Value> = all.iter().filter(|e| e["harness"] == h.id).cloned().collect();
     let mut problems = model.problems();
-    problems.extend(check(h, h.writes_version.then_some(version.as_str()), &scenario, &done.esc, &all, project, wsl.as_ref())?);
+    problems.extend(check_with(h, h.writes_version.then_some(version.as_str()), &scenario, &done.esc, &all, project, wsl.as_ref())?);
     problems.extend(hashes(kd, &kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {
