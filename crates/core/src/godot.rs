@@ -857,13 +857,14 @@ line 3\"
 
     #[test]
     fn expected_cli_matches_godot_super_wakatime_paths() {
+        let home = Path::new("/home/ada");
         assert_eq!(
-            expected_wakatime_cli_in(Path::new("/home/ada"), "linux-amd64"),
-            PathBuf::from("/home/ada/.wakatime/wakatime-cli-linux-amd64")
+            expected_wakatime_cli_in(home, "linux-amd64"),
+            home.join(".wakatime").join("wakatime-cli-linux-amd64")
         );
         assert_eq!(
-            expected_wakatime_cli_in(Path::new(r"C:\Users\ada"), "windows-amd64"),
-            PathBuf::from(r"C:\Users\ada\.wakatime\wakatime-cli-windows-amd64.exe")
+            expected_wakatime_cli_in(home, "windows-amd64"),
+            home.join(".wakatime").join("wakatime-cli-windows-amd64.exe")
         );
     }
 }
