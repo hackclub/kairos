@@ -14,11 +14,11 @@ env:
   # Empty means the version kairos.hackclub.com serves, the one people run.
   KAIROS: ""
   # A ci run on main, to try its kairosd before it becomes a release.
-  CANDIDATE: ""
+  CANDIDATE: "50669117604"
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all.
-  ONLY: ''
-  SYSTEMS: ''
+  ONLY: '^antigravity-app '
+  SYSTEMS: 'windows,macos'
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), or ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39).
   VERSIONS: versions.txt
@@ -42,8 +42,15 @@ jobs:
           ref: lab
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # The checks use the credit rule main serves today, not the one the lock file last saw.
-      - run: cargo update -p kairos-core && cargo build --release --locked
+      # The checks use the credit rule main serves today, not the one the lock file last saw. A candidate's own, which
+      # the server serves once it ships, and which reads what its kairosd writes.
+      - shell: bash
+        run: |
+          if [ -n "$CANDIDATE" ]; then
+            branch=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE" --jq .head_branch)
+            sed -i.bak "s|branch = \"main\"|branch = \"$branch\"|" Cargo.toml
+          fi
+          cargo update -p kairos-core && cargo build --release --locked
       - name: the kairosd to test
         shell: bash
         run: |

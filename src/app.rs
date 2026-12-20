@@ -1862,7 +1862,10 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut summary = None;
     if args.window {
         let window = if matches!(app.drive, Drive::Chat | Drive::Panel) { "editor" } else { "agent_app" };
-        problems.extend(crate::front(&all, h.id, window, Some("proj"), &[]));
+        // macOS gives kairosd no window titles, and the Antigravity app's title is all that names its project. Its time
+        // still goes to the project through the prompts it sent, which credit::check sees.
+        let shown = if OS == "macos" && matches!(app.source, Source::AntigravityApp) { None } else { Some("proj") };
+        problems.extend(crate::front(&all, h.id, window, shown, &[]));
         problems.extend(typed_in(&all, h.id));
         let (wrong, said) = credit::check(&p.kd, h.id, "proj", &person, &[])?;
         problems.extend(wrong);
