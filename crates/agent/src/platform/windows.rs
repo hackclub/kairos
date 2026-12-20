@@ -5,7 +5,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -389,15 +389,16 @@ fn package_family(pid: u32) -> Option<String> {
 // class is passed on: the owner Windows reports for a console window is the shell inside it. A packaged app
 // passes its family name instead, which tells apart apps whose programs share a name (the Codex app and ChatGPT
 // both run ChatGPT.exe).
-fn foreground(buf: &mut [u16], sessions: &Sessions, consoles: &[Pseudo]) -> Option<(usize, Foreground)> {
+fn foreground(buf: &mut [u16], sessions: &Sessions, consoles: &[Pseudo]) -> Option<(usize, String, Foreground)> {
     let hwnd = unsafe { GetForegroundWindow() };
     let pid = window_pid(hwnd)?;
     let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
-    let wclass = if String::from_utf16_lossy(&buf[..n]) == CONSOLE_WINDOW { CONSOLE_WINDOW.to_string() } else { package_family(pid).unwrap_or_default() };
+    let raw_class = String::from_utf16_lossy(&buf[..n]);
+    let wclass = if raw_class == CONSOLE_WINDOW { CONSOLE_WINDOW.to_string() } else { package_family(pid).unwrap_or_default() };
     let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
     let title = String::from_utf16_lossy(&buf[..n]);
     let sessions = sessions.shown(consoles, hwnd as usize);
-    Some((hwnd as usize, Foreground { pid, wclass, title, sessions, window: hwnd as usize as u64 }))
+    Some((hwnd as usize, raw_class, Foreground { pid, wclass, title, sessions, window: hwnd as usize as u64 }))
 }
 
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
@@ -411,7 +412,29 @@ pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
         let shown: Vec<u32> = fg.sessions.iter().flat_map(|&root| snap.session(root)).collect();
         snap.tree.show(fg.pid, &shown);
     }
-    classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex)
+    let c = classify_with(&snap, fg.pid, &fg.wclass, &fg.title, ex);
+    let root = if is_console_host(&snap.name(fg.pid)) { snap.tree.parent(fg.pid).unwrap_or(fg.pid) } else { fg.pid };
+    let mut nodes = vec![(root, 0usize)];
+    nodes.extend(snap.tree.descendants(root));
+    let mut tree_desc = String::new();
+    for (p, d) in nodes {
+        let ppid = snap.tree.parent(p).unwrap_or(0);
+        let name = snap.name(p);
+        let cwd = snap.cwd(p);
+        let cmd: String = snap.cmdline(p).join(" ").chars().take(120).collect();
+        tree_desc.push_str(&format!("\n  d={d} pid={p} ppid={ppid} name={name:?} cwd={cwd:?} cmd={cmd:?}"));
+    }
+    let summary = format!(
+        "pid={} wclass={:?} title={:?} sessions={:?} -> class={:?} app={:?} proj={:?} testing={:?}{tree_desc}",
+        fg.pid, fg.wclass, fg.title, fg.sessions, c.class, c.app, c.project, c.testing
+    );
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != summary {
+        diag!("debug-classify: {summary}");
+        *last = summary;
+    }
+    c
 }
 
 pub fn spawn(sinks: Sinks) -> Backends {
@@ -436,11 +459,13 @@ fn focus(out: Sender<Option<Foreground>>) {
     let mut sessions = Sessions::default();
     let mut seen = None;
     let mut cached_exe: Option<(u32, String)> = None;
+    let mut tick = 0u64;
+    let mut last_sig: Option<(usize, u32, String, String, Vec<u32>)> = None;
     loop {
         let consoles = pseudo_consoles();
         sessions.poll(&consoles);
         let fg = foreground(&mut buf, &sessions, &consoles);
-        let key = fg.as_ref().map(|(hwnd, f)| {
+        let key = fg.as_ref().map(|(hwnd, _, f)| {
             let exe = match &cached_exe {
                 Some((pid, name)) if *pid == f.pid => name.as_str(),
                 _ => {
@@ -450,9 +475,28 @@ fn focus(out: Sender<Option<Foreground>>) {
             };
             focus_key(*hwnd, f, exe)
         });
-        if key != seen {
+        let changed = key != seen;
+        let sig = fg.as_ref().map(|(hwnd, raw, f)| (*hwnd, f.pid, raw.clone(), f.title.clone(), f.sessions.clone()));
+        if changed || (sig != last_sig && tick % 2 == 0) || tick % 15 == 0 {
+            match &fg {
+                Some((hwnd, raw, f)) => diag!(
+                    "debug-focus: tick={tick} changed={changed} hwnd={hwnd:#x} pid={} exe={:?} raw={raw:?} wclass={:?} agent_title={} title={:?} sessions={:?} consoles={}",
+                    f.pid,
+                    exe_name(f.pid),
+                    f.wclass,
+                    is_agent_title(&f.title),
+                    f.title,
+                    f.sessions,
+                    consoles.len()
+                ),
+                None => diag!("debug-focus: tick={tick} changed={changed} fg=None consoles={}", consoles.len()),
+            }
+            last_sig = sig;
+        }
+        tick += 1;
+        if changed {
             seen = key;
-            if out.send(fg.map(|(_, f)| f)).is_err() {
+            if out.send(fg.map(|(_, _, f)| f)).is_err() {
                 return;
             }
         }
