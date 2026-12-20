@@ -14,17 +14,18 @@ env:
   # Empty means the version kairos.hackclub.com serves, the one people run.
   KAIROS: ""
   # A ci run on main, to try its kairosd before it becomes a release.
-  CANDIDATE: ""
+  CANDIDATE: "50680838351"
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all.
   ONLY: ''
-  SYSTEMS: ''
+  SYSTEMS: 'windows'
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39), or ci/wsl.txt for Codex in WSL on Windows
   # (fails until BUGS #172 and #173 are fixed).
-  VERSIONS: versions.txt
+  VERSIONS: ci/wsl.txt
   # Non-empty: on Windows the lab's window shows the title the agent sets, as a person's terminal would (WSL runs always do).
   TITLES: ''
+  KAIROS_SLOW_MS: '200'
   # A VS Code version for the editor runs, empty for the newest.
   VSCODE: '1.149.0'
   GITHUB_TOKEN: ${{ github.token }}
