@@ -24,6 +24,7 @@ mod machine;
 mod project_ids;
 mod recorder;
 mod relay;
+mod remote;
 mod sessions;
 mod shadow;
 mod slow;

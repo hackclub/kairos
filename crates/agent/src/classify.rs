@@ -374,6 +374,7 @@ struct Guard<'a> {
     ex: &'a Exclusions,
     hit: Cell<bool>,
     tested: Cell<Option<Testing>>,
+    remote: Cell<Option<crate::remote::Remote>>,
 }
 
 impl Guard<'_> {
@@ -587,6 +588,12 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
         return (Class::AgentTerminal, project);
     }
+    if let Some(remote) = crate::remote::in_terminal(p, &desc) {
+        if let crate::remote::TerminalRemote::Interactive(r) = remote {
+            g.remote.set(Some(r));
+        }
+        return (Class::Other, None);
+    }
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
         return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.project(&c)));
@@ -621,17 +628,20 @@ pub struct Classified {
     pub project: Option<Project>,
     pub app: String,
     pub testing: Option<Testing>,
+    // Kept on the device until server-side remote pairing lands.
+    #[allow(dead_code)]
+    pub remote: Option<crate::remote::Remote>,
 }
 
 pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, ex: &Exclusions) -> Classified {
     let app = p.name(pid);
-    let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None) };
+    let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None), remote: Cell::new(None) };
     let (class, project) = classify_parts(p, pid, &app, wclass, title, &g);
     if g.hit.get() {
-        return Classified { class: Class::Other, project: None, app, testing: None };
+        return Classified { class: Class::Other, project: None, app, testing: None, remote: None };
     }
     let testing = if class == Class::Testing { g.tested.get() } else { None };
-    Classified { class, project, app, testing }
+    Classified { class, project, app, testing, remote: g.remote.take() }
 }
 
 fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, g: &Guard) -> (Class, Option<Project>) {
@@ -1341,6 +1351,41 @@ mod tests {
         assert_eq!(result(&shell(&a.join("secret")), &inside), nowhere, "a folder in a repo");
         assert_eq!(result(&shell(&a), &inside), (Class::Terminal, Some(a.clone())), "the rest of the repo");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ssh_and_mosh_terminals_record_their_host_and_ignore_local_cwd_and_remote_agent_titles() {
+        let dir = repo("ssh-local");
+        let ssh = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "ssh")])
+            .cwd(11, &dir)
+            .cwd(12, &dir)
+            .args(12, &["ssh", "-F", "none", "ada@devbox"]);
+        let c = classify_with(&ssh, 10, "", "");
+        assert_eq!((c.class, c.project, c.testing), (Class::Other, None, None));
+        assert_eq!(c.remote.map(|r| r.target), Some("devbox".into()));
+
+        let win = Fake::new(&[(10, 1, "WindowsTerminal.exe"), (11, 10, "OpenConsole.exe"), (12, 11, "pwsh.exe"), (13, 12, "ssh.exe")])
+            .cwd(12, &dir)
+            .cwd(13, &dir)
+            .args(13, &["ssh.exe", "-F", "none", "ada@devbox"]);
+        let c = classify_with(&win, 10, "", "✳ Fix the parser");
+        assert_eq!((c.class, c.project), (Class::Other, None), "a remote agent title never attributes ssh to the local folder");
+        assert_eq!(c.remote.map(|r| r.target), Some("devbox".into()));
+
+        let mosh = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "mosh-client")])
+            .cwd(12, &dir)
+            .args(12, &["mosh-client", "-# ada@devbox |", "62.238.122.54", "60001"]);
+        let c = classify_with(&mosh, 10, "", "");
+        assert_eq!((c.class, c.project), (Class::Other, None));
+        let remote = c.remote.expect("mosh remote");
+        assert_eq!(remote.target, "devbox");
+        assert!(remote.resolved.iter().any(|r| r == "62.238.122.54"));
+
+        let tunnel = Fake::new(&[(10, 1, "kitty"), (11, 10, "zsh"), (12, 11, "ssh")])
+            .cwd(12, &dir)
+            .args(12, &["ssh", "-N", "-L", "8080:localhost:8080", "devbox"]);
+        let c = classify_with(&tunnel, 10, "", "");
+        assert_eq!((c.class, c.project, c.remote), (Class::Other, None, None), "a tunnel is neither testing nor an interactive session");
     }
 
     #[test]
