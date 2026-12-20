@@ -356,6 +356,11 @@ impl Tail {
         json!({ "since": self.since, "files": files })
     }
 
+    /// Files changed after `t` are read from their start on the first poll, the rest are skipped.
+    pub fn start_at(&mut self, t: f64) {
+        self.since = Some(t);
+    }
+
     pub fn restore(&mut self, state: &Value) {
         if let Some(files) = state.get("files").and_then(Value::as_object) {
             for (p, o) in files {

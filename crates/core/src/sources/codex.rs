@@ -547,6 +547,11 @@ impl Codex {
         Codex { tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived }
     }
 
+    fn rollouts(&self) -> Vec<PathBuf> {
+        let all = self.roots.iter().chain(&self.archived).flat_map(|d| WalkDir::new(d).into_iter().filter_map(Result::ok));
+        all.filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect()
+    }
+
     fn seed(&mut self, files: impl IntoIterator<Item = PathBuf>, at: f64) {
         for path in files {
             if let Some(thread) = thread_of(&path) {
@@ -576,9 +581,7 @@ impl Source for Codex {
         if !self.listed {
             self.listed = true;
             // The first listing skips every rollout there, so what they hold is never read, and must stay unread if one is rewritten.
-            let all = self.roots.iter().chain(&self.archived).flat_map(|d| WalkDir::new(d).into_iter().filter_map(Result::ok));
-            let files: Vec<PathBuf> = all.filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect();
-            self.seed(files, now());
+            self.seed(self.rollouts(), now());
         }
         let floor = self.floor;
         let (turns, read) = (&mut self.turns, &mut self.read);
@@ -623,6 +626,12 @@ impl Source for Codex {
             self.turns.iter().filter(|(_, t)| t.open).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
         state["turns"] = Value::Object(open);
         state
+    }
+
+    fn start_at(&mut self, t: f64) {
+        self.tail.start_at(t);
+        self.listed = true;
+        self.seed(self.rollouts(), t);
     }
 
     fn restore(&mut self, state: &Value) {
@@ -894,6 +903,24 @@ mod tests {
         assert!(src.poll().is_empty());
         std::fs::write(&f, first_turn() + &second_turn("05")).unwrap();
         assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_found_late_reads_what_came_after_it_was_last_seen_missing() {
+        let dir = rollouts("late");
+        std::fs::write(dir.join(ROLLOUT), first_turn() + &second_turn("05")).unwrap();
+        let old = dir.join("sessions/2026/11/19/rollout-2026-11-19T09-59-59-s2.jsonl");
+        std::fs::write(&old, first_turn().replace("\"s1\"", "\"s2\"")).unwrap();
+        let t = ts_of(r#"{"timestamp":"2026-11-19T10:02:00Z"}"#);
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(t - 60.0);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(then).unwrap();
+        let mut src = Codex::new(vec![dir.join("sessions")]);
+        src.start_at(t);
+        let out = src.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start"], "only the turn after, and nothing from the rollout untouched since");
+        assert!(matches!(&out[0].kind, Kind::Prompt { session, .. } if session == "s1"));
+        assert_eq!(out[0].ts - ts_of(USER), 300.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

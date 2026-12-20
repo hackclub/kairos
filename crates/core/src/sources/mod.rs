@@ -59,6 +59,9 @@ pub trait Source: Send {
     }
     fn state(&self) -> Value;
     fn restore(&mut self, state: &Value);
+    /// For a store kairosd finds after it started, like the home of a WSL distro started later: what was written after
+    /// `t` is work to read, only what came before is history. Without it the first poll skips everything there.
+    fn start_at(&mut self, _t: f64) {}
 }
 
 pub fn all() -> Vec<Box<dyn Source>> {

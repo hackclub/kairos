@@ -92,6 +92,10 @@ impl Source for Wsl {
     fn restore(&mut self, state: &Value) {
         self.inner.restore(state);
     }
+
+    fn start_at(&mut self, t: f64) {
+        self.inner.start_at(t);
+    }
 }
 
 /// A database in write-ahead mode can't be read across `\\wsl$`: SQLite's log needs memory both sides share, which a
@@ -204,6 +208,10 @@ impl Source for Copied {
 
     fn restore(&mut self, state: &Value) {
         self.inner.restore(state);
+    }
+
+    fn start_at(&mut self, t: f64) {
+        self.inner.start_at(t);
     }
 }
 

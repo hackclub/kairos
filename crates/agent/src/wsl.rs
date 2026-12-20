@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kairos_core::sources::wsl::{distro_root, windows_path, Copied, Wsl};
 use kairos_core::sources::{claude, codex, opencode, Source};
@@ -192,6 +192,8 @@ impl Readers {
         if self.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
             return;
         }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let last = self.checked.map(|t| now - t.elapsed().as_secs_f64());
         self.checked = Some(Instant::now());
         self.running = running(&installed());
         for distro in &self.running {
@@ -202,6 +204,9 @@ impl Readers {
                 for mut s in readers(distro, &home, &self.copies) {
                     if let Some(v) = saved.get(s.name()) {
                         s.restore(v);
+                    } else if let Some(t) = last {
+                        // Not there at the last look, while kairosd ran: what it holds from since then is work.
+                        s.start_at(t);
                     }
                     self.sources.push((distro.clone(), s));
                 }

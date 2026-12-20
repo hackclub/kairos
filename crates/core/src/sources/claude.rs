@@ -238,6 +238,8 @@ pub struct Claude {
     history: History,
     t3: T3Code,
     seen: Seen,
+    // Set by `start_at`: the first poll reads whole files, of which only what's newer is reported.
+    cut: Option<f64>,
 }
 
 impl Claude {
@@ -258,6 +260,7 @@ impl Claude {
             held: HashMap::new(),
             t3,
             seen: Seen::default(),
+            cut: None,
         }
     }
 
@@ -309,6 +312,9 @@ impl Claude {
             }
         }
         self.history.attach(&mut out);
+        if let Some(t) = self.cut.take() {
+            out.retain(|f| f.ts > t);
+        }
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
     }
@@ -730,6 +736,11 @@ impl Source for Claude {
         state
     }
 
+    fn start_at(&mut self, t: f64) {
+        self.tail.start_at(t);
+        self.cut = Some(t);
+    }
+
     fn restore(&mut self, state: &Value) {
         self.tail.restore(state);
         for id in state.get("seen").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
@@ -920,6 +931,27 @@ mod tests {
         std::fs::write(&f, format!("{text}\n")).unwrap();
         let kinds: Vec<&str> = src.poll().iter().map(|f| f.kind.name()).collect();
         assert_eq!(kinds, ["reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_found_late_reads_what_came_after_it_was_last_seen_missing() {
+        let dir = std::env::temp_dir().join(format!("kairos-claude-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        let at_time = |line: &str, ts: &str| line.replace("10:00:00", ts);
+        std::fs::write(dir.join("proj/s1.jsonl"), format!("{P}\n{TOOL}\n{RES}\n{DONE}\n{}\n", at_time(P, "10:05:00"))).unwrap();
+        let old = dir.join("proj/s2.jsonl");
+        let s2 = P.replace("\"s1\"", "\"s2\"");
+        std::fs::write(&old, format!("{s2}\n")).unwrap();
+        let t = base("10:02:00");
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(t - 60.0);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(then).unwrap();
+        let mut src = Claude::without_t3(vec![dir.clone()]);
+        src.start_at(t);
+        assert_eq!(at(&src.poll()), [("prompt", base("10:05:00"))], "only what came after, and nothing from the file untouched since");
+        append(&old, &[at_time(&s2, "10:06:00")]);
+        assert_eq!(at(&src.poll()), [("prompt", base("10:06:00"))]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

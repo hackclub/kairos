@@ -847,6 +847,12 @@ impl Source for OpenCode {
         json!({ "since": self.since, "cursor": self.cursor, "sessions": sessions })
     }
 
+    fn start_at(&mut self, t: f64) {
+        let ms = (t * 1000.0) as i64;
+        self.since = Some(ms);
+        self.cursor = ms;
+    }
+
     fn restore(&mut self, state: &Value) {
         if let Some(s) = state.get("since").and_then(Value::as_i64) {
             self.since = Some(s);
@@ -1113,6 +1119,18 @@ mod tests {
         assert!(again.poll().is_empty());
         db.user("s1", "m6", 3_000_000, "now add a test for the parser");
         assert_eq!(names(&again.poll()), ["prompt"]);
+    }
+
+    #[test]
+    fn a_store_found_late_reads_what_came_after_it_was_last_seen_missing() {
+        let db = Db::new("late", true);
+        history(&db);
+        db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+        let mut src = OpenCode::new(db.path.clone());
+        src.start_at(1_500.0);
+        let out = src.poll();
+        assert_eq!(names(&out), ["prompt"]);
+        assert_eq!(out[0].ts, 2000.0);
     }
 
     #[test]
