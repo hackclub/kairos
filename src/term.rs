@@ -45,6 +45,42 @@ fn answers(out: &[u8], (row, col): (u16, u16)) -> String {
     reply
 }
 
+/// The title a terminal would show after `out`: the last OSC 0 or 2 in it. `rest` keeps a sequence split across reads.
+fn last_title(rest: &mut Vec<u8>, out: &[u8]) -> Option<String> {
+    rest.extend_from_slice(out);
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let (mut title, mut at) = (None, 0);
+    while let Some(start) = find(&rest[at..], b"\x1b]").map(|s| at + s) {
+        let body = &rest[start + 2..];
+        let bel = body.iter().position(|&b| b == 0x07).map(|e| (e, 1));
+        let end = [bel, find(body, b"\x1b\\").map(|e| (e, 2))].into_iter().flatten().min();
+        let Some((end, len)) = end else {
+            rest.drain(..start);
+            rest.truncate(4096);
+            return title;
+        };
+        if let Some(t) = body[..end].strip_prefix(b"0;").or_else(|| body[..end].strip_prefix(b"2;")) {
+            title = Some(String::from_utf8_lossy(t).into_owned());
+        }
+        at = start + 2 + end + len;
+    }
+    let keep = usize::from(rest.last() == Some(&0x1b));
+    rest.drain(..rest.len() - keep);
+    title
+}
+
+/// Shows `title` on the lab's own window, which a person's terminal does with what the program in it sets. Only
+/// Windows needs it: a WSL terminal is known by its title alone.
+fn show_title(title: &str) {
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        unsafe { windows_sys::Win32::System::Console::SetConsoleTitleW(wide.as_ptr()) };
+    }
+    #[cfg(not(windows))]
+    let _ = title;
+}
+
 enum Proc {
     Local(Box<dyn Child + Send + Sync>),
     /// In a pty another lab process holds in its own terminal window, over a socket that closes when the program ends.
@@ -62,20 +98,29 @@ impl Term {
     /// `raw_path` gets every byte the program wrote and a `.screens` file next to it gets each new screen with its time,
     /// for when the last screen alone does not explain a run.
     pub fn spawn(cmd: CommandBuilder, raw_path: &Path) -> Result<Term> {
+        Term::start(cmd, raw_path, false)
+    }
+
+    /// Also shows the title the program sets on the lab's window.
+    pub fn spawn_titled(cmd: CommandBuilder, raw_path: &Path) -> Result<Term> {
+        Term::start(cmd, raw_path, true)
+    }
+
+    fn start(cmd: CommandBuilder, raw_path: &Path, titled: bool) -> Result<Term> {
         let pair = native_pty_system().openpty(size()).map_err(|e| anyhow!("{e}"))?;
         let child = pair.slave.spawn_command(cmd).map_err(|e| anyhow!("{e}"))?;
         drop(pair.slave);
         let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("{e}"))?;
         let writer = pair.master.take_writer().map_err(|e| anyhow!("{e}"))?;
         // The master has to outlive the reader, or the child gets a hangup.
-        Term::wire(reader, writer, Box::new(pair.master), Proc::Local(child), raw_path)
+        Term::wire(reader, writer, Box::new(pair.master), Proc::Local(child), raw_path, titled)
     }
 
     /// A program the lab started in another terminal window, through `stream`.
     pub fn remote(stream: TcpStream, raw_path: &Path) -> Result<Term> {
         let ended = Arc::new(AtomicBool::new(false));
         let reader = Ended { stream: stream.try_clone()?, ended: ended.clone() };
-        Term::wire(Box::new(reader), Box::new(stream.try_clone()?), Box::new(()), Proc::Remote(ended, stream), raw_path)
+        Term::wire(Box::new(reader), Box::new(stream.try_clone()?), Box::new(()), Proc::Remote(ended, stream), raw_path, false)
     }
 
     fn wire(
@@ -84,6 +129,7 @@ impl Term {
         keep: Box<dyn std::any::Any + Send>,
         child: Proc,
         raw_path: &Path,
+        titled: bool,
     ) -> Result<Term> {
         let mut raw = File::create(raw_path)?;
         let writer = Arc::new(Mutex::new(writer));
@@ -93,11 +139,15 @@ impl Term {
         thread::spawn(move || {
             let _keep = keep;
             let mut buf = [0u8; 8192];
+            let mut rest = Vec::new();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 let _ = raw.write_all(&buf[..n]);
+                if let Some(title) = titled.then(|| last_title(&mut rest, &buf[..n])).flatten() {
+                    show_title(&title);
+                }
                 let cursor = {
                     let mut parser = seen.lock().unwrap();
                     parser.process(&buf[..n]);

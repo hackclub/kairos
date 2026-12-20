@@ -1220,7 +1220,7 @@ fn run() -> Result<bool> {
     }
     let mut open = |args: &[String], raw: &str| -> Result<Term> {
         if let Some(w) = &wsl {
-            return Term::spawn(wsl_command(w, args, run, &launch.env), &run.join(raw));
+            return Term::spawn_titled(wsl_command(w, args, run, &launch.env), &run.join(raw));
         }
         if let Some(editor) = editor.as_mut() {
             // A new terminal in the editor, and the agent typed into it.
