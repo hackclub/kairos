@@ -129,7 +129,7 @@ pub async fn snapshot(st: &St, u: &User, day: Option<NaiveDate>) -> Res<Snapshot
     let picked = day.filter(|&d| d < today);
     let target = picked.unwrap_or(today);
     let day0 = day_start(tz, target);
-    let end = match picked.and_then(NaiveDate::succ_opt) {
+    let end = match picked.and_then(|d| d.succ_opt()) {
         Some(next) => day_start(tz, next),
         None => t + 60.0,
     };
