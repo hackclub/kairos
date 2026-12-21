@@ -200,7 +200,7 @@ pub fn run(h: &'static Harness, args: &Args) -> Result<bool> {
         bail!("the two scenario switches windows, so it needs --window");
     }
     let root = std::path::absolute(&args.work)?;
-    let (bin, version) = h.install(&args.version, &root.join("tools"))?;
+    let (bin, version) = h.install(&args.version, &crate::tools_dir(&root)?)?;
     let p = place(args, h.id, &version, h.state)?;
     let second = p.run.join(SECOND);
     repo(&second)?;
@@ -239,12 +239,14 @@ pub fn run(h: &'static Harness, args: &Args) -> Result<bool> {
     let cmd_b = command(&bin, &launch_b.args, &second, &p.home, &launch_b.env);
     let to_second = Second { pane: &mut pane, cmd: cmd_b, raw: &raw_b, term: &mut term_b, model: &model_b, scenario: &b };
     let drove = drive(h, &mut term, &model, &a, to_second, &mut desk, &p.kd);
-    sleep(Duration::from_secs(8));
+    sleep(Duration::from_secs(4));
+    let done_at = now();
+    sleep(Duration::from_secs(4));
     if drove.is_ok() {
         // Still reading the last reply until kairosd writes down the minute.
-        let (from, until) = (now(), Instant::now() + Duration::from_secs(65));
-        while Instant::now() < until && !events(&p.kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > from)) {
-            sleep(Duration::from_secs(1));
+        let until = Instant::now() + Duration::from_secs(65);
+        while Instant::now() < until && !events(&p.kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > done_at)) {
+            sleep(Duration::from_millis(250));
         }
     }
     person.busy(false);

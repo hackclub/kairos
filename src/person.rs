@@ -28,8 +28,8 @@ impl Person {
         if on {
             ready()?;
             // The system's idle clock starts with the display (or the last run's typing), and kairosd counts someone as
-            // there until 60 s after their last input. Past that it reads as nobody there, like a real start.
-            thread::sleep(Duration::from_secs(61));
+            // there until 60 s after their last input. Wait only until the system clock is past that.
+            wait_idle();
             let p = person.clone();
             thread::spawn(move || loop {
                 if p.busy.load(Ordering::Relaxed) {
@@ -103,6 +103,59 @@ impl Person {
         let now = crate::now();
         self.log.lock().unwrap().busy.iter().map(|&(a, b)| (a, b.min(now))).collect()
     }
+}
+
+/// Waits until the system reports over 60 s since the last input, falling back to a full 61 s sleep.
+fn wait_idle() {
+    const WANT: f64 = 61.5;
+    let Some(mut idle) = idle_secs() else {
+        thread::sleep(Duration::from_secs(61));
+        return;
+    };
+    while idle < WANT {
+        thread::sleep(Duration::from_secs_f64((WANT - idle).clamp(0.5, WANT)));
+        let Some(next) = idle_secs() else {
+            thread::sleep(Duration::from_secs(61));
+            return;
+        };
+        idle = next;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn idle_secs() -> Option<f64> {
+    let out = std::process::Command::new("xprintidle").output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok())
+        .flatten()
+        .map(|ms| ms / 1000.0)
+        .filter(|s| s.is_finite() && *s >= 0.0)
+}
+
+#[cfg(target_os = "macos")]
+fn idle_secs() -> Option<f64> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    const HID_SYSTEM_STATE: i32 = 1;
+    const ANY_INPUT: u32 = u32::MAX;
+    let secs = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT) };
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
+}
+
+#[cfg(windows)]
+fn idle_secs() -> Option<f64> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    (unsafe { GetLastInputInfo(&mut info) } != 0).then(|| f64::from(unsafe { GetTickCount() }.wrapping_sub(info.dwTime)) / 1000.0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn idle_secs() -> Option<f64> {
+    None
 }
 
 /// Whether the person can make input, without making any: kairosd counts the input made just before it starts.
