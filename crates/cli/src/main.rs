@@ -209,6 +209,10 @@ fn run() -> Result<ExitCode> {
             labels::command(&raw[1..])?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some("add-plugins") => {
+            editors::backfill();
+            return Ok(ExitCode::SUCCESS);
+        }
         Some("uninstall-entry") => {
             install::refresh_entry(env!("CARGO_PKG_VERSION"))?;
             return Ok(ExitCode::SUCCESS);

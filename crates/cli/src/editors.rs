@@ -23,6 +23,9 @@ const LIST_WAIT: Duration = Duration::from_secs(20);
 const CHANGE_WAIT: Duration = Duration::from_secs(120);
 /// A JetBrains launcher starts the whole IDE without a window to download the plugin, slow on an old laptop.
 const INSTALL_PLUGINS_WAIT: Duration = Duration::from_secs(300);
+/// How many times `kairos add-plugins` has run without getting every editor, or `done`.
+const BACKFILL: &str = "editor-plugins-backfill";
+const BACKFILL_TRIES: u32 = 3;
 
 struct Code {
     name: &'static str,
@@ -98,23 +101,59 @@ struct Missing {
     jetbrains: Option<&'static JetBrains>,
     /// Where this copy of a JetBrains IDE keeps its plugins, when its launcher says so.
     plugins: Option<PathBuf>,
+    /// The plugins folder that was looked in, also for Toolbox's script.
+    folder: Option<PathBuf>,
 }
 
 /// Adds Hackatime's plugin to the editors that have no WakaTime or Hackatime plugin yet. Hack Club's hours come from
 /// Hackatime, so this isn't a question, and each one is said and recorded so uninstall takes out exactly these.
 pub fn add_missing() {
     let Some(home) = dirs::home_dir() else { return };
-    let missing = missing(&home);
-    if missing.is_empty() {
+    add(missing(&home), &home);
+}
+
+/// `kairos add-plugins`, which kairosd runs after it starts until it's done once: editors a Kairos before 0.1.58 didn't
+/// know (Android Studio) get Hackatime's plugin without running install again. Never one Kairos added before, so taking
+/// it out sticks. An IDE that was open and couldn't take it is tried again at kairosd's next start, three times at most.
+pub fn backfill() {
+    let data = paths::data_dir();
+    let Some(tries) = tries_so_far(fs::read_to_string(data.join(BACKFILL)).ok().as_deref()) else { return };
+    let Some(home) = dirs::home_dir() else { return };
+    // `kairos wakatime off`: no plugins wanted.
+    if kairos_core::wakatime::state(&data).is_none() {
         return;
     }
+    let before = load(&data);
+    let missing = missing(&home).into_iter().filter(|m| !added_before(m, &before)).collect();
+    let mark = if add(missing, &home) || tries + 1 >= BACKFILL_TRIES { "done".to_string() } else { (tries + 1).to_string() };
+    let _ = fs::write(data.join(BACKFILL), mark);
+}
+
+fn tries_so_far(mark: Option<&str>) -> Option<u32> {
+    match mark.map(str::trim) {
+        Some("done") => None,
+        Some(n) => Some(n.parse().unwrap_or(0)),
+        None => Some(0),
+    }
+}
+
+fn added_before(m: &Missing, added: &[Added]) -> bool {
+    added.iter().any(|a| match a {
+        Added::Extension { editor, .. } => m.jetbrains.is_none() && editor == m.name,
+        Added::Folder { editor, path } => editor == m.name && path.parent().is_some_and(|p| m.folder.as_deref() == Some(p)),
+    })
+}
+
+/// Whether each one got the plugin.
+fn add(missing: Vec<Missing>, home: &Path) -> bool {
     let data = paths::data_dir();
     let rec_lock = std::sync::Mutex::new(());
+    let all = std::sync::atomic::AtomicBool::new(true);
     thread::scope(|s| {
         for m in missing {
-            let home = &home;
             let data = &data;
             let rec_lock = &rec_lock;
+            let all = &all;
             s.spawn(move || {
                 let added = match m.jetbrains {
                     None => add_extension(m.name, &m.cli),
@@ -126,11 +165,15 @@ pub fn add_missing() {
                 });
                 match res {
                     Ok(()) => println!("Added Hackatime's plugin to {}. It starts the next time you open it.", m.name),
-                    Err(e) => println!("Could not add Hackatime's plugin to {}: {e:#}", m.name),
+                    Err(e) => {
+                        all.store(false, std::sync::atomic::Ordering::Relaxed);
+                        println!("Could not add Hackatime's plugin to {}: {e:#}", m.name);
+                    }
                 }
             });
         }
     });
+    all.into_inner()
 }
 
 /// Asks before taking out the plugins Kairos added, and never touches others. Enter (or no terminal) keeps them when the
@@ -237,7 +280,7 @@ fn missing(home: &Path) -> Vec<Missing> {
                         if c.ext_dir.is_some_and(|d| ext_json_has_heartbeats(&home.join(d).join("extensions/extensions.json"))) {
                             return None;
                         }
-                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None, plugins: None })
+                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None, plugins: None, folder: None })
                     })
                 })
                 .collect();
@@ -254,7 +297,7 @@ fn missing(home: &Path) -> Vec<Missing> {
                 None => jetbrains_dirs(ide, home).pop(),
             };
             if folder.as_ref().is_some_and(|f| wakatime_plugins(f).is_empty()) {
-                out.push(Missing { name: ide.name, cli, jetbrains: Some(ide), plugins: folder.filter(|_| dir.is_some()) });
+                out.push(Missing { name: ide.name, cli, jetbrains: Some(ide), plugins: folder.clone().filter(|_| dir.is_some()), folder });
             }
         }
     }
@@ -718,6 +761,30 @@ mod tests {
         let start = Instant::now();
         assert!(!run(&cli, &["installPlugins", JETBRAINS_PLUGIN], Duration::from_secs(1)));
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_backfill_stops_once_done_or_after_three_tries() {
+        assert_eq!(tries_so_far(None), Some(0));
+        assert_eq!(tries_so_far(Some("2\n")), Some(2));
+        assert_eq!(tries_so_far(Some("done")), None);
+    }
+
+    #[test]
+    fn a_plugin_kairos_added_before_is_not_put_back() {
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let folder = PathBuf::from("/home/someone/.local/share/Google/AndroidStudio2026.2");
+        let ide = |folder: &Path| Missing { name: studio.name, cli: "studio.sh".into(), jetbrains: Some(studio), plugins: None, folder: Some(folder.into()) };
+        let code = Missing { name: "VS Code", cli: "code".into(), jetbrains: None, plugins: None, folder: None };
+        let added = vec![
+            Added::Extension { editor: "VS Code".into(), cli: "/usr/bin/code".into(), id: EXTENSION.into() },
+            Added::Folder { editor: "Android Studio".into(), path: folder.join("WakaTime") },
+        ];
+        assert!(added_before(&code, &added));
+        assert!(added_before(&ide(&folder), &added));
+        assert!(!added_before(&ide(&folder.with_file_name("AndroidStudio2026.3")), &added), "a new version's folder gets it");
+        assert!(!added_before(&Missing { name: "Cursor", ..code }, &added));
+        assert!(!added_before(&ide(&folder), &[]));
     }
 
     #[test]

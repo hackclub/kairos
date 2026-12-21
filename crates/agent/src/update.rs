@@ -12,9 +12,25 @@ use crate::status::{self, Shared};
 const FIRST: Duration = Duration::from_secs(2 * 60);
 const EVERY: Duration = Duration::from_secs(20 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
+/// Long enough after a login or an update that a JetBrains IDE starting without a window doesn't compete with it.
+const PLUGINS_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Exit status that tells systemd (`RestartForceExitStatus=75`) or launchd (`SuccessfulExit: false`)
 /// to start the freshly installed binary.
 pub const RESTART: i32 = 75;
+
+/// Runs `kairos add-plugins`, which adds Hackatime's plugin to editors an earlier Kairos didn't know and then remembers
+/// it's done, so later starts only read that note.
+pub fn add_plugins_later() {
+    let (Some(install_dir), Some(target)) = (update::running_installed(), update::current_target()) else { return };
+    let _ = thread::Builder::new().name("plugins".into()).spawn(move || {
+        thread::sleep(PLUGINS_AFTER);
+        let names = update::binaries(target);
+        let Ok(out) = quiet(Command::new(install_dir.join(&names[0])).arg("add-plugins")).stdout(Stdio::piped()).output() else { return };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            diag!("kairosd: {line}");
+        }
+    });
+}
 
 pub fn spawn(dir: PathBuf, status: Shared) {
     let (Some(install_dir), Some(target)) = (update::running_installed(), update::current_target()) else {

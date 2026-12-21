@@ -171,6 +171,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     labels::spawn(dir.clone(), godot.clone());
     frames::spawn(dir.clone(), status.clone(), tx.clone());
     update::spawn(dir.clone(), status.clone());
+    update::add_plugins_later();
     let relay = Arc::new(relay::spawn(dir.clone()));
     wakatime::keep(dir.clone(), bound.clone());
     shadow::spawn(shadow.clone(), dir.clone(), bound.clone(), tx.clone());
