@@ -385,7 +385,7 @@ fn jetbrains_installs(ide: &JetBrains, home: &Path) -> Vec<(PathBuf, Option<Stri
 fn installs_of(ide: &JetBrains, launchers: impl IntoIterator<Item = PathBuf>, scripts: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
     let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
     for cli in launchers.into_iter().filter(|p| p.is_file()) {
-        let Some(dir) = product_roots(&cli).iter().find_map(|r| data_directory(r)).filter(|d| is_code_of(ide, d)) else { continue };
+        let Some(dir) = product_root(&cli).and_then(|r| data_directory(&r)).filter(|d| is_code_of(ide, d)) else { continue };
         if !out.iter().any(|(_, d)| d.as_deref() == Some(dir.as_str())) {
             out.push((cli, Some(dir)));
         }
@@ -396,16 +396,13 @@ fn installs_of(ide: &JetBrains, launchers: impl IntoIterator<Item = PathBuf>, sc
     out
 }
 
-/// Where the IDE a launcher starts is installed. A snap's command is a link to snap itself, and the IDE is in the snap's
-/// own folder, or in a folder named like the snap inside it (Android Studio's).
-fn product_roots(launcher: &Path) -> Vec<PathBuf> {
+/// Where the IDE a launcher starts is installed. A snap's command is a link to snap itself, and the IDE is the snap.
+fn product_root(launcher: &Path) -> Option<PathBuf> {
     if launcher.parent() == Some(Path::new("/snap/bin")) {
-        let Some(name) = launcher.file_name() else { return Vec::new() };
-        let current = Path::new("/snap").join(name).join("current");
-        return vec![current.join(name), current];
+        return Some(Path::new("/snap").join(launcher.file_name()?).join("current"));
     }
     let real = fs::canonicalize(launcher).unwrap_or_else(|_| launcher.to_path_buf());
-    real.parent().and_then(Path::parent).map(Path::to_path_buf).into_iter().collect()
+    real.parent()?.parent().map(Path::to_path_buf)
 }
 
 /// The settings folder an install uses (`AndroidStudio2026.2`), from the product-info.json every IntelliJ-based IDE has
@@ -704,14 +701,12 @@ mod tests {
 
     #[test]
     fn a_snap_command_leads_to_the_ide_in_the_snap() {
-        let studio = vec![PathBuf::from("/snap/android-studio/current/android-studio"), PathBuf::from("/snap/android-studio/current")];
-        assert_eq!(product_roots(Path::new("/snap/bin/android-studio")), studio);
-        assert_eq!(product_roots(Path::new("/snap/bin/webstorm"))[1], PathBuf::from("/snap/webstorm/current"));
+        assert_eq!(product_root(Path::new("/snap/bin/android-studio")), Some(PathBuf::from("/snap/android-studio/current")));
         let t = Temp::new("roots");
         let launcher = t.0.join("WebStorm/bin/webstorm.sh");
         fs::create_dir_all(launcher.parent().unwrap()).unwrap();
         fs::write(&launcher, "").unwrap();
-        assert_eq!(product_roots(&launcher), vec![fs::canonicalize(t.0.join("WebStorm")).unwrap()]);
+        assert_eq!(product_root(&launcher), Some(fs::canonicalize(t.0.join("WebStorm")).unwrap()));
     }
 
     #[cfg(unix)]
