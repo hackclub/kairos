@@ -221,7 +221,7 @@ jobs:
       - name: snap names kairos looks for exist
         run: |
           set -euo pipefail
-          for s in intellij-idea-ultimate intellij-idea-community pycharm-professional pycharm-community webstorm goland rustrover rubymine phpstorm clion datagrip rider android-studio; do
+          for s in intellij-idea pycharm intellij-idea-ultimate intellij-idea-community pycharm-professional pycharm-community webstorm goland rustrover rubymine phpstorm clion datagrip rider android-studio; do
             snap info "$s" | grep -E '^(name|publisher|commands):' -A3 | head -6
           done
       - name: WebStorm and Android Studio snaps get the plugin
