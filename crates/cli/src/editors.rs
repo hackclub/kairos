@@ -61,8 +61,8 @@ const fn jb(name: &'static str, codes: &'static [&'static str], cli: &'static st
 }
 
 const JETBRAINS: [JetBrains; 11] = [
-    jb("IntelliJ IDEA", &["IntelliJIdea", "IdeaIC"], "idea", &["intellij-idea-ultimate", "intellij-idea-community"]),
-    jb("PyCharm", &["PyCharm", "PyCharmCE"], "pycharm", &["pycharm-professional", "pycharm-community"]),
+    jb("IntelliJ IDEA", &["IntelliJIdea", "IdeaIC"], "idea", &["intellij-idea", "intellij-idea-ultimate", "intellij-idea-community"]),
+    jb("PyCharm", &["PyCharm", "PyCharmCE"], "pycharm", &["pycharm", "pycharm-professional", "pycharm-community"]),
     jb("WebStorm", &["WebStorm"], "webstorm", &["webstorm"]),
     jb("GoLand", &["GoLand"], "goland", &["goland"]),
     jb("RustRover", &["RustRover"], "rustrover", &["rustrover"]),
