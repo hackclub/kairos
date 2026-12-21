@@ -117,7 +117,9 @@ jobs:
           Drop-Plugin; Forget-Studio; Remove-Item $mark -ErrorAction SilentlyContinue
           Get-Process kairosd -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep -Seconds 3
-          Kairos 'start' 'start' | Out-Null
+          # Not through the Kairos helper: its output is captured, and the kairosd this starts would hold that pipe.
+          cmd /c "`"$kairos`" start > `"$env:RUNNER_TEMP\start.txt`" 2>&1"
+          Get-Content "$env:RUNNER_TEMP\start.txt" -Raw | Write-Host
           $deadline = (Get-Date).AddMinutes(14)
           while ((Get-Date) -lt $deadline -and -not (Test-Path $mark)) { Start-Sleep -Seconds 20 }
           Start-Sleep -Seconds 5
