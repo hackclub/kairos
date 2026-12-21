@@ -26,7 +26,7 @@ pub const TARGETS: &[&str] = &["windows-x86_64", "macos-aarch64", "macos-x86_64"
 pub const MANIFEST: &str = "manifest.json";
 pub const SIGNATURE: &str = "manifest.json.sig";
 pub const SUMS: &str = "SHA256SUMS";
-/// `kairos add-plugins` ends with this when an editor was open, so kairosd runs it again later.
+/// `kairos add-plugins` ends with this when an IDE was open or an editor has tries left, so kairosd runs it again later.
 pub const ADD_PLUGINS_LATER: u8 = 75;
 
 #[cfg(feature = "client")]
