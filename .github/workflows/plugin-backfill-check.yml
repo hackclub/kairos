@@ -103,6 +103,7 @@ jobs:
           try {
             Start-Sleep -Seconds 90
             Shot 'open-before'
+            Write-Host "settings folder .lock while open: $(Test-Path "$env:AS_CFG\.lock") $(Get-Content "$env:AS_CFG\.lock" -ErrorAction SilentlyContinue)"
             $t = Get-Date
             $o = Kairos 'backfill-open' 'add-plugins'
             $code = $LASTEXITCODE
