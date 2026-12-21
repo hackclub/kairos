@@ -553,6 +553,8 @@ mod tests {
 
         let console = |title: &str| Foreground { pid: 10, wclass: CONSOLE_WINDOW.into(), title: title.into(), sessions: Vec::new(), window: 1 };
         assert_eq!(focus_key(1, &console("running"), "codex"), focus_key(1, &console("done"), "codex"));
+        assert_ne!(focus_key(1, &console("Administrator: proj"), "wsl"), focus_key(1, &console("Administrator: ⠙ Fix | proj"), "wsl"));
+        assert_ne!(focus_key(1, &console("Administrator: ada@desk: ~/one"), "wsl"), focus_key(1, &console("Administrator: ada@desk: ~/two"), "wsl"));
     }
 
     #[test]
