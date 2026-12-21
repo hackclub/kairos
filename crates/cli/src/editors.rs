@@ -92,6 +92,8 @@ struct Missing {
     name: &'static str,
     cli: PathBuf,
     jetbrains: Option<&'static JetBrains>,
+    /// Where this copy of a JetBrains IDE keeps its plugins, when its launcher says so.
+    plugins: Option<PathBuf>,
 }
 
 /// Adds Hackatime's plugin to the editors that have no WakaTime or Hackatime plugin yet. Hack Club's hours come from
@@ -112,7 +114,7 @@ pub fn add_missing() {
             s.spawn(move || {
                 let added = match m.jetbrains {
                     None => add_extension(m.name, &m.cli),
-                    Some(ide) => add_jetbrains(ide, &m.cli, home),
+                    Some(ide) => add_jetbrains(ide, &m.cli, m.plugins.as_deref(), home),
                 };
                 let res = added.and_then(|a| {
                     let _g = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -231,7 +233,7 @@ fn missing(home: &Path) -> Vec<Missing> {
                         if c.ext_dir.is_some_and(|d| ext_json_has_heartbeats(&home.join(d).join("extensions/extensions.json"))) {
                             return None;
                         }
-                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None })
+                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None, plugins: None })
                     })
                 })
                 .collect();
@@ -240,9 +242,16 @@ fn missing(home: &Path) -> Vec<Missing> {
         out.extend(checked.into_iter().flatten());
     }
     for ide in &JETBRAINS {
-        let Some(cli) = jetbrains_cli(ide, home) else { continue };
-        if jetbrains_dirs(ide, home).last().is_some_and(|newest| wakatime_plugins(newest).is_empty()) {
-            out.push(Missing { name: ide.name, cli, jetbrains: Some(ide) });
+        let (config, plugins) = jetbrains_layout(ide, home);
+        for (cli, dir) in jetbrains_installs(ide, home) {
+            // Only a copy that has been opened has its settings folder.
+            let folder = match &dir {
+                Some(d) => config.join(d).is_dir().then(|| plugins(d)),
+                None => jetbrains_dirs(ide, home).pop(),
+            };
+            if folder.as_ref().is_some_and(|f| wakatime_plugins(f).is_empty()) {
+                out.push(Missing { name: ide.name, cli, jetbrains: Some(ide), plugins: folder.filter(|_| dir.is_some()) });
+            }
         }
     }
     out
@@ -256,13 +265,14 @@ fn add_extension(editor: &str, cli: &Path) -> Result<Added> {
     Ok(Added::Extension { editor: editor.into(), cli: cli.into(), id: EXTENSION.into() })
 }
 
-fn add_jetbrains(ide: &JetBrains, cli: &Path, home: &Path) -> Result<Added> {
-    let before: Vec<PathBuf> = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_plugins(d)).collect();
+fn add_jetbrains(ide: &JetBrains, cli: &Path, plugins: Option<&Path>, home: &Path) -> Result<Added> {
+    let watched = || plugins.map_or_else(|| jetbrains_dirs(ide, home), |p| vec![p.to_path_buf()]);
+    let before: Vec<PathBuf> = watched().iter().flat_map(|d| wakatime_plugins(d)).collect();
     let ran = run(cli, &["installPlugins", JETBRAINS_PLUGIN]);
     let deadline = Instant::now() + if ran { JETBRAINS_WAIT } else { Duration::ZERO };
     let mut waiting = false;
     let new = loop {
-        let new = jetbrains_dirs(ide, home).iter().flat_map(|d| wakatime_plugins(d)).find(|p| !before.contains(p));
+        let new = watched().iter().flat_map(|d| wakatime_plugins(d)).find(|p| !before.contains(p));
         if new.is_some() || Instant::now() >= deadline {
             break new;
         }
@@ -359,15 +369,41 @@ fn code_fallbacks(c: &Code, home: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// The IDE's own launcher comes before the PATH and Toolbox's scripts, which can hand off to the app and return before
-/// the plugin is in.
-fn jetbrains_cli(ide: &JetBrains, home: &Path) -> Option<PathBuf> {
+/// Each copy of the IDE that can be given the plugin, with the settings folder it uses, so a stable and a preview build
+/// both get it. The IDE's own launchers come first; Toolbox's script, which can hand off to the app and return before the
+/// plugin is in and doesn't say which copy it starts, only when there is none.
+fn jetbrains_installs(ide: &JetBrains, home: &Path) -> Vec<(PathBuf, Option<String>)> {
     let (launchers, scripts) = jetbrains_fallbacks(ide, home);
-    launchers
-        .into_iter()
-        .find(|p| p.is_file())
-        .or_else(|| on_path(ide.cli, std::env::var_os("PATH")?))
-        .or_else(|| scripts.into_iter().find(|p| p.is_file()))
+    let path = std::env::var_os("PATH").and_then(|p| on_path(ide.cli, p));
+    installs_of(ide, launchers.into_iter().chain(path), scripts)
+}
+
+fn installs_of(ide: &JetBrains, launchers: impl IntoIterator<Item = PathBuf>, scripts: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
+    let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for cli in launchers.into_iter().filter(|p| p.is_file()) {
+        let real = fs::canonicalize(&cli).unwrap_or_else(|_| cli.clone());
+        let Some(dir) = data_directory(&real).filter(|d| is_code_of(ide, d)) else { continue };
+        if !out.iter().any(|(_, d)| d.as_deref() == Some(dir.as_str())) {
+            out.push((cli, Some(dir)));
+        }
+    }
+    if out.is_empty() {
+        out.extend(scripts.into_iter().find(|p| p.is_file()).map(|s| (s, None)));
+    }
+    out
+}
+
+/// The settings folder an install uses (`AndroidStudio2026.2`), from the product-info.json every IntelliJ-based IDE has
+/// beside its launcher. Another program with the launcher's name (WordPress's Studio.app, its `studio` command) has none.
+fn data_directory(launcher: &Path) -> Option<String> {
+    let root = launcher.parent()?.parent()?;
+    let file = if cfg!(target_os = "macos") { root.join("Resources/product-info.json") } else { root.join("product-info.json") };
+    let info: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    info.get("dataDirectoryName")?.as_str().map(str::to_string)
+}
+
+fn is_code_of(ide: &JetBrains, dir: &str) -> bool {
+    ide.codes.iter().any(|c| dir.strip_prefix(c).is_some_and(|v| v.starts_with(|ch: char| ch.is_ascii_digit())))
 }
 
 /// Launchers inside the folders IDEs are installed in (newest name first), and Toolbox's script.
@@ -608,6 +644,40 @@ mod tests {
         fs::write(home.join("idea/bin/idea.sh"), "").unwrap();
         let (launchers, _) = jetbrains_fallbacks(&JETBRAINS[0], home);
         assert!(!launchers.iter().any(|p| p.starts_with(home)), "only Android Studio is looked for in home");
+    }
+
+    #[test]
+    fn a_launcher_counts_only_when_its_product_info_names_the_ide() {
+        let t = Temp::new("product-info");
+        let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
+        let install = |folder: &str, data: Option<&str>| {
+            let root = t.0.join(folder);
+            let (launcher, info) = if cfg!(target_os = "macos") {
+                (root.join("Contents/MacOS/studio"), root.join("Contents/Resources/product-info.json"))
+            } else if cfg!(windows) {
+                (root.join("bin/studio64.exe"), root.join("product-info.json"))
+            } else {
+                (root.join("bin/studio.sh"), root.join("product-info.json"))
+            };
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            fs::write(&launcher, "").unwrap();
+            if let Some(d) = data {
+                fs::create_dir_all(info.parent().unwrap()).unwrap();
+                fs::write(&info, format!(r#"{{"name":"x","dataDirectoryName":"{d}"}}"#)).unwrap();
+            }
+            launcher
+        };
+        // Newest name first, the way install folders are read: WordPress's Studio.app comes before Android Studio.
+        let wordpress = install("Studio.app", None);
+        let platform = install("Android Studio for Platform.app", Some("AndroidStudioForPlatform2025.1"));
+        let preview = install("Android Studio Preview.app", Some("AndroidStudioPreview2026.3"));
+        let stable = install("Android Studio.app", Some("AndroidStudio2026.2"));
+        let found = installs_of(studio, [wordpress.clone(), platform, preview.clone(), stable.clone(), stable.clone()], vec![]);
+        assert_eq!(found, vec![(preview, Some("AndroidStudioPreview2026.3".into())), (stable, Some("AndroidStudio2026.2".into()))]);
+        let script = t.0.join("scripts/studio");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        assert_eq!(installs_of(studio, [wordpress], vec![script.clone()]), vec![(script, None)], "only Toolbox's script is left");
     }
 
     #[test]
