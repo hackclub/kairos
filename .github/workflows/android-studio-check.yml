@@ -103,6 +103,10 @@ jobs:
             Key 0x0D
             Start-Sleep -Seconds 40
             Shot 'opened'
+            # The Gemini sign-in box a first start shows: Escape is "Skip for now".
+            Key 0x1B
+            Start-Sleep -Seconds 3
+            Shot 'skipped'
             Start-Process -FilePath $studio -ArgumentList "`"$repo\Notes.kt`""
             Start-Sleep -Seconds 15
             # Typing in the open file, then Ctrl+S: what a person editing does.
