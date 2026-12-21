@@ -108,7 +108,7 @@ jobs:
             Write-Host "took $([int]((Get-Date) - $t).TotalSeconds) s, exit $code, mark: $(Get-Content $mark -Raw -ErrorAction SilentlyContinue), plugin: $((Plugin).Name)"
             Check ($code -eq 75) 'an open IDE asks kairosd to run it again later'
             Check ((Get-Content $mark -Raw).Trim() -eq '0') 'an open IDE uses no try'
-            Check ($o -notmatch 'Android Studio') 'and says nothing about it'
+            Check (-not ("$o" -match 'Android Studio')) 'and says nothing about it'
             Shot 'open-after'
             Start-Sleep -Seconds 20
             Shot 'open-later'
