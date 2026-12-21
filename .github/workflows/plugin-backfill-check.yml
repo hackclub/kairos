@@ -1,0 +1,194 @@
+name: plugin-backfill-check
+# Throwaway end-to-end check for `kairos add-plugins` (kairosd's one-time backfill), never merged to main.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['windows-check/plugin-backfill']
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: build kairos
+        shell: bash
+        run: cargo build --locked -p kairos-agent -p kairos-cli
+      - name: install Android Studio like a person would
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $list = Invoke-RestMethod https://jb.gg/android-studio-releases-list.json
+          $rel = $list.content.item | Where-Object { $_.channel -eq 'Release' } | Select-Object -First 1
+          $url = ($rel.download | Where-Object { $_.link -like '*-windows.exe' } | Select-Object -First 1).link
+          Write-Host "$($rel.name) $url"
+          $exe = Join-Path $env:RUNNER_TEMP 'as.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          Start-Process -FilePath $exe -ArgumentList '/S' -Wait
+          $home_ = 'C:\Program Files\Android\Android Studio'
+          if (-not (Test-Path "$home_\bin\studio64.exe")) { throw 'the installer put no studio64.exe in Program Files\Android' }
+          $dd = (Get-Content "$home_\product-info.json" | ConvertFrom-Json).dataDirectoryName
+          Write-Host "config folder $dd"
+          # Opened once before Kairos comes: its config folder exists. No first-run wizard or trust question later.
+          $cfg = Join-Path $env:APPDATA "Google\$dd"
+          New-Item -ItemType Directory -Force -Path $cfg | Out-Null
+          Set-Content -Path "$cfg\studio64.exe.vmoptions" -Value "-Ddisable.android.first.run=true`n-Didea.trust.all.projects=true`n-Djb.consents.confirmation.enabled=false"
+          # The usage statistics question was answered on that first start.
+          New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.android", "$env:APPDATA\Google\consentOptions" | Out-Null
+          Set-Content -NoNewline -Path "$env:USERPROFILE\.android\analytics.settings" -Value ('{"userId":"' + [guid]::NewGuid() + '","hasOptedIn":false,"debugDisablePublishing":true,"lastOptinPromptVersion":"9999.9999"}')
+          Set-Content -NoNewline -Path "$env:APPDATA\Google\consentOptions\accepted" -Value "rsch.send.usage.stat:1.1:0:$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+          "AS_CFG=$cfg" | Out-File -Append $env:GITHUB_ENV
+      - name: the backfill adds what an older Kairos missed, once, and leaves a removed plugin out
+        timeout-minutes: 50
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:LOCALAPPDATA 'Kairos'
+          $kairos = "$env:LOCALAPPDATA\Programs\Kairos\kairos.exe"
+          $studio = 'C:\Program Files\Android\Android Studio\bin\studio64.exe'
+          $mark = "$data\editor-plugins-backfill"
+          $records = "$data\editor-plugins.json"
+          function Plugin { @(Get-ChildItem "$env:AS_CFG\plugins" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'wakatime' }) }
+          function Drop-Plugin { Plugin | Remove-Item -Recurse -Force }
+          function Forget-Studio {
+            $kept = @(Get-Content $records -Raw | ConvertFrom-Json | Where-Object { $_.editor -ne 'Android Studio' })
+            ConvertTo-Json -InputObject $kept -Depth 5 | Set-Content $records
+          }
+          # Through a file: a captured pipe can be held by something kairos starts.
+          function Kairos([string]$name, [string]$args_) {
+            cmd /c "`"$kairos`" $args_ > `"$env:RUNNER_TEMP\$name.txt`" 2>&1"
+            $o = Get-Content "$env:RUNNER_TEMP\$name.txt" -Raw
+            Write-Host "--- kairos $args_ ($name)"; Write-Host $o
+            $o
+          }
+          function Shot([string]$name) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\shots" | Out-Null
+            $bmp.Save("$env:RUNNER_TEMP\shots\$name.png")
+          }
+          function Check([bool]$ok, [string]$what) { if (-not $ok) { throw $what }; Write-Host "ok: $what" }
+
+          cmd /c "target\debug\kairos.exe install --no-login > `"$env:RUNNER_TEMP\install.txt`" 2>&1"
+          Get-Content "$env:RUNNER_TEMP\install.txt" -Raw | Write-Host
+          Check ((Plugin).Count -eq 1) 'install added the plugin'
+          # kairosd's own run comes 10 minutes after it starts; 4. checks that, the runs before are by hand.
+          Get-Process kairosd -ErrorAction SilentlyContinue | Stop-Process -Force
+
+          # 1. Kairos 0.1.57 didn't know Android Studio: no plugin, no record of one.
+          Drop-Plugin; Forget-Studio; Remove-Item $mark -ErrorAction SilentlyContinue
+          $o = Kairos 'backfill1' 'add-plugins'
+          Check ((Plugin).Count -eq 1) 'the backfill added the plugin'
+          Check ((Get-Content $mark -Raw).Trim() -eq 'done') 'the backfill is marked done'
+          Check ((Get-Content $records -Raw) -match 'Android Studio') 'the backfill recorded it for uninstall'
+          Drop-Plugin
+          Kairos 'backfill-again' 'add-plugins' | Out-Null
+          Check ((Plugin).Count -eq 0) 'a second run does nothing once done'
+
+          # 2. Someone took out the plugin Kairos added: it stays out.
+          Remove-Item $mark
+          Kairos 'backfill-removed' 'add-plugins' | Out-Null
+          Check ((Plugin).Count -eq 0) 'a plugin taken out is not put back'
+          Check ((Get-Content $mark -Raw).Trim() -eq 'done') 'and the backfill is done'
+
+          # 3. Android Studio is open when the backfill runs.
+          Forget-Studio; Remove-Item $mark
+          $as = Start-Process -FilePath $studio -PassThru
+          try {
+            Start-Sleep -Seconds 90
+            Shot 'open-before'
+            $t = Get-Date
+            Kairos 'backfill-open' 'add-plugins' | Out-Null
+            Write-Host "took $([int]((Get-Date) - $t).TotalSeconds) s, mark: $(Get-Content $mark -Raw -ErrorAction SilentlyContinue), plugin: $((Plugin).Name)"
+            Shot 'open-after'
+            Start-Sleep -Seconds 20
+            Shot 'open-later'
+          } finally {
+            Get-Process studio64 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 5
+          }
+
+          # 4. kairosd runs it by itself 10 minutes after it starts.
+          Drop-Plugin; Forget-Studio; Remove-Item $mark -ErrorAction SilentlyContinue
+          Get-Process kairosd -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 3
+          Kairos 'start' 'start' | Out-Null
+          $deadline = (Get-Date).AddMinutes(14)
+          while ((Get-Date) -lt $deadline -and -not (Test-Path $mark)) { Start-Sleep -Seconds 20 }
+          Start-Sleep -Seconds 5
+          Write-Host '--- kairosd.log (tail)'
+          Get-Content "$data\kairosd.log" -Tail 30 -ErrorAction SilentlyContinue
+          Check ((Get-Content $mark -Raw -ErrorAction SilentlyContinue).Trim() -eq 'done') 'kairosd ran the backfill'
+          Check ((Plugin).Count -eq 1) 'kairosd added the plugin'
+          Check ((Get-Content "$data\kairosd.log" -Raw) -match "Added Hackatime's plugin to Android Studio") 'kairosd logged it'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backfill-windows-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build --locked -p kairos-agent -p kairos-cli
+      - name: install over ssh adds no plugins, the backfill adds them with no display
+        run: |
+          set -euo pipefail
+          unset DISPLAY WAYLAND_DISPLAY
+          url=$(curl -fsSL https://jb.gg/android-studio-releases-list.json | jq -r '[.content.item[] | select(.channel == "Release")][0].download[].link | select(endswith("-linux.tar.gz"))')
+          curl -fsSL "$url" | tar -xz -C "$HOME"
+          dd=$(jq -r .dataDirectoryName "$HOME/android-studio/product-info.json")
+          mkdir -p "$HOME/.config/Google/$dd"
+          out=$(target/debug/kairos install --no-login 2>&1) || true
+          echo "$out"
+          if ls "$HOME/.local/share/Google/$dd" 2>/dev/null | grep -qi wakatime; then echo "install added a plugin with no display"; exit 1; fi
+          out=$("$HOME/.local/bin/kairos" add-plugins 2>&1) || true
+          echo "$out"
+          ls "$HOME/.local/share/Google/$dd" | grep -qi wakatime
+          test "$(cat "$HOME/.local/share/kairos/editor-plugins-backfill")" = done
+          echo "backfill added the plugin with no display"
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build --locked -p kairos-agent -p kairos-cli
+      - name: the backfill adds what an older Kairos missed
+        run: |
+          set -euo pipefail
+          url=$(curl -fsSL https://jb.gg/android-studio-releases-list.json | jq -r '[.content.item[] | select(.channel == "Release")][0].download[].link | select(endswith("-mac_arm.dmg"))')
+          curl -fsSL -o "$RUNNER_TEMP/as.dmg" "$url"
+          mnt=$(hdiutil attach -nobrowse -noautoopen "$RUNNER_TEMP/as.dmg" | awk -F'\t' '/\/Volumes\//{print $NF}' | tail -1)
+          cp -R "$mnt/Android Studio.app" /Applications/
+          hdiutil detach "$mnt" -quiet
+          dd=$(jq -r .dataDirectoryName "/Applications/Android Studio.app/Contents/Resources/product-info.json")
+          cfg="$HOME/Library/Application Support/Google/$dd"
+          data="$HOME/Library/Application Support/Kairos"
+          mkdir -p "$cfg"
+          target/debug/kairos install --no-login
+          ls "$cfg/plugins" | grep -qi wakatime
+          rm -rf "$cfg"/plugins/*akatime*
+          jq '[.[] | select(.editor != "Android Studio")]' "$data/editor-plugins.json" > "$RUNNER_TEMP/r.json" && mv "$RUNNER_TEMP/r.json" "$data/editor-plugins.json"
+          rm -f "$data/editor-plugins-backfill"
+          out=$("$data/bin/kairos" add-plugins 2>&1) || true
+          echo "$out"
+          ls "$cfg/plugins" | grep -qi wakatime
+          test "$(cat "$data/editor-plugins-backfill")" = done
+          echo "backfill added the plugin"
