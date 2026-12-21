@@ -1206,19 +1206,6 @@ fn run() -> Result<bool> {
     let start = || daemon_with_home(&args, &p, &daemon_home);
     let mut daemon = start()?;
     sleep(Duration::from_secs(2));
-    // BUGS #173: what each of kairosd's threads is doing while the agent's title is on the window.
-    if in_wsl && cfg!(windows) {
-        let (pid, out) = (daemon.0.id(), run.join("stacks.txt"));
-        std::thread::spawn(move || {
-            sleep(Duration::from_secs(80));
-            let cdb = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe";
-            let text = match Command::new(cdb).args(["-pv", "-p", &pid.to_string(), "-c", "~*k 40; qd"]).stdin(Stdio::null()).output() {
-                Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-                Err(e) => format!("{cdb}: {e}"),
-            };
-            let _ = fs::write(out, text);
-        });
-    }
 
     let prepare_project = wsl.as_ref().map(|w| Path::new(&w.linux_project)).unwrap_or(project.as_path());
     let mut launch = (h.prepare)(home, prepare_project, &url, &version)?;
@@ -1241,9 +1228,22 @@ fn run() -> Result<bool> {
     }
     // TITLES in lab.yml: the window shows the title the agent sets, as a person's terminal would.
     let titles = std::env::var("TITLES").is_ok_and(|v| !v.is_empty());
+    // Windows knows a WSL terminal by its window and title alone, so on a desktop it gets a window of its own, like a
+    // person's, instead of the window the lab was started from (BUGS #173).
+    let away = std::env::temp_dir().join(format!("lab-away-{}", std::process::id()));
+    let own_window = in_wsl && args.window && cfg!(windows);
+    if own_window {
+        fs::create_dir_all(&away)?;
+    }
     let mut open = |args: &[String], raw: &str| -> Result<Term> {
         if let Some(w) = &wsl {
-            return Term::spawn_titled(wsl_command(w, args, run, &launch.env), &run.join(raw));
+            let cmd = wsl_command(w, args, run, &launch.env);
+            if own_window {
+                let mut pane = pane::Pane::open(run, &away)?;
+                pane::raise(&pane.window)?;
+                return pane.start_titled(&cmd, &run.join(raw));
+            }
+            return Term::spawn_titled(cmd, &run.join(raw));
         }
         if let Some(editor) = editor.as_mut() {
             // A new terminal in the editor, and the agent typed into it.

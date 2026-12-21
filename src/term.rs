@@ -46,7 +46,7 @@ fn answers(out: &[u8], (row, col): (u16, u16)) -> String {
 }
 
 /// The title a terminal would show after `out`: the last OSC 0 or 2 in it. `rest` keeps a sequence split across reads.
-fn last_title(rest: &mut Vec<u8>, out: &[u8]) -> Option<String> {
+pub fn last_title(rest: &mut Vec<u8>, out: &[u8]) -> Option<String> {
     rest.extend_from_slice(out);
     let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
     let (mut title, mut at) = (None, 0);
@@ -71,7 +71,7 @@ fn last_title(rest: &mut Vec<u8>, out: &[u8]) -> Option<String> {
 
 /// Shows `title` on the lab's own window, which a person's terminal does with what the program in it sets. Only
 /// Windows needs it: a WSL terminal is known by its title alone.
-fn show_title(title: &str) {
+pub fn show_title(title: &str) {
     #[cfg(windows)]
     {
         let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();

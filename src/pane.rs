@@ -58,10 +58,19 @@ impl Pane {
 
     /// Starts the program in the window, as typing its name there would.
     pub fn start(&mut self, cmd: &CommandBuilder, raw_path: &Path) -> Result<Term> {
+        self.run(cmd, raw_path, false)
+    }
+
+    /// Also shows the title the program sets on the window, as a person's terminal would.
+    pub fn start_titled(&mut self, cmd: &CommandBuilder, raw_path: &Path) -> Result<Term> {
+        self.run(cmd, raw_path, true)
+    }
+
+    fn run(&mut self, cmd: &CommandBuilder, raw_path: &Path, titled: bool) -> Result<Term> {
         let argv: Vec<String> = cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
         let cwd = cmd.get_cwd().map(|c| c.to_string_lossy().into_owned());
         let env: Vec<(&str, &str)> = cmd.iter_full_env_as_str().collect();
-        self.stream.write_all(format!("{}\n", json!({ "argv": argv, "cwd": cwd, "env": env })).as_bytes())?;
+        self.stream.write_all(format!("{}\n", json!({ "argv": argv, "cwd": cwd, "env": env, "titled": titled })).as_bytes())?;
         Term::remote(self.stream.try_clone()?, raw_path)
     }
 }
@@ -163,10 +172,15 @@ pub fn serve(port: &str, away: &str, editor: bool) -> Result<bool> {
     let mut out = stream.try_clone()?;
     // Reads to the end even after the main window is gone: on macOS a program can't finish exiting while its terminal
     // holds output nobody read (Claude Code prints a lot when it quits).
+    let titled = spec["titled"].as_bool().unwrap_or(false);
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut sending = true;
+        let mut rest = Vec::new();
         while let Ok(n @ 1..) = reader.read(&mut buf) {
+            if let Some(title) = titled.then(|| term::last_title(&mut rest, &buf[..n])).flatten() {
+                term::show_title(&title);
+            }
             if sending && out.write_all(&buf[..n]).is_err() {
                 sending = false;
                 let _ = out.shutdown(Shutdown::Both);
