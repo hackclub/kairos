@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -23,8 +24,7 @@ const LIST_WAIT: Duration = Duration::from_secs(20);
 const CHANGE_WAIT: Duration = Duration::from_secs(120);
 /// A JetBrains launcher starts the whole IDE without a window to download the plugin, slow on an old laptop.
 const INSTALL_PLUGINS_WAIT: Duration = Duration::from_secs(300);
-/// How many times `kairos add-plugins` has run without getting every editor, or `done`.
-const BACKFILL: &str = "editor-plugins-backfill";
+const BACKFILL: &str = "editor-plugins-backfill.json";
 const BACKFILL_TRIES: u32 = 3;
 
 struct Code {
@@ -103,6 +103,29 @@ struct Missing {
     plugins: Option<PathBuf>,
     /// The plugins folder that was looked in, also for Toolbox's script.
     folder: Option<PathBuf>,
+    /// This copy's settings folder, when its launcher says which.
+    config: Option<PathBuf>,
+}
+
+impl Missing {
+    fn key(&self) -> String {
+        self.folder.as_ref().map_or_else(|| self.name.to_string(), |f| f.display().to_string())
+    }
+}
+
+/// How far `kairos add-plugins` got.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Backfill {
+    done: bool,
+    /// Failed runs per editor (its plugins folder, or its name). An open IDE uses none.
+    tries: BTreeMap<String, u32>,
+}
+
+#[derive(Debug)]
+enum Went {
+    Added,
+    Open,
+    Failed,
 }
 
 /// Adds Hackatime's plugin to the editors that have no WakaTime or Hackatime plugin yet. Hack Club's hours come from
@@ -117,17 +140,23 @@ pub fn add_missing() {
 
 /// `kairos add-plugins`, which kairosd runs after it starts until it's done once: editors a Kairos before 0.1.58 didn't
 /// know (Android Studio) get Hackatime's plugin without running install again. Never one Kairos added before, so taking
-/// it out sticks. Other failures get three tries; an IDE that was open is waited for. False when it should run again later.
+/// it out sticks. Each editor that fails gets three tries, and an IDE that's open is waited for. False when it should run
+/// again later.
 pub fn backfill() -> bool {
     let data = paths::data_dir();
-    let Some(tries) = tries_so_far(fs::read_to_string(data.join(BACKFILL)).ok().as_deref()) else { return true };
-    let Some(home) = dirs::home_dir() else { return true };
+    let file = data.join(BACKFILL);
+    let mut state: Backfill = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(home) = dirs::home_dir().filter(|_| !state.done) else { return true };
     // `kairos wakatime off`: no plugins wanted.
     if kairos_core::wakatime::state(&data).is_none() {
         return true;
     }
     let before = load(&data);
-    let missing = missing(&home).into_iter().filter(|m| !added_before(m, &before)).collect();
+    let missing: Vec<Missing> = missing(&home)
+        .into_iter()
+        .filter(|m| !added_before(m, &before) && state.tries.get(&m.key()).is_none_or(|&n| n < BACKFILL_TRIES))
+        .collect();
+    let keys: Vec<String> = missing.iter().map(Missing::key).collect();
     // This goes to kairosd.log, where `kairos doctor` looks for warnings, so an open IDE, tried every hour, says nothing.
     let results = add(missing, &home, &|name, res| {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -137,14 +166,19 @@ pub fn backfill() -> bool {
             Err(e) => println!("{now} kairos add-plugins: could not add Hackatime's plugin to {name}: {e:#}"),
         }
     });
-    let open = results.iter().any(|r| r.as_ref().is_err_and(|e| e.is::<Open>()));
-    let failed = results.iter().any(|r| r.as_ref().is_err_and(|e| !e.is::<Open>()));
-    let (tries, done) = settle(tries, open, failed);
-    let _ = fs::write(data.join(BACKFILL), if done { "done".to_string() } else { tries.to_string() });
-    done
+    let went = results.iter().map(|r| match r {
+        Ok(()) => Went::Added,
+        Err(e) if e.is::<Open>() => Went::Open,
+        Err(_) => Went::Failed,
+    });
+    state.done = settle(&mut state.tries, keys.into_iter().zip(went));
+    if let Ok(json) = serde_json::to_string(&state) {
+        let _ = fs::write(&file, json);
+    }
+    state.done
 }
 
-/// A JetBrains IDE that's open turns its launcher away at once. It takes the plugin once it's closed.
+/// A JetBrains IDE that's open turns its launcher away. It takes the plugin once it's closed.
 #[derive(Debug)]
 struct Open {
     cli: PathBuf,
@@ -159,18 +193,21 @@ impl std::fmt::Display for Open {
 
 impl std::error::Error for Open {}
 
-/// The tries used after a run, and whether the backfill is done.
-fn settle(tries: u32, open: bool, failed: bool) -> (u32, bool) {
-    let tries = tries + u32::from(failed);
-    (tries, !open && (!failed || tries >= BACKFILL_TRIES))
-}
-
-fn tries_so_far(mark: Option<&str>) -> Option<u32> {
-    match mark.map(str::trim) {
-        Some("done") => None,
-        Some(n) => Some(n.parse().unwrap_or(0)),
-        None => Some(0),
+/// Counts each failure against its editor. Done once no IDE was open and every editor that failed is out of tries.
+fn settle(tries: &mut BTreeMap<String, u32>, went: impl Iterator<Item = (String, Went)>) -> bool {
+    let mut done = true;
+    for (key, w) in went {
+        match w {
+            Went::Added => {}
+            Went::Open => done = false,
+            Went::Failed => {
+                let n = tries.entry(key).or_default();
+                *n += 1;
+                done &= *n >= BACKFILL_TRIES;
+            }
+        }
     }
+    done
 }
 
 fn added_before(m: &Missing, added: &[Added]) -> bool {
@@ -193,7 +230,7 @@ fn add(missing: Vec<Missing>, home: &Path, say: &(dyn Fn(&str, &Result<()>) + Sy
                 s.spawn(move || {
                     let added = match m.jetbrains {
                         None => add_extension(m.name, &m.cli),
-                        Some(ide) => add_jetbrains(ide, &m.cli, m.plugins.as_deref(), home),
+                        Some(ide) => add_jetbrains(ide, &m.cli, m.plugins.as_deref(), m.config.as_deref(), home),
                     };
                     let res = added.and_then(|a| {
                         let _g = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -312,7 +349,7 @@ fn missing(home: &Path) -> Vec<Missing> {
                         if c.ext_dir.is_some_and(|d| ext_json_has_heartbeats(&home.join(d).join("extensions/extensions.json"))) {
                             return None;
                         }
-                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None, plugins: None, folder: None })
+                        (code_has_heartbeats(&cli) == Some(false)).then_some(Missing { name: c.name, cli, jetbrains: None, plugins: None, folder: None, config: None })
                     })
                 })
                 .collect();
@@ -329,7 +366,8 @@ fn missing(home: &Path) -> Vec<Missing> {
                 None => jetbrains_dirs(ide, home).pop(),
             };
             if folder.as_ref().is_some_and(|f| wakatime_plugins(f).is_empty()) {
-                out.push(Missing { name: ide.name, cli, jetbrains: Some(ide), plugins: folder.clone().filter(|_| dir.is_some()), folder });
+                let config = dir.as_ref().map(|d| config.join(d));
+                out.push(Missing { name: ide.name, cli, jetbrains: Some(ide), plugins: folder.clone().filter(|_| dir.is_some()), folder, config });
             }
         }
     }
@@ -344,7 +382,7 @@ fn add_extension(editor: &str, cli: &Path) -> Result<Added> {
     Ok(Added::Extension { editor: editor.into(), cli: cli.into(), id: EXTENSION.into() })
 }
 
-fn add_jetbrains(ide: &JetBrains, cli: &Path, plugins: Option<&Path>, home: &Path) -> Result<Added> {
+fn add_jetbrains(ide: &JetBrains, cli: &Path, plugins: Option<&Path>, config: Option<&Path>, home: &Path) -> Result<Added> {
     let watched = || plugins.map_or_else(|| jetbrains_dirs(ide, home), |p| vec![p.to_path_buf()]);
     let before: Vec<PathBuf> = watched().iter().flat_map(|d| wakatime_plugins(d)).collect();
     let ended = run(cli, &["installPlugins", JETBRAINS_PLUGIN], INSTALL_PLUGINS_WAIT);
@@ -365,7 +403,9 @@ fn add_jetbrains(ide: &JetBrains, cli: &Path, plugins: Option<&Path>, home: &Pat
     match new {
         Some(path) => Ok(Added::Folder { editor: ide.name.into(), path }),
         None if ran => anyhow::bail!("close {} and run kairos install again", ide.name),
-        None if ended.is_some() => Err(Open { cli: cli.into(), ide: ide.name }.into()),
+        // A running IDE keeps its process id in `.lock` in its settings folder and hands the launcher's command to itself
+        // (IntelliJ's DirectoryLock). Without one, the launcher itself failed.
+        None if ended.is_some() && config.is_some_and(|c| c.join(".lock").is_file()) => Err(Open { cli: cli.into(), ide: ide.name }.into()),
         None => anyhow::bail!("{} installPlugins {JETBRAINS_PLUGIN} did not finish (close {} first)", cli.display(), ide.name),
     }
 }
@@ -799,19 +839,22 @@ mod tests {
     }
 
     #[test]
-    fn the_backfill_stops_once_done_or_after_three_tries() {
-        assert_eq!(tries_so_far(None), Some(0));
-        assert_eq!(tries_so_far(Some("2\n")), Some(2));
-        assert_eq!(tries_so_far(Some("done")), None);
-    }
-
-    #[test]
-    fn an_open_ide_is_waited_for_and_other_failures_get_three_tries() {
-        assert_eq!(settle(0, false, false), (0, true));
-        assert_eq!(settle(0, true, false), (0, false), "an open IDE uses no try");
-        assert_eq!(settle(0, false, true), (1, false));
-        assert_eq!(settle(2, false, true), (3, true));
-        assert_eq!(settle(2, true, true), (3, false), "still waiting for the open one");
+    fn an_open_ide_is_waited_for_and_each_failing_editor_gets_three_tries() {
+        let mut tries = BTreeMap::new();
+        let run = |tries: &mut BTreeMap<String, u32>, went: Vec<(&str, Went)>| settle(tries, went.into_iter().map(|(k, w)| (k.to_string(), w)));
+        assert!(run(&mut tries, vec![("VS Code", Went::Added)]));
+        assert!(!run(&mut tries, vec![("studio", Went::Open), ("idea", Went::Failed)]), "an open IDE uses no try");
+        assert!(!run(&mut tries, vec![("studio", Went::Open), ("idea", Went::Failed)]));
+        assert!(!run(&mut tries, vec![("studio", Went::Open), ("idea", Went::Failed)]));
+        assert_eq!(tries.get("idea"), Some(&3));
+        assert_eq!(tries.get("studio"), None);
+        // Out of tries, idea isn't run again: only the open one is left, and it's added once it's closed.
+        assert!(!run(&mut tries, vec![("studio", Went::Open)]));
+        assert!(run(&mut tries, vec![("studio", Went::Added)]));
+        let mut tries = BTreeMap::new();
+        assert!(!run(&mut tries, vec![("cursor", Went::Failed)]));
+        assert!(!run(&mut tries, vec![("cursor", Went::Failed)]));
+        assert!(run(&mut tries, vec![("cursor", Went::Failed)]), "three failures and it's done");
     }
 
     #[cfg(unix)]
@@ -822,10 +865,15 @@ mod tests {
         script(&cli, "exit 1");
         let plugins = t.0.join("plugins");
         fs::create_dir_all(&plugins).unwrap();
+        let config = t.0.join("AndroidStudio2026.2");
+        fs::create_dir_all(&config).unwrap();
         let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
-        let e = add_jetbrains(studio, &cli, Some(&plugins), &t.0).unwrap_err();
+        let e = add_jetbrains(studio, &cli, Some(&plugins), Some(&config), &t.0).unwrap_err();
+        assert!(!e.is::<Open>(), "with the IDE closed the launcher itself failed (offline, say): {e:#}");
+        fs::write(config.join(".lock"), "4242").unwrap();
+        let e = add_jetbrains(studio, &cli, Some(&plugins), Some(&config), &t.0).unwrap_err();
         assert!(e.is::<Open>(), "{e:#}");
-        let e = add_jetbrains(studio, &t.0.join("gone.sh"), Some(&plugins), &t.0).unwrap_err();
+        let e = add_jetbrains(studio, &t.0.join("gone.sh"), Some(&plugins), Some(&config), &t.0).unwrap_err();
         assert!(!e.is::<Open>(), "a launcher that isn't there is no open IDE");
     }
 
@@ -833,8 +881,8 @@ mod tests {
     fn a_plugin_kairos_added_before_is_not_put_back() {
         let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
         let folder = PathBuf::from("/home/someone/.local/share/Google/AndroidStudio2026.2");
-        let ide = |folder: &Path| Missing { name: studio.name, cli: "studio.sh".into(), jetbrains: Some(studio), plugins: None, folder: Some(folder.into()) };
-        let code = Missing { name: "VS Code", cli: "code".into(), jetbrains: None, plugins: None, folder: None };
+        let ide = |folder: &Path| Missing { name: studio.name, cli: "studio.sh".into(), jetbrains: Some(studio), plugins: None, folder: Some(folder.into()), config: None };
+        let code = Missing { name: "VS Code", cli: "code".into(), jetbrains: None, plugins: None, folder: None, config: None };
         let added = vec![
             Added::Extension { editor: "VS Code".into(), cli: "/usr/bin/code".into(), id: EXTENSION.into() },
             Added::Folder { editor: "Android Studio".into(), path: folder.join("WakaTime") },
