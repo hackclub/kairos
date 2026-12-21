@@ -991,13 +991,12 @@ fn started_line(autostart: Autostart, desktop: bool, user: Option<&str>) -> Stri
     match autostart {
         Autostart::Login => "Kairos is running now and will start by itself when you log in.".into(),
         Autostart::Systemd { linger: true } => {
-            "Kairos is running now and stays running in the background after you disconnect.".into()
+            "Kairos is running now and keeps running after you disconnect.".into()
         }
         Autostart::Systemd { linger: false } => {
             let who = user.filter(|u| !u.is_empty()).unwrap_or("$USER");
             format!(
-                "Kairos is running now and starts whenever you sign in. \
-                 To keep it running after you disconnect, run: sudo loginctl enable-linger {who}"
+                "Kairos is running now. To keep it running after you disconnect, run: sudo loginctl enable-linger {who}"
             )
         }
         Autostart::DesktopEntry => "Kairos is running now. Run kairos start after a reboot.".into(),
@@ -1028,11 +1027,7 @@ fn tracking_note(seen: Option<(&str, &str)>, here: &Here, site: &str) -> Closing
     } else if here.gnome && !found(focus) {
         Closing::Nothing
     } else if !here.desktop {
-        Closing::Note(
-            "This device has no desktop, so Kairos reads AI agent logs and git activity here, not windows or input. \
-             Sign in with the same Hack Club account on the device you connect from."
-                .into(),
-        )
+        Closing::Note("This device has no desktop, so Kairos only reads AI agent and git activity here.".into())
     } else if !found(focus) {
         Closing::Note("Kairos can't see which app you're using on this desktop yet.".into())
     } else {
@@ -1314,7 +1309,7 @@ mod tests {
         );
         assert_eq!(tracking(none, false, true, true), super::Closing::Nothing);
         let headless = note(tracking(none, false, false, false));
-        assert!(headless.contains("AI agent logs") && headless.contains("not windows or input") && headless.contains("Hack Club"), "{headless}");
+        assert!(headless.contains("no desktop") && headless.contains("AI agent and git activity"), "{headless}");
         assert!(note(tracking(None, false, false, true)).contains("still starting"));
         assert!(note(tracking(none, false, false, true)).contains("can't see which app"));
         // WSL wins over a desktop the session variables point at, and GNOME only matters when the focus is what is missing.

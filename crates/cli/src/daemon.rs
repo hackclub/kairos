@@ -136,8 +136,7 @@ fn status_lines(s: &Live) -> Vec<String> {
         if let Some(until) = s.paused_until {
             lines.push(format!("paused   until {}", clock(until)));
         }
-        lines.push("watching agent logs and git only (no desktop session)".into());
-        lines.push("         windows and input are tracked on the device you connect from".into());
+        lines.push("watching agent logs and git only (no desktop)".into());
     } else {
         lines.push(format!("today    {} of focus time", focus_time(s.today_secs)));
         if let Some(until) = s.paused_until {
@@ -252,8 +251,7 @@ mod tests {
             lines,
             vec![
                 "kairosd  running 0.5.6",
-                "watching agent logs and git only (no desktop session)",
-                "         windows and input are tracked on the device you connect from",
+                "watching agent logs and git only (no desktop)",
             ]
         );
 
