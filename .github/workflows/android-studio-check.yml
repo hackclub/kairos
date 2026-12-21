@@ -207,3 +207,45 @@ jobs:
           grep -q "Added Hackatime's plugin to Android Studio" <<<"$out"
           ls "$HOME/.local/share/Google/$dd"
           ls "$HOME/.local/share/Google/$dd" | grep -qi wakatime
+
+  linux-snap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build --locked -p kairos-agent -p kairos-cli
+      - name: snap names kairos looks for exist
+        run: |
+          set -euo pipefail
+          for s in intellij-idea-ultimate intellij-idea-community pycharm-professional pycharm-community webstorm goland rustrover rubymine phpstorm clion datagrip rider android-studio; do
+            snap info "$s" | grep -E '^(name|publisher|commands):' -A3 | head -6
+          done
+      - name: WebStorm and Android Studio snaps get the plugin
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq xvfb >/dev/null
+          Xvfb :99 -screen 0 1600x1000x24 &
+          export DISPLAY=:99
+          sudo snap install webstorm --classic
+          sudo snap install android-studio --classic
+          ls -la /snap/bin
+          ls /snap/webstorm/current /snap/android-studio/current
+          ws=$(find /snap/webstorm/current/ -maxdepth 2 -name product-info.json | head -1)
+          as=$(find /snap/android-studio/current/ -maxdepth 2 -name product-info.json | head -1)
+          echo "$ws $as"
+          wsd=$(jq -r .dataDirectoryName "$ws")
+          asd=$(jq -r .dataDirectoryName "$as")
+          mkdir -p "$HOME/.config/JetBrains/$wsd" "$HOME/.config/Google/$asd"
+          out=$(target/debug/kairos install --no-login 2>&1) || true
+          echo "$out"
+          grep -q "Added Hackatime's plugin to WebStorm" <<<"$out"
+          grep -q "Added Hackatime's plugin to Android Studio" <<<"$out"
+          ls "$HOME/.local/share/JetBrains/$wsd" | grep -qi wakatime
+          ls "$HOME/.local/share/Google/$asd" | grep -qi wakatime
+          out=$(target/debug/kairos uninstall 2>&1) || true
+          echo "$out"
+          ! ls "$HOME/.local/share/JetBrains/$wsd" | grep -qi wakatime
