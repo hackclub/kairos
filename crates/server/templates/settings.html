@@ -245,7 +245,7 @@ api_key = {{ k }}</pre>
   <section id="godot-addon">
     <h2>Godot addon</h2>
     <div class="card px">
-      <p class="muted">When you open a Godot 4 project, Kairos adds the Godot Super-Wakatime addon so your Hackatime hours work for Hack Club programs. Projects where you added a WakaTime plugin yourself are never touched.</p>
+      <p class="muted">Kairos adds the Godot Super-Wakatime addon to Godot 4 projects you open, so Hackatime gets your Godot time too. Projects that already have a WakaTime plugin stay as they are.</p>
       {% if godot_addon_on %}
         <form class="inline" method="post" action="/settings/godot-addon">
           <input type="hidden" name="csrf" value="{{ base.csrf }}">

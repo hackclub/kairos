@@ -729,7 +729,7 @@ async fn without_a_server_key_the_feature_is_off() {
     project(&app, me.uid, "sam/game").await;
     span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
     let page = b.get("/settings").await;
-    assert!(!page.body.contains("Hackatime"), "{}", page.body);
+    assert!(!page.body.contains(r#"id="hackatime""#), "{}", page.body);
     let name = username(&app, me.uid).await;
     assert!(!b.get(&format!("/@{name}/p/sam/game")).await.body.contains("Hackatime"));
     assert_eq!(b.get("/settings/hackatime/connect").await.status, StatusCode::NOT_FOUND);
