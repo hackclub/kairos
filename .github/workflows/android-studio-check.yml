@@ -35,7 +35,11 @@ jobs:
           # Opened once before Kairos comes: its config folder exists. No first-run wizard or trust question later.
           $cfg = Join-Path $env:APPDATA "Google\$dd"
           New-Item -ItemType Directory -Force -Path $cfg | Out-Null
-          Set-Content -Path "$cfg\studio64.exe.vmoptions" -Value "-Ddisable.android.first.run=true`n-Didea.trust.all.projects=true"
+          Set-Content -Path "$cfg\studio64.exe.vmoptions" -Value "-Ddisable.android.first.run=true`n-Didea.trust.all.projects=true`n-Djb.consents.confirmation.enabled=false"
+          # The usage statistics question was answered on that first start.
+          New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.android", "$env:APPDATA\Google\consentOptions" | Out-Null
+          Set-Content -NoNewline -Path "$env:USERPROFILE\.android\analytics.settings" -Value ('{"userId":"' + [guid]::NewGuid() + '","hasOptedIn":false,"debugDisablePublishing":true,"lastOptinPromptVersion":"9999.9999"}')
+          Set-Content -NoNewline -Path "$env:APPDATA\Google\consentOptions\accepted" -Value "rsch.send.usage.stat:1.1:0:$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
           "AS_CFG=$cfg" | Out-File -Append $env:GITHUB_ENV
       - name: kairos install adds the plugin, Android Studio is an editor, heartbeats arrive
         timeout-minutes: 15
@@ -94,6 +98,10 @@ jobs:
             $as = Start-Process -FilePath $studio -ArgumentList "`"$repo`"" -PassThru
             $focus = Wait-Kairos 'Android Studio in front as an editor' { $_.kind -eq 'focus' -and $_.class -eq 'editor' } 240
             Start-Sleep -Seconds 20
+            Shot 'notice'
+            # Android Studio asks once about a plugin added from outside it; Accept is the focused button.
+            Key 0x0D
+            Start-Sleep -Seconds 40
             Shot 'opened'
             Start-Process -FilePath $studio -ArgumentList "`"$repo\Notes.kt`""
             Start-Sleep -Seconds 15
