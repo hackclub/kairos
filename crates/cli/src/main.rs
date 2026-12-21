@@ -210,8 +210,7 @@ fn run() -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Some("add-plugins") => {
-            editors::backfill();
-            return Ok(ExitCode::SUCCESS);
+            return Ok(if editors::backfill() { ExitCode::SUCCESS } else { ExitCode::from(kairos_core::update::ADD_PLUGINS_LATER) });
         }
         Some("uninstall-entry") => {
             install::refresh_entry(env!("CARGO_PKG_VERSION"))?;

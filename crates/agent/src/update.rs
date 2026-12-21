@@ -14,22 +14,28 @@ const EVERY: Duration = Duration::from_secs(20 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 /// Long enough after a login or an update that a JetBrains IDE starting without a window doesn't compete with it.
 const PLUGINS_AFTER: Duration = Duration::from_secs(10 * 60);
+const PLUGINS_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// Exit status that tells systemd (`RestartForceExitStatus=75`) or launchd (`SuccessfulExit: false`)
 /// to start the freshly installed binary.
 pub const RESTART: i32 = 75;
 
 /// Runs `kairos add-plugins`, which adds Hackatime's plugin to editors an earlier Kairos didn't know and then remembers
-/// it's done, so later starts only read that note. What it says goes to kairosd.log through the file: on Windows an
-/// editor it starts holds a pipe open as long as it runs.
+/// it's done, so later starts only read that note. An IDE that was open gets another go every hour. What it says goes to
+/// kairosd.log through the file: on Windows an editor it starts holds a pipe open as long as it runs.
 pub fn add_plugins_later(dir: PathBuf) {
     let (Some(install_dir), Some(target)) = (update::running_installed(), update::current_target()) else { return };
     let _ = thread::Builder::new().name("plugins".into()).spawn(move || {
         thread::sleep(PLUGINS_AFTER);
         let names = update::binaries(target);
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("kairosd.log"));
-        let mut cmd = Command::new(install_dir.join(&names[0]));
-        quiet(cmd.arg("add-plugins")).stdout(log.map(Stdio::from).unwrap_or_else(|_| Stdio::null()));
-        let _ = cmd.status();
+        loop {
+            let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("kairosd.log"));
+            let mut cmd = Command::new(install_dir.join(&names[0]));
+            quiet(cmd.arg("add-plugins")).stdout(log.map(Stdio::from).unwrap_or_else(|_| Stdio::null()));
+            if !cmd.status().is_ok_and(|s| s.code() == Some(i32::from(update::ADD_PLUGINS_LATER))) {
+                return;
+            }
+            thread::sleep(PLUGINS_AGAIN);
+        }
     });
 }
 
