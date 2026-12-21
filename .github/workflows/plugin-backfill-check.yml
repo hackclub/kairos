@@ -103,8 +103,12 @@ jobs:
             Start-Sleep -Seconds 90
             Shot 'open-before'
             $t = Get-Date
-            Kairos 'backfill-open' 'add-plugins' | Out-Null
-            Write-Host "took $([int]((Get-Date) - $t).TotalSeconds) s, mark: $(Get-Content $mark -Raw -ErrorAction SilentlyContinue), plugin: $((Plugin).Name)"
+            $o = Kairos 'backfill-open' 'add-plugins'
+            $code = $LASTEXITCODE
+            Write-Host "took $([int]((Get-Date) - $t).TotalSeconds) s, exit $code, mark: $(Get-Content $mark -Raw -ErrorAction SilentlyContinue), plugin: $((Plugin).Name)"
+            Check ($code -eq 75) 'an open IDE asks kairosd to run it again later'
+            Check ((Get-Content $mark -Raw).Trim() -eq '0') 'an open IDE uses no try'
+            Check ($o -notmatch 'Android Studio') 'and says nothing about it'
             Shot 'open-after'
             Start-Sleep -Seconds 20
             Shot 'open-later'
