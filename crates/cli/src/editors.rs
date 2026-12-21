@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ const JETBRAINS_WAIT: Duration = Duration::from_secs(30);
 /// An editor's command line prints its extensions in a second or two.
 const LIST_WAIT: Duration = Duration::from_secs(20);
 const CHANGE_WAIT: Duration = Duration::from_secs(120);
+/// A JetBrains launcher starts the whole IDE without a window to download the plugin, slow on an old laptop.
+const INSTALL_PLUGINS_WAIT: Duration = Duration::from_secs(300);
 
 struct Code {
     name: &'static str,
@@ -49,25 +51,26 @@ struct JetBrains {
     /// The folder its config folders are in (`%APPDATA%\JetBrains`), and the one in Program Files its installer uses.
     vendor: &'static str,
     program_files: &'static str,
-    /// The folder its Linux download unpacks to, which people put in home or /usr/local, also the name of its snap.
+    /// The folder its Linux download unpacks to, which people put in home or /usr/local.
     unpacks_to: Option<&'static str>,
+    snaps: &'static [&'static str],
 }
 
-const fn jb(name: &'static str, codes: &'static [&'static str], cli: &'static str) -> JetBrains {
-    JetBrains { name, codes, cli, vendor: "JetBrains", program_files: "JetBrains", unpacks_to: None }
+const fn jb(name: &'static str, codes: &'static [&'static str], cli: &'static str, snaps: &'static [&'static str]) -> JetBrains {
+    JetBrains { name, codes, cli, vendor: "JetBrains", program_files: "JetBrains", unpacks_to: None, snaps }
 }
 
 const JETBRAINS: [JetBrains; 11] = [
-    jb("IntelliJ IDEA", &["IntelliJIdea", "IdeaIC"], "idea"),
-    jb("PyCharm", &["PyCharm", "PyCharmCE"], "pycharm"),
-    jb("WebStorm", &["WebStorm"], "webstorm"),
-    jb("GoLand", &["GoLand"], "goland"),
-    jb("RustRover", &["RustRover"], "rustrover"),
-    jb("RubyMine", &["RubyMine"], "rubymine"),
-    jb("PhpStorm", &["PhpStorm"], "phpstorm"),
-    jb("CLion", &["CLion"], "clion"),
-    jb("DataGrip", &["DataGrip"], "datagrip"),
-    jb("Rider", &["Rider"], "rider"),
+    jb("IntelliJ IDEA", &["IntelliJIdea", "IdeaIC"], "idea", &["intellij-idea-ultimate", "intellij-idea-community"]),
+    jb("PyCharm", &["PyCharm", "PyCharmCE"], "pycharm", &["pycharm-professional", "pycharm-community"]),
+    jb("WebStorm", &["WebStorm"], "webstorm", &["webstorm"]),
+    jb("GoLand", &["GoLand"], "goland", &["goland"]),
+    jb("RustRover", &["RustRover"], "rustrover", &["rustrover"]),
+    jb("RubyMine", &["RubyMine"], "rubymine", &["rubymine"]),
+    jb("PhpStorm", &["PhpStorm"], "phpstorm", &["phpstorm"]),
+    jb("CLion", &["CLion"], "clion", &["clion"]),
+    jb("DataGrip", &["DataGrip"], "datagrip", &["datagrip"]),
+    jb("Rider", &["Rider"], "rider", &["rider"]),
     // Google's build of IntelliJ, laid out like JetBrains' own (developer.android.com/studio/troubleshoot).
     JetBrains {
         name: "Android Studio",
@@ -76,6 +79,7 @@ const JETBRAINS: [JetBrains; 11] = [
         vendor: "Google",
         program_files: "Android",
         unpacks_to: Some("android-studio"),
+        snaps: &["android-studio"],
     },
 ];
 
@@ -268,7 +272,7 @@ fn add_extension(editor: &str, cli: &Path) -> Result<Added> {
 fn add_jetbrains(ide: &JetBrains, cli: &Path, plugins: Option<&Path>, home: &Path) -> Result<Added> {
     let watched = || plugins.map_or_else(|| jetbrains_dirs(ide, home), |p| vec![p.to_path_buf()]);
     let before: Vec<PathBuf> = watched().iter().flat_map(|d| wakatime_plugins(d)).collect();
-    let ran = run(cli, &["installPlugins", JETBRAINS_PLUGIN]);
+    let ran = run(cli, &["installPlugins", JETBRAINS_PLUGIN], INSTALL_PLUGINS_WAIT);
     let deadline = Instant::now() + if ran { JETBRAINS_WAIT } else { Duration::ZERO };
     let mut waiting = false;
     let new = loop {
@@ -381,8 +385,7 @@ fn jetbrains_installs(ide: &JetBrains, home: &Path) -> Vec<(PathBuf, Option<Stri
 fn installs_of(ide: &JetBrains, launchers: impl IntoIterator<Item = PathBuf>, scripts: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
     let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
     for cli in launchers.into_iter().filter(|p| p.is_file()) {
-        let real = fs::canonicalize(&cli).unwrap_or_else(|_| cli.clone());
-        let Some(dir) = data_directory(&real).filter(|d| is_code_of(ide, d)) else { continue };
+        let Some(dir) = product_roots(&cli).iter().find_map(|r| data_directory(r)).filter(|d| is_code_of(ide, d)) else { continue };
         if !out.iter().any(|(_, d)| d.as_deref() == Some(dir.as_str())) {
             out.push((cli, Some(dir)));
         }
@@ -393,10 +396,21 @@ fn installs_of(ide: &JetBrains, launchers: impl IntoIterator<Item = PathBuf>, sc
     out
 }
 
+/// Where the IDE a launcher starts is installed. A snap's command is a link to snap itself, and the IDE is in the snap's
+/// own folder, or in a folder named like the snap inside it (Android Studio's).
+fn product_roots(launcher: &Path) -> Vec<PathBuf> {
+    if launcher.parent() == Some(Path::new("/snap/bin")) {
+        let Some(name) = launcher.file_name() else { return Vec::new() };
+        let current = Path::new("/snap").join(name).join("current");
+        return vec![current.join(name), current];
+    }
+    let real = fs::canonicalize(launcher).unwrap_or_else(|_| launcher.to_path_buf());
+    real.parent().and_then(Path::parent).map(Path::to_path_buf).into_iter().collect()
+}
+
 /// The settings folder an install uses (`AndroidStudio2026.2`), from the product-info.json every IntelliJ-based IDE has
-/// beside its launcher. Another program with the launcher's name (WordPress's Studio.app, its `studio` command) has none.
-fn data_directory(launcher: &Path) -> Option<String> {
-    let root = launcher.parent()?.parent()?;
+/// in its root. Another program with the launcher's name (WordPress's Studio.app, its `studio` command) has none.
+fn data_directory(root: &Path) -> Option<String> {
     let file = if cfg!(target_os = "macos") { root.join("Resources/product-info.json") } else { root.join("product-info.json") };
     let info: serde_json::Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
     info.get("dataDirectoryName")?.as_str().map(str::to_string)
@@ -424,9 +438,12 @@ fn jetbrains_fallbacks(ide: &JetBrains, home: &Path) -> (Vec<PathBuf>, Vec<PathB
     let mut folders: Vec<PathBuf> = parents.iter().filter_map(|p| fs::read_dir(p).ok()).flatten().flatten().map(|e| e.path()).collect();
     folders.sort_by(|a, b| b.cmp(a));
     if let Some(f) = ide.unpacks_to.filter(|_| cfg!(target_os = "linux")) {
-        folders.extend([home.join(f), Path::new("/usr/local").join(f), Path::new("/snap").join(f).join("current")]);
+        folders.extend([home.join(f), Path::new("/usr/local").join(f)]);
     }
-    let launchers = folders.iter().flat_map(|f| inside.iter().map(move |i| f.join(i))).collect();
+    let mut launchers: Vec<PathBuf> = folders.iter().flat_map(|f| inside.iter().map(move |i| f.join(i))).collect();
+    if cfg!(target_os = "linux") {
+        launchers.extend(ide.snaps.iter().map(|s| Path::new("/snap/bin").join(s)));
+    }
     (launchers, vec![script])
 }
 
@@ -450,8 +467,28 @@ fn command(cli: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn run(cli: &Path, args: &[&str]) -> bool {
-    command(cli, args).status().is_ok_and(|s| s.success())
+fn run(cli: &Path, args: &[&str], wait: Duration) -> bool {
+    command(cli, args).spawn().ok().and_then(|mut child| finish(&mut child, wait)).is_some_and(|s| s.success())
+}
+
+/// How the program ended, or None when it was still going at the end of `wait` and was stopped.
+fn finish(child: &mut Child, wait: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + wait;
+    let mut pause_ms = 10u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(pause_ms));
+                pause_ms = (pause_ms * 2).min(50);
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// What an editor's command line printed, when it ended well within `wait`. A program with an editor's name can be
@@ -466,22 +503,7 @@ fn code(cli: &Path, args: &[&str], wait: Duration) -> Option<String> {
         let _ = out.read_to_end(&mut bytes);
         let _ = tx.send(bytes);
     });
-    let deadline = Instant::now() + wait;
-    let mut pause_ms = 10u64;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(pause_ms));
-                pause_ms = (pause_ms * 2).min(50);
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
+    let status = finish(&mut child, wait)?;
     let bytes = rx.recv_timeout(Duration::from_secs(2)).ok().filter(|_| status.success())?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -635,7 +657,7 @@ mod tests {
         let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
         let (launchers, _) = jetbrains_fallbacks(studio, home);
         assert!(launchers.contains(&PathBuf::from("/usr/local/android-studio/bin/studio.sh")));
-        assert!(launchers.contains(&PathBuf::from("/snap/android-studio/current/bin/studio.sh")));
+        assert!(launchers.contains(&PathBuf::from("/snap/bin/android-studio")));
         fs::create_dir_all(home.join("android-studio/bin")).unwrap();
         fs::write(home.join("android-studio/bin/studio.sh"), "").unwrap();
         let (launchers, _) = jetbrains_fallbacks(studio, home);
@@ -678,6 +700,29 @@ mod tests {
         fs::create_dir_all(script.parent().unwrap()).unwrap();
         fs::write(&script, "").unwrap();
         assert_eq!(installs_of(studio, [wordpress], vec![script.clone()]), vec![(script, None)], "only Toolbox's script is left");
+    }
+
+    #[test]
+    fn a_snap_command_leads_to_the_ide_in_the_snap() {
+        let studio = vec![PathBuf::from("/snap/android-studio/current/android-studio"), PathBuf::from("/snap/android-studio/current")];
+        assert_eq!(product_roots(Path::new("/snap/bin/android-studio")), studio);
+        assert_eq!(product_roots(Path::new("/snap/bin/webstorm"))[1], PathBuf::from("/snap/webstorm/current"));
+        let t = Temp::new("roots");
+        let launcher = t.0.join("WebStorm/bin/webstorm.sh");
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, "").unwrap();
+        assert_eq!(product_roots(&launcher), vec![fs::canonicalize(t.0.join("WebStorm")).unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_never_ends_is_stopped() {
+        let t = Temp::new("hang");
+        let cli = t.0.join("idea");
+        script(&cli, "sleep 30");
+        let start = Instant::now();
+        assert!(!run(&cli, &["installPlugins", JETBRAINS_PLUGIN], Duration::from_secs(1)));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
