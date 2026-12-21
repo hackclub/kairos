@@ -87,6 +87,7 @@ struct SettingsPage {
     tokens: tokens::Settings,
     token_data: bool,
     labels_on: bool,
+    godot_addon_on: bool,
     frames: Option<frames::Settings>,
     frames_max: usize,
     frames_storage: bool,
@@ -104,6 +105,8 @@ const NOTICES: &[(&str, &str)] = &[
     ("tokens_deleted", "Token stats are off, and the ones Kairos had are deleted."),
     ("labels_on", "Prompt labels are on. Your devices start labeling new prompts within a few minutes."),
     ("labels_off", "Prompt labels are off."),
+    ("godot_addon_on", "Godot addon is on. Kairos adds it the next time you open a Godot 4 project."),
+    ("godot_addon_off", "Godot addon is off. Your devices remove it from projects Kairos added it to within a few minutes."),
     ("frames_on", "Frames are on. Your Linux and Windows devices start keeping them within a few minutes."),
     ("frames_saved", "Apps saved."),
     ("frames_off", "Frames are off. Pictures already kept stay on your devices, and ones you shared stay shared."),
@@ -190,6 +193,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
     let token_settings = tokens::settings(&c, s.user.id).await?;
     let token_data = tokens::any(&c, s.user.id, None).await?;
     let labels_on = labels::on(&c, s.user.id).await?;
+    let godot_addon_on = labels::godot_addon_on(&c, s.user.id).await?;
     let frames = if flags::enabled_for(&st.pool, Flag::Frames, &s.user).await? { Some(frames::settings(&c, s.user.id).await?) } else { None };
     let page = SettingsPage {
         base: Base::new(st, ctx, "Settings · Kairos"),
@@ -207,6 +211,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
         tokens: token_settings,
         token_data,
         labels_on,
+        godot_addon_on,
         frames,
         frames_max: frames::MAX_APPS,
         frames_storage: st.r2.is_some(),
@@ -317,6 +322,19 @@ pub async fn labels(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<L
     let on = f.on == "1";
     st.pool.get().await?.execute("UPDATE users SET labels_on = $2 WHERE id = $1", &[&s.user.id, &on]).await?;
     Ok(Redirect::to(&format!("/settings?done={}#labels", if on { "labels_on" } else { "labels_off" })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct GodotAddonForm {
+    csrf: String,
+    on: String,
+}
+
+pub async fn godot_addon(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<GodotAddonForm>) -> Res<Response> {
+    s.check_csrf(&f.csrf)?;
+    let on = f.on == "1";
+    st.pool.get().await?.execute("UPDATE users SET godot_addon_on = $2 WHERE id = $1", &[&s.user.id, &on]).await?;
+    Ok(Redirect::to(&format!("/settings?done={}#godot-addon", if on { "godot_addon_on" } else { "godot_addon_off" })).into_response())
 }
 
 #[derive(Deserialize)]

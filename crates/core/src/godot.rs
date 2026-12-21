@@ -15,6 +15,7 @@ pub const COMMIT: &str = "9d198976fdcbcd3a953ab5931b7c656b49af50b5";
 
 const RECORD: &str = "godot-plugins.json";
 const LOCK: &str = "godot-plugins.lock";
+const OFF_FILE: &str = "godot-addon-off";
 const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
 const FILES: [(&str, &str); 8] = [
@@ -79,6 +80,24 @@ pub fn ready(data: &Path) -> bool {
         && expected_wakatime_cli().is_some_and(|p| p.is_file())
 }
 
+pub fn off_file(data: &Path) -> PathBuf {
+    data.join(OFF_FILE)
+}
+
+pub fn enabled(data: &Path) -> bool {
+    !off_file(data).exists()
+}
+
+pub fn set_enabled(data: &Path, on: bool) {
+    let flag = off_file(data);
+    if on {
+        let _ = fs::remove_file(flag);
+    } else if !flag.exists() {
+        let _ = fs::create_dir_all(data);
+        let _ = fs::write(&flag, "");
+    }
+}
+
 pub fn load(data: &Path) -> Vec<Added> {
     fs::read_to_string(data.join(RECORD)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -108,6 +127,9 @@ pub fn ensure_addon(data: &Path, project_dir: &Path) -> Result<Outcome> {
         return Ok(Outcome::Skipped);
     }
     let _lock = lock(data)?;
+    if !enabled(data) {
+        return Ok(Outcome::Skipped);
+    }
     let mut records = load(data);
     if records.iter().any(|r| same_path(&r.project, &project)) {
         return Ok(Outcome::AlreadyRecorded);
@@ -866,5 +888,26 @@ line 3\"
             expected_wakatime_cli_in(home, "windows-amd64"),
             home.join(".wakatime").join("wakatime-cli-windows-amd64.exe")
         );
+    }
+
+    #[test]
+    fn setting_defaults_on_and_off_stops_new_projects() {
+        let t = Temp::new("setting");
+        let data = t.0.join("data");
+        let proj = t.0.join("game");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("project.godot"), BASE_PROJECT).unwrap();
+
+        assert!(enabled(&data), "defaults to on");
+        set_enabled(&data, false);
+        assert!(!enabled(&data));
+        assert_eq!(ensure_addon(&data, &proj).unwrap(), Outcome::Skipped);
+        assert!(!proj.join("addons").exists());
+        assert_eq!(fs::read_to_string(proj.join("project.godot")).unwrap(), BASE_PROJECT);
+
+        set_enabled(&data, true);
+        assert!(enabled(&data));
+        assert_eq!(ensure_addon(&data, &proj).unwrap(), Outcome::Added);
+        assert!(proj.join("addons").join(ADDON_DIR).is_dir());
     }
 }

@@ -9,6 +9,7 @@ mod exclusions;
 mod focus;
 mod frames;
 mod git;
+mod godot;
 mod http;
 #[cfg(unix)]
 mod ingest;
@@ -166,14 +167,15 @@ fn run(replace: Option<u32>) -> Result<()> {
     machine::spawn(tx.clone());
     exclusions::report(excluded.clone(), tx.clone());
     tokens::spawn(dir.clone(), excluded.clone());
-    labels::spawn(dir.clone());
+    let godot = godot::spawn(dir.clone());
+    labels::spawn(dir.clone(), godot.clone());
     frames::spawn(dir.clone(), status.clone(), tx.clone());
     update::spawn(dir.clone(), status.clone());
     let relay = Arc::new(relay::spawn(dir.clone()));
     wakatime::keep(dir.clone(), bound.clone());
     shadow::spawn(shadow.clone(), dir.clone(), bound.clone(), tx.clone());
     let (ftx, frx) = mpsc::channel();
-    focus::spawn(frx, tx.clone(), wtx, browser.clone(), excluded.clone(), dir.clone());
+    focus::spawn(frx, tx.clone(), wtx, browser.clone(), excluded.clone(), godot);
     let backends = platform::spawn(Sinks { foreground: ftx, events: tx.clone() });
     let upstream_of = dir.clone();
     let waka = api::Wakatime { shadow, sessions, bound, upstream: Box::new(move || kairos_core::wakatime::upstream(&upstream_of)) };

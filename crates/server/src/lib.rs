@@ -151,6 +151,7 @@ pub fn router(st: St) -> Router {
         .route("/settings/delete", post(web::settings::delete))
         .route("/settings/tokens", post(web::settings::tokens))
         .route("/settings/labels", post(web::settings::labels))
+        .route("/settings/godot-addon", post(web::settings::godot_addon))
         .route("/settings/frames", post(web::settings::frames))
         .route("/admin", get(web::admin::page))
         .route("/admin/role", post(web::admin::role))

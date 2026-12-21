@@ -17,6 +17,7 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 
 use crate::diag::diag;
+use crate::godot;
 use crate::http::{self, Fresh};
 use crate::now;
 
@@ -94,39 +95,47 @@ fn store(dir: &Path, on: bool) {
     let _ = fs::remove_file(dir.join(ROWS_FILE));
 }
 
-fn answer(req: RequestBuilder) -> Result<bool, Fail> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Flags {
+    labels: bool,
+    godot_addon: bool,
+}
+
+fn answer(req: RequestBuilder) -> Result<Flags, Fail> {
     let res = req.send().map_err(|e| if e.is_connect() || e.is_timeout() { Fail::Down(e.to_string()) } else { Fail::Retry(e.to_string()) })?;
     match res.status() {
         StatusCode::OK => {
             let v: Value = res.json().map_err(|e| Fail::Retry(format!("unreadable answer: {e}")))?;
-            v["on"].as_bool().ok_or_else(|| Fail::Retry("the answer has no \"on\"".into()))
+            let labels = v["on"].as_bool().ok_or_else(|| Fail::Retry("the answer has no \"on\"".into()))?;
+            let godot_addon = v["godot_addon_on"].as_bool().unwrap_or(true);
+            Ok(Flags { labels, godot_addon })
         }
         StatusCode::UNAUTHORIZED => Err(Fail::Rejected),
         s => Err(Fail::Retry(format!("server answered {s}"))),
     }
 }
 
-/// Sends the flags of the prompts not sent yet, or just asks when there are none. The answer says whether labels are on.
-fn sync(dir: &Path, acct: &Account, client: &Client, now: f64) -> Result<bool, Fail> {
+/// Sends the flags of the prompts not sent yet, or just asks when there are none. The answer says whether labels and the Godot addon are on.
+fn sync(dir: &Path, acct: &Account, client: &Client, now: f64) -> Result<Flags, Fail> {
     let url = format!("{}/api/v1/labels", acct.server.trim_end_matches('/'));
     let rows: Vec<Row> = read_rows(dir).into_iter().filter(|r| !r.sent).collect();
     if rows.is_empty() {
         return answer(client.get(&url).bearer_auth(&acct.token));
     }
-    let mut on = true;
+    let mut flags = Flags { labels: true, godot_addon: true };
     for batch in rows.chunks(BATCH) {
         let out: Vec<Value> = batch
             .iter()
             .map(|r| json!({ "hash": r.hash, "ts": r.ts, "harness": r.harness, "project": r.project, "v": r.labels.v, "go": r.labels.go, "question": r.labels.question }))
             .collect();
         let body = json!({ "labels": out }).to_string();
-        on = answer(client.post(&url).bearer_auth(&acct.token).header("Content-Type", "application/json").body(body))?;
+        flags = answer(client.post(&url).bearer_auth(&acct.token).header("Content-Type", "application/json").body(body))?;
         rewrite(dir, &batch.iter().map(|r| r.hash.clone()).collect(), now);
-        if !on {
+        if !flags.labels {
             break;
         }
     }
-    Ok(on)
+    Ok(flags)
 }
 
 /// Picks up whether labels were on when kairosd last ran, before any prompt is read.
@@ -134,7 +143,7 @@ pub fn init(dir: &Path) {
     labels::load_on(dir);
 }
 
-pub fn spawn(dir: PathBuf) {
+pub fn spawn(dir: PathBuf, godot: godot::Handle) {
     thread::spawn(move || {
         let mut client = match Fresh::new(http::client) {
             Ok(c) => c,
@@ -154,7 +163,7 @@ pub fn spawn(dir: PathBuf) {
             if halted.as_ref() == Some(&acct) {
                 continue;
             }
-            if !round(&dir, &acct, &mut client, &mut told) {
+            if !round(&dir, &acct, &mut client, &mut told, &godot) {
                 halted = Some(acct);
             }
         }
@@ -162,14 +171,15 @@ pub fn spawn(dir: PathBuf) {
 }
 
 /// One sync. False when the server rejected the token: it isn't tried again until the account changes.
-fn round(dir: &Path, acct: &Account, client: &mut Fresh, told: &mut Option<String>) -> bool {
+fn round(dir: &Path, acct: &Account, client: &mut Fresh, told: &mut Option<String>, godot: &godot::Handle) -> bool {
     let result = sync(dir, acct, client.get(), now());
     if matches!(result, Err(Fail::Down(_))) {
         client.mark();
     }
     match result {
-        Ok(on) => {
-            set(dir, on);
+        Ok(flags) => {
+            set(dir, flags.labels);
+            godot.set_enabled(flags.godot_addon);
             *told = None;
         }
         Err(Fail::Retry(e) | Fail::Down(e)) => {
@@ -231,10 +241,10 @@ mod tests {
     }
 
     fn stub(on: bool, bodies: Arc<Mutex<Vec<String>>>) -> String {
-        stub_with(200, on, bodies)
+        stub_reply(200, format!("{{\"on\":{on}}}"), bodies)
     }
 
-    fn stub_with(status: u16, on: bool, bodies: Arc<Mutex<Vec<String>>>) -> String {
+    fn stub_reply(status: u16, reply: String, bodies: Arc<Mutex<Vec<String>>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         thread::spawn(move || {
@@ -254,7 +264,6 @@ mod tests {
                 let mut body = vec![0; len];
                 let _ = r.read_exact(&mut body);
                 bodies.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
-                let reply = format!("{{\"on\":{on}}}");
                 let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
             }
         });
@@ -275,8 +284,8 @@ mod tests {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let client = Client::new();
         let on = acct(stub(true, bodies.clone()));
-        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(true)));
-        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(true)));
+        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(Flags { labels: true, godot_addon: true })));
+        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(Flags { labels: true, godot_addon: true })));
         let sent = bodies.lock().unwrap().clone();
         assert_eq!(sent.len(), 2);
         let first: Value = serde_json::from_str(&sent[0]).unwrap();
@@ -287,7 +296,7 @@ mod tests {
         assert!(read_rows(&dir).iter().all(|r| r.sent));
 
         let off = acct(stub(false, Arc::new(Mutex::new(Vec::new()))));
-        assert!(matches!(sync(&dir, &off, &client, 200.0), Ok(false)));
+        assert!(matches!(sync(&dir, &off, &client, 200.0), Ok(Flags { labels: false, godot_addon: true })));
         store(&dir, false);
         assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
     }
@@ -298,9 +307,36 @@ mod tests {
         let mut log = Log::open(&dir).unwrap();
         store(&dir, true);
         log.append(prompt(100.0, "continue")).unwrap();
-        let removed = acct(stub_with(401, false, Arc::new(Mutex::new(Vec::new()))));
-        assert!(!round(&dir, &removed, &mut Fresh::new(|| Client::builder().build()).unwrap(), &mut None));
+        let removed = acct(stub_reply(401, "{\"on\":false}".into(), Arc::new(Mutex::new(Vec::new()))));
+        let godot = godot::spawn(dir.clone());
+        assert!(!round(&dir, &removed, &mut Fresh::new(|| Client::builder().build()).unwrap(), &mut None, &godot));
+        godot.flush();
         assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
+        assert!(kairos_core::godot::enabled(&dir), "rejected token does not force godot addon off");
+    }
+
+    #[test]
+    fn poll_applies_godot_addon_flag() {
+        let dir = tmp("godot-poll");
+        let proj = dir.join("game");
+        fs::create_dir_all(&proj).unwrap();
+        let cfg = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\n";
+        fs::write(proj.join("project.godot"), cfg).unwrap();
+        assert_eq!(kairos_core::godot::ensure_addon(&dir, &proj).unwrap(), kairos_core::godot::Outcome::Added);
+
+        let godot = godot::spawn(dir.clone());
+        let mut client = Fresh::new(|| Client::builder().build()).unwrap();
+        let off = acct(stub_reply(200, "{\"on\":false,\"godot_addon_on\":false}".into(), Arc::new(Mutex::new(Vec::new()))));
+        assert!(round(&dir, &off, &mut client, &mut None, &godot));
+        godot.flush();
+        assert!(!kairos_core::godot::enabled(&dir));
+        assert!(!proj.join("addons").exists());
+        assert_eq!(fs::read_to_string(proj.join("project.godot")).unwrap(), cfg);
+
+        let on = acct(stub_reply(200, "{\"on\":false,\"godot_addon_on\":true}".into(), Arc::new(Mutex::new(Vec::new()))));
+        assert!(round(&dir, &on, &mut client, &mut None, &godot));
+        godot.flush();
+        assert!(kairos_core::godot::enabled(&dir));
     }
 
     #[test]

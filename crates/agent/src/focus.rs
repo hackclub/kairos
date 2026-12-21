@@ -1,17 +1,15 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kairos_core::event::{App, Class, Event, Kind, Testing};
 
 use crate::browser::BrowserState;
 use crate::classify::{agent_app, runs_children};
-use crate::diag::diag;
 use crate::exclusions::Excluded;
 use crate::frames::{self, Place, Target};
+use crate::godot;
 use crate::platform::{self, Foreground};
 use crate::watch::Watch;
 use crate::{now, Msg};
@@ -20,61 +18,15 @@ const RECHECK: Duration = Duration::from_secs(15);
 // An agent or a dev server started in the terminal or editor in front changes its class without changing the window,
 // and a desktop agent can switch projects in the same window.
 const RECHECK_HOST: Duration = Duration::from_secs(3);
-const GODOT_READY_RETRY: Duration = Duration::from_secs(30);
 
-struct GodotAuto {
-    data: PathBuf,
-    handled: HashSet<PathBuf>,
-    not_ready_at: Option<Instant>,
+pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>, godot: godot::Handle) {
+    thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded, godot));
 }
 
-impl GodotAuto {
-    fn new(data: PathBuf) -> Self {
-        Self { data, handled: HashSet::new(), not_ready_at: None }
-    }
-
-    fn check(&mut self, dir: &Path) {
-        if self.handled.contains(dir) {
-            return;
-        }
-        if self.not_ready_at.is_some_and(|at| at.elapsed() < GODOT_READY_RETRY) {
-            return;
-        }
-        if !kairos_core::godot::ready(&self.data) {
-            self.not_ready_at = Some(Instant::now());
-            return;
-        }
-        self.not_ready_at = None;
-        match kairos_core::godot::ensure_addon(&self.data, dir) {
-            Ok(kairos_core::godot::Outcome::Added) => {
-                diag!("kairosd: added Godot Super-Wakatime to {} (starts next time Godot opens it)", dir.display());
-                self.handled.insert(dir.to_path_buf());
-            }
-            Ok(kairos_core::godot::Outcome::AlreadyThere | kairos_core::godot::Outcome::AlreadyRecorded) => {
-                self.handled.insert(dir.to_path_buf());
-            }
-            Ok(kairos_core::godot::Outcome::Unparseable) => {
-                diag!("kairosd: skipped {} (project.godot is not a Godot 4 config Kairos can edit safely)", dir.display());
-                self.handled.insert(dir.to_path_buf());
-            }
-            Ok(kairos_core::godot::Outcome::Skipped) => {}
-            Err(e) => {
-                diag!("kairosd: could not add Godot Super-Wakatime to {}: {e:#}", dir.display());
-                self.handled.insert(dir.to_path_buf());
-            }
-        }
-    }
-}
-
-pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>, data: PathBuf) {
-    thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded, data));
-}
-
-fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded, data: PathBuf) {
+fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded, godot: godot::Handle) {
     let mut current: Option<Foreground> = None;
     let mut last: Option<(Class, Option<String>, Option<App>, Option<Testing>)> = None;
     let mut recheck = RECHECK;
-    let mut godot = GodotAuto::new(data);
     loop {
         match reports.recv_timeout(recheck) {
             Ok(report) => {
@@ -105,7 +57,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     }
                 }
                 if let Some(dir) = &c.godot_project {
-                    godot.check(dir);
+                    godot.saw(dir.clone());
                 }
                 if let Some(p) = &c.project {
                     frames::note_root(&p.root, &p.id);
