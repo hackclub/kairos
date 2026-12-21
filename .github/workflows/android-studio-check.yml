@@ -37,39 +37,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $cfg | Out-Null
           Set-Content -Path "$cfg\studio64.exe.vmoptions" -Value "-Ddisable.android.first.run=true`n-Didea.trust.all.projects=true"
           "AS_CFG=$cfg" | Out-File -Append $env:GITHUB_ENV
-      - name: what installPlugins does on Windows
-        timeout-minutes: 10
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          function Shot([string]$name) {
-            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\shots" | Out-Null
-            $bmp.Save("$env:RUNNER_TEMP\shots\$name.png")
-          }
-          $studio = 'C:\Program Files\Android\Android Studio\bin\studio64.exe'
-          $p = Start-Process -FilePath $studio -ArgumentList 'installPlugins', 'com.wakatime.intellij.plugin' -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\ip-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\ip-err.txt"
-          $start = Get-Date
-          foreach ($i in 1..12) {
-            Start-Sleep -Seconds 20
-            Shot "installplugins-$i"
-            $left = @(Get-ChildItem "$env:AS_CFG\plugins" -ErrorAction SilentlyContinue).Name -join ', '
-            Write-Host ("{0:N0}s exited={1} plugins=[{2}]" -f ((Get-Date) - $start).TotalSeconds, $p.HasExited, $left)
-            if ($p.HasExited) { Write-Host "exit code $($p.ExitCode)"; break }
-          }
-          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'studio|java|fsnotifier|elevator' } | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name) $($_.CommandLine)".Substring(0, [Math]::Min(300, "$($_.ProcessId) $($_.ParentProcessId) $($_.Name) $($_.CommandLine)".Length)) }
-          Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);'
-          $sb = New-Object System.Text.StringBuilder 512; [W.U]::GetWindowText([W.U]::GetForegroundWindow(), $sb, 512) | Out-Null; Write-Host "front window: $sb"
-          Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "window: $($_.ProcessName) '$($_.MainWindowTitle)'" }
-          Write-Host '--- stdout'; Get-Content "$env:RUNNER_TEMP\ip-out.txt" -Tail 40 -ErrorAction SilentlyContinue
-          Write-Host '--- stderr'; Get-Content "$env:RUNNER_TEMP\ip-err.txt" -Tail 40 -ErrorAction SilentlyContinue
-          Write-Host '--- idea.log'
-          Get-ChildItem "$env:LOCALAPPDATA\Google" -Recurse -Filter idea.log -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName; Get-Content $_.FullName -Tail 80 }
-          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Get-Process studio64 -ErrorAction SilentlyContinue | Stop-Process -Force }
-          Start-Sleep -Seconds 3
-          Get-ChildItem "$env:AS_CFG\plugins" -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'wakatime' } | Remove-Item -Recurse -Force
       - name: kairos install adds the plugin, Android Studio is an editor, heartbeats arrive
         timeout-minutes: 15
         shell: pwsh
@@ -112,7 +79,9 @@ jobs:
           git -C $repo add -A
           git -C $repo commit -q -m first
 
-          $out = & target\debug\kairos.exe install --no-login 2>&1 | Out-String
+          # Through a file: kairosd, started by install, inherits a captured pipe and PowerShell would wait for it forever.
+          cmd /c "target\debug\kairos.exe install --no-login > `"$env:RUNNER_TEMP\install.txt`" 2>&1"
+          $out = Get-Content "$env:RUNNER_TEMP\install.txt" -Raw
           Write-Host $out
           if ($out -notmatch "Added Hackatime's plugin to Android Studio") { throw 'install did not add the plugin to Android Studio' }
           $plugin = @(Get-ChildItem "$env:AS_CFG\plugins" | Where-Object { $_.Name -match 'wakatime' })
