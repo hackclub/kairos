@@ -19,16 +19,17 @@ const PLUGINS_AFTER: Duration = Duration::from_secs(10 * 60);
 pub const RESTART: i32 = 75;
 
 /// Runs `kairos add-plugins`, which adds Hackatime's plugin to editors an earlier Kairos didn't know and then remembers
-/// it's done, so later starts only read that note.
-pub fn add_plugins_later() {
+/// it's done, so later starts only read that note. What it says goes to kairosd.log through the file: on Windows an
+/// editor it starts holds a pipe open as long as it runs.
+pub fn add_plugins_later(dir: PathBuf) {
     let (Some(install_dir), Some(target)) = (update::running_installed(), update::current_target()) else { return };
     let _ = thread::Builder::new().name("plugins".into()).spawn(move || {
         thread::sleep(PLUGINS_AFTER);
         let names = update::binaries(target);
-        let Ok(out) = quiet(Command::new(install_dir.join(&names[0])).arg("add-plugins")).stdout(Stdio::piped()).output() else { return };
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            diag!("kairosd: {line}");
-        }
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("kairosd.log"));
+        let mut cmd = Command::new(install_dir.join(&names[0]));
+        quiet(cmd.arg("add-plugins")).stdout(log.map(Stdio::from).unwrap_or_else(|_| Stdio::null()));
+        let _ = cmd.status();
     });
 }
 
