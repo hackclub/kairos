@@ -292,7 +292,7 @@ fn program(dir: &Path, fits: fn(&str) -> bool) -> Option<PathBuf> {
 }
 
 impl App {
-    fn install(&self, want: &str, tools: &Path) -> Result<(PathBuf, String)> {
+    fn install(&self, want: &str, tools: &Path, work: Option<&Path>) -> Result<(PathBuf, String)> {
         let (version, url) = match self.source {
             Source::GitHub(repo, asset) => {
                 let version = if want == "latest" { newest_release(repo, None)? } else { want.to_string() };
@@ -305,10 +305,12 @@ impl App {
             Source::Claude => claude_desktop(want)?,
             Source::VsCode => vs_code(want)?,
         };
-        let dir = tools.join(format!("{}-{version}", self.id));
+        let pkg = if self.id.starts_with("t3code") { "t3code" } else { self.id };
+        let dir = tools.join(format!("{pkg}-{version}"));
         if let Some(exe) = program(&dir, self.exe) {
             return Ok((exe, version));
         }
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         let file = dir.join(url.rsplit('/').next().unwrap_or_default().replace("%20", "-"));
         output(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&file).arg(&url)).with_context(|| url.clone())?;
@@ -322,7 +324,7 @@ impl App {
                 let at = output(Command::new("powershell").args(["-NoProfile", "-Command", &add]))?;
                 let look = "$p = Get-AppxPackage -Name OpenAI.Codex; $p.PackageFamilyName; (Get-AppxPackageManifest $p).OuterXml";
                 if let Ok(manifest) = output(Command::new("powershell").args(["-NoProfile", "-Command", look])) {
-                    let _ = fs::write(tools.parent().unwrap_or(tools).join("codex-manifest.txt"), manifest);
+                    let _ = fs::write(work.unwrap_or(tools).join("codex-manifest.txt"), manifest);
                 }
                 fs::remove_file(&file)?;
                 let exe = PathBuf::from(at.trim()).join("app").join("ChatGPT.exe");
@@ -548,7 +550,7 @@ impl Editor {
     /// The newest VS Code, before kairosd starts: downloading and unpacking it in the lab's terminal would show there.
     pub fn install(tools: &Path) -> Result<PathBuf> {
         let want = std::env::var("VSCODE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "latest".into());
-        let (exe, version) = find("vscode").context("the lab has no VS Code")?.install(&want, tools)?;
+        let (exe, version) = find("vscode").context("the lab has no VS Code")?.install(&want, tools, None)?;
         eprintln!("lab: in VS Code {version}");
         Ok(exe)
     }
@@ -969,7 +971,16 @@ fn screenshot(to: &Path) {
 /// The Codex app's first run: what kind of work and a setup to skip. `--open-project` lists the project, and a new chat
 /// starts in it from its button there. Each screen it shows and what the lab clicked there are kept in the run folder.
 fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<()> {
-    sleep(Duration::from_secs(30));
+    let ways = ["Go to ChatGPT", "Skip", "Continue", "Continue without administrator access"];
+    let ready = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < ready {
+        let ax = page.ax()?;
+        if ax.iter().any(|(r, n, _)| r == "textbox" || n == "Finishing Windows setup" || n == "Engineering" || ways.contains(&n.as_str())) {
+            break;
+        }
+        sleep(Duration::from_millis(500));
+    }
+    sleep(Duration::from_secs(2));
     let mut log = String::new();
     for step in 0..10 {
         // Run as its package, it first makes its Windows sandbox, which takes minutes.
@@ -1579,8 +1590,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         println!("SKIP {}: no Linux build", app.id);
         return Ok(true);
     }
-    let tools = std::path::absolute(&args.work)?.join("tools");
-    let (exe, version) = app.install(&args.version, &tools)?;
+    let work = std::path::absolute(&args.work)?;
+    let tools = crate::tools_dir(&work)?;
+    let (exe, version) = app.install(&args.version, &tools, Some(&work))?;
     let h = harness::find(app.harness)?;
     // People who use the app have the harness too, and the app asks it whether it is signed in.
     let (cli, _) = if matches!(app.source, Source::VsCode | Source::AntigravityApp) { (exe.clone(), String::new()) } else { h.install("latest", &tools)? };
@@ -1771,13 +1783,14 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             _ => Ok(()),
         }),
     };
+    let done_at = crate::now();
     // Readers look every 3 s and saves are batched for 2 s.
     sleep(Duration::from_secs(8));
     if drove.is_ok() && args.window {
         // Still reading the last reply until kairosd writes down the minute.
-        let (from, until) = (crate::now(), Instant::now() + Duration::from_secs(65));
-        while Instant::now() < until && !crate::events(&p.kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > from)) {
-            sleep(Duration::from_secs(1));
+        let until = Instant::now() + Duration::from_secs(65);
+        while Instant::now() < until && !crate::events(&p.kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > done_at)) {
+            sleep(Duration::from_millis(250));
         }
     }
     if drove.is_err() {

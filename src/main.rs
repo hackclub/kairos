@@ -946,6 +946,13 @@ fn wsl_read_file(w: &Wsl, rel: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn tools_dir(root: &Path) -> Result<PathBuf> {
+    match std::env::var_os("LAB_TOOLS").filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(std::path::absolute(dir)?),
+        None => Ok(root.join("tools")),
+    }
+}
+
 fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, String)> {
     let distro = wsl_distro()?;
     let version = if args.version == "latest" || args.version.ends_with(".x") { h.newest(&args.version)? } else { args.version.clone() };
@@ -957,7 +964,7 @@ fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, Strin
     let linux_project = format!("{linux_home}/kairos-lab/{}-{version}-{stamp}/proj", h.id);
     let win_home = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_home.replace('/', r"\")));
     let win_project = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_project.replace('/', r"\")));
-    let tools_dir = root.join("tools").join(format!("{}-linux-{version}", h.id));
+    let tools_dir = tools_dir(root)?.join(format!("{}-linux-{version}", h.id));
     fs::create_dir_all(&tools_dir)?;
     let archive = tools_dir.join("codex-package.tar.gz");
     let url = format!("https://github.com/openai/codex/releases/download/rust-v{version}/codex-package-x86_64-unknown-linux-musl.tar.gz");
@@ -1150,12 +1157,13 @@ fn run() -> Result<bool> {
         }
     }
     let root = std::path::absolute(&args.work)?;
+    let tools = tools_dir(&root)?;
     let (wsl, bin, version, p) = if in_wsl {
         let (w, p, version) = wsl_setup(h, &args, &root)?;
         let bin = PathBuf::from(&w.linux_bin);
         (Some(w), bin, version, p)
     } else {
-        let (bin, version) = h.install(&args.version, &root.join("tools"))?;
+        let (bin, version) = h.install(&args.version, &tools)?;
         let p = place(&args, h.id, &version, h.state)?;
         (None, bin, version, p)
     };
@@ -1188,7 +1196,7 @@ fn run() -> Result<bool> {
     let url = format!("http://127.0.0.1:{}", model.port);
     eprintln!("lab: {} {version}, scenario {}, run folder {}", h.id, scenario.name, run.display());
 
-    let code = if in_editor { Some(app::Editor::install(&root.join("tools"))?) } else { None };
+    let code = if in_editor { Some(app::Editor::install(&tools)?) } else { None };
     let person = Person::new(args.window)?;
     let daemon_home = if in_wsl {
         std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| run.join("win-home"))
@@ -1285,13 +1293,14 @@ fn run() -> Result<bool> {
         Ok(())
     };
     let drove = drive(h, &mut term, &model, &scenario, &person, Stage { restart: &mut restart, reopen: &mut reopen });
+    let done_at = now();
     // Readers look every 3 s and saves are batched for 2 s.
     sleep(Duration::from_secs(8));
     if drove.is_ok() && args.window {
         // Still reading the last reply until kairosd writes down the minute, which it does once a minute.
-        let (from, until) = (now(), Instant::now() + Duration::from_secs(65));
-        while Instant::now() < until && !events(kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > from)) {
-            sleep(Duration::from_secs(1));
+        let until = Instant::now() + Duration::from_secs(65);
+        while Instant::now() < until && !events(kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > done_at)) {
+            sleep(Duration::from_millis(250));
         }
     }
     person.busy(false);

@@ -556,6 +556,7 @@ impl Harness {
         if bin.exists() {
             return Ok((bin, version));
         }
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         match self.source {
             Source::Npm(package) => {
