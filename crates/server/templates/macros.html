@@ -24,10 +24,10 @@
   </div>
 {% endmacro %}
 
-{% macro week(bars, agents, pickable) %}
-  <div class="wk{% if pickable %} pickable{% endif %}" id="wk">
+{% macro week(bars, agents, pickable, picked) %}
+  <div class="wk{% if pickable %} pickable{% endif %}{% if !picked.is_empty() %} dim{% endif %}" id="wk">
     {% for b in bars %}
-      <div class="wk-day{% if b.today %} now{% endif %}" title="{{ b.title }}"{% if pickable %} data-day="{{ b.day }}"{% endif %}>
+      <div class="wk-day{% if b.today %} now{% endif %}{% if b.day == picked %} on{% endif %}" title="{{ b.title }}"{% if pickable %} data-day="{{ b.day }}"{% endif %}>
         <span class="cols"><i class="f" style="height:{{ b.focus }}%"></i>
           {%- if agents %}<i class="a" style="height:{{ b.agent }}%"></i>{% endif -%}
         </span><span class="l">{{ b.label }}</span>

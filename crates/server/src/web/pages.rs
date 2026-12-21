@@ -385,6 +385,7 @@ struct Me {
     name: String,
     snap: Snapshot,
     snap_json: String,
+    dial_prev: bool,
     all: String,
     timezone: String,
     timezone_set: bool,
@@ -447,11 +448,14 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
             }
         })
         .collect();
+    let dial_iso = dial_day.unwrap_or(today).to_string();
+    let dial_prev = summary.picker.as_ref().is_some_and(|p| dial_iso > p.start);
     render(&Me {
         base: Base::new(&st, &ctx, &format!("{} · Kairos", u.username)),
         name: u.display_name.clone().unwrap_or_else(|| u.username.clone()),
         snap,
         snap_json,
+        dial_prev,
         all: short(all),
         timezone: u.timezone.clone(),
         timezone_set,

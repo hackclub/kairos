@@ -26,12 +26,55 @@
     const svg = document.getElementById('dial');
     const timeEl = document.getElementById('dial-b');
     const captionEl = document.getElementById('dial-s');
+    const agentLine = document.getElementById('agentline');
+    const prevBtn = document.getElementById('dial-prev');
+    const nextBtn = document.getElementById('dial-next');
     let minuteKinds;
     let clockOffset;
     let hovering = false;
 
     function isPast() {
       return !!snapshot.day;
+    }
+
+    function currentDialIso() {
+      const d = document.getElementById('dates');
+      return isPast() ? snapshot.day.date : (d ? d.dataset.today : '');
+    }
+
+    function renderAgentLine() {
+      if (!agentLine) return;
+      const b = document.createElement('b');
+      if (isPast()) {
+        b.textContent = snapshot.day.agent;
+        agentLine.replaceChildren('Your agents ran ', b, ' that day');
+      } else {
+        b.dataset.live = 'agent';
+        b.textContent = snapshot.agent;
+        agentLine.replaceChildren('Your agents ran ', b, ' today');
+      }
+    }
+
+    function syncWeek() {
+      const wk = document.getElementById('wk');
+      if (!wk) return;
+      const picked = isPast() ? snapshot.day.date : '';
+      wk.classList.toggle('dim', !!picked);
+      wk.querySelectorAll('.wk-day').forEach((day) => {
+        day.classList.toggle('on', !!picked && day.dataset.day === picked);
+      });
+    }
+
+    function syncArrows() {
+      const d = document.getElementById('dates');
+      if (!d || !prevBtn || !nextBtn) return;
+      const iso = currentDialIso();
+      const noPrev = iso <= d.dataset.start;
+      const noNext = iso >= d.dataset.today;
+      if (noPrev && document.activeElement === prevBtn && !noNext) nextBtn.focus();
+      if (noNext && document.activeElement === nextBtn && !noPrev) prevBtn.focus();
+      prevBtn.disabled = noPrev;
+      nextBtn.disabled = noNext;
     }
 
     function centerText() {
@@ -173,6 +216,7 @@
         const agent = day.querySelector('.a');
         if (agent) agent.style.height = `${bar.agent}%`;
       });
+      syncWeek();
     }
 
     function updateStats(next) {
@@ -190,6 +234,9 @@
         timeEl.textContent = centerText();
         captionEl.textContent = centerCaption();
       }
+      renderAgentLine();
+      syncWeek();
+      syncArrows();
       draw();
     }
 
@@ -204,8 +251,17 @@
 
     load(snapshot);
     draw();
+    syncArrows();
 
     box.addEventListener('pointermove', (e) => {
+      if (e.target.closest('.dial-step')) {
+        if (hovering) {
+          hovering = false;
+          timeEl.textContent = centerText();
+          captionEl.textContent = centerCaption();
+        }
+        return;
+      }
       const rect = box.getBoundingClientRect();
       let angle = Math.atan2(e.clientX - rect.left - rect.width / 2, -(e.clientY - rect.top - rect.height / 2));
       if (angle < 0) angle += Math.PI * 2;
@@ -239,10 +295,10 @@
       addEventListener('pagehide', () => source.close());
     }
 
-    return renderDial;
+    return { render: renderDial, iso: currentDialIso };
   }
 
-  function datePicker(onSnap) {
+  function datePicker(dial) {
     const $ = (id) => document.getElementById(id);
     const parse = (s) => {
       const [y, m, d] = s.split('-').map(Number);
@@ -250,6 +306,10 @@
     };
     const pad = (n) => String(n).padStart(2, '0');
     const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const shiftIso = (s, delta) => {
+      const [y, m, d] = s.split('-').map(Number);
+      return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+    };
     let mode = 'day';
     let anchor = null;
     let hover = null;
@@ -257,6 +317,7 @@
     let secs = {};
     let max = 0;
     let seq = 0;
+    let pendingDay = null;
 
     function human(s) {
       const m = Math.round(s / 60);
@@ -272,7 +333,8 @@
     }
 
     // Swaps in the same page for the new dates, so the dial and scroll position stay put.
-    async function go(url) {
+    async function go(url, keepPending) {
+      if (!keepPending) pendingDay = null;
       const n = ++seq;
       ['boxes', 'tokboxes'].forEach((id) => $(id) && $(id).classList.add('loading'));
       try {
@@ -280,6 +342,7 @@
         if (!res.ok) throw new Error(String(res.status));
         const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
         if (n !== seq) return;
+        pendingDay = null;
         const parts = ['days', 'dates', 'boxes', 'tokdays', 'tokboxes'].map((id) => [$(id), doc.getElementById(id)]);
         if (parts.slice(0, 3).some(([, fresh]) => !fresh)) throw new Error('not the same page');
         if (parts.slice(3).some(([old, fresh]) => !old !== !fresh)) throw new Error('the token stats changed');
@@ -287,9 +350,9 @@
         parts.forEach(([old, fresh]) => old && old.replaceWith(fresh));
         if (refocus) $('pick').focus();
         const freshSnap = doc.getElementById('snap');
-        if (onSnap && freshSnap) {
+        if (dial && freshSnap) {
           try {
-            onSnap(JSON.parse(freshSnap.textContent));
+            dial.render(JSON.parse(freshSnap.textContent));
           } catch {
             // Leave the current dial as it was.
           }
@@ -298,6 +361,18 @@
       } catch {
         location.href = url;
       }
+    }
+
+    function step(delta) {
+      const d = $('dates');
+      if (!d || !dial) return;
+      const base = pendingDay || dial.iso();
+      let next = shiftIso(base, delta);
+      if (next < d.dataset.start) next = d.dataset.start;
+      if (next > d.dataset.today) next = d.dataset.today;
+      if (next === base) return;
+      pendingDay = next;
+      go(`${d.dataset.path}?from=${next}&to=${next}`, true);
     }
 
     function pick(a, b) {
@@ -372,6 +447,11 @@
       const t = e.target;
       const path = e.composedPath();
       if (!path.includes($('cal')) && !path.includes($('pick'))) closeCal();
+      const stepBtn = t.closest('#dial-prev, #dial-next');
+      if (stepBtn) {
+        if (!stepBtn.disabled) step(stepBtn.id === 'dial-prev' ? -1 : 1);
+        return;
+      }
       if (t.closest('#pick')) {
         if ($('cal').hidden) openCal();
         else closeCal();
@@ -428,14 +508,21 @@
       if (e.key === 'Escape' && !$('cal').hidden) {
         closeCal();
         $('pick').focus();
+      } else if (
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+        e.target.closest && e.target.closest('.dial-step')
+      ) {
+        e.preventDefault();
+        step(e.key === 'ArrowLeft' ? -1 : 1);
       }
     });
   }
 
   const box = document.getElementById('dialbox');
   const snapEl = document.getElementById('snap');
-  const onSnap = box && snapEl ? dashboard(box, snapEl) : null;
-  if (document.getElementById('dates')) datePicker(onSnap);
+  const dial = box && snapEl ? dashboard(box, snapEl) : null;
+  if (document.getElementById('dates')) datePicker(dial);
 
   document.querySelectorAll('.heat').forEach((heat) => {
     heat.scrollLeft = heat.scrollWidth;

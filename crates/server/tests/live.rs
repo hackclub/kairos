@@ -5,6 +5,7 @@ use std::time::Duration;
 use axum::http::{header, StatusCode};
 use chrono::Days;
 use common::{day_seconds, upload, user_id, Chain, Events, TestApp};
+use kairos_core::event::Kind;
 use kairos_server::api::stats::user_by_name;
 use kairos_server::credit::{day_start, local_day};
 use kairos_server::live::{self, day_label};
@@ -130,27 +131,40 @@ async fn a_picked_past_day_shows_only_that_days_spans_in_the_users_zone() {
     chain.editing("ada/site", d0 + 12.0 * 3600.0, d0 + 12.5 * 3600.0);
     chain.editing("ada/site", d0 + 23.5 * 3600.0, y0 + 0.5 * 3600.0);
     chain.editing("ada/secret", y0 + 10.0 * 3600.0, y0 + 11.0 * 3600.0);
+    chain.prompt(y0 + 14.0 * 3600.0, Some("ada/site"), "claude-code");
+    chain.push_from(y0 + 14.0 * 3600.0 + 5.0, Some("ada/site"), "claude-code", Kind::AgentStart { session: "s1".into() });
+    chain.reply(y0 + 14.0 * 3600.0 + 1200.0, Some("ada/site"), "claude-code");
     assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
     app.exec("UPDATE projects SET hidden = true WHERE id = 'ada/secret'").await;
 
     let uid = user_id(&app, "ada").await;
     let y_iso = yesterday.to_string();
     let d_iso = two_ago.to_string();
-    let y_total: f64 = day_seconds(&app, uid).await.iter().filter(|r| r.0 == y_iso && r.2 != "agent").map(|r| r.3).sum();
+    let rows = day_seconds(&app, uid).await;
+    let y_total: f64 = rows.iter().filter(|r| r.0 == y_iso && r.2 != "agent").map(|r| r.3).sum();
+    let y_agent: f64 = rows.iter().filter(|r| r.0 == y_iso && r.2 == "agent").map(|r| r.3).sum();
     assert!(y_total > 3600.0, "{y_total}");
+    assert!(y_agent > 600.0, "{y_agent}");
 
     let page = ada.get(&format!("/me?from={y_iso}&to={y_iso}")).await;
     assert_eq!(page.status, StatusCode::OK);
     let snap = snap_of(&page.body);
     let label = day_label(yesterday, today);
     let total = short(y_total);
+    let agent = short(y_agent);
     assert_eq!(snap["day_start"].as_f64().unwrap(), y0);
     assert_eq!(snap["day"]["date"], y_iso);
     assert_eq!(snap["day"]["label"], label);
     assert_eq!(snap["day"]["total"], total);
+    assert_eq!(snap["day"]["agent"], agent);
     assert!(page.body.contains(&format!("id=\"dial-b\">{total}</b>")), "{}", page.body);
     assert!(page.body.contains(&format!("id=\"dial-s\">{label}</span>")), "{}", page.body);
+    assert!(page.body.contains(&format!("Your agents ran <b>{agent}</b> that day")), "{}", page.body);
     assert!(!page.body.contains("focus time today"));
+    assert!(page.body.contains("class=\"wk pickable dim\" id=\"wk\""), "{}", page.body);
+    assert!(page.body.contains(&format!("wk-day on\"")) && page.body.contains(&format!("data-day=\"{y_iso}\"")), "{}", page.body);
+    assert!(page.body.contains("id=\"dial-prev\" aria-label=\"Previous day\">"), "{}", page.body);
+    assert!(page.body.contains("id=\"dial-next\" aria-label=\"Next day\">"), "{}", page.body);
 
     let spans = snap["spans"].as_array().unwrap();
     assert!(!spans.is_empty());
@@ -173,6 +187,9 @@ async fn a_picked_past_day_shows_only_that_days_spans_in_the_users_zone() {
     let two_spans = snap_of(&two_page.body)["spans"].as_array().unwrap().clone();
     assert!(two_spans.iter().all(|s| s[0].as_f64().unwrap() >= 0.0 && s[1].as_f64().unwrap() <= 24.0), "{two_spans:?}");
     assert!(two_spans.iter().any(|s| s[1].as_f64().unwrap() > 23.95), "midnight-crossing span ends at 24: {two_spans:?}");
+    assert!(two_page.body.contains("id=\"dial-prev\" aria-label=\"Previous day\" disabled>"), "{}", two_page.body);
+    assert!(two_page.body.contains("id=\"dial-next\" aria-label=\"Next day\">"), "{}", two_page.body);
+    assert!(two_page.body.contains("Your agents ran <b>0m</b> that day"), "{}", two_page.body);
 
     let mut visitor = app.browser();
     let profile = visitor.get("/@ada").await;
@@ -185,6 +202,10 @@ async fn a_picked_past_day_shows_only_that_days_spans_in_the_users_zone() {
     assert_eq!(future_page.status, StatusCode::OK);
     assert!(snap_of(&future_page.body).get("day").is_none());
     assert!(future_page.body.contains("focus time today"));
+    assert!(future_page.body.contains("id=\"dial-prev\" aria-label=\"Previous day\">"), "{}", future_page.body);
+    assert!(future_page.body.contains("id=\"dial-next\" aria-label=\"Next day\" disabled>"), "{}", future_page.body);
+    assert!(future_page.body.contains("class=\"wk pickable\" id=\"wk\""), "{}", future_page.body);
+    assert!(future_page.body.contains("Your agents ran <b data-live=\"agent\">"), "{}", future_page.body);
 
     let garbage_page = ada.get("/me?from=nope&to=also-nope").await;
     assert_eq!(garbage_page.status, StatusCode::OK);
@@ -193,6 +214,7 @@ async fn a_picked_past_day_shows_only_that_days_spans_in_the_users_zone() {
     let range_page = ada.get(&format!("/me?from={y_iso}&to={today}")).await;
     assert_eq!(range_page.status, StatusCode::OK);
     assert!(snap_of(&range_page.body).get("day").is_none());
+    assert!(range_page.body.contains("class=\"wk pickable\" id=\"wk\""), "{}", range_page.body);
 
     let user = user_by_name(&app.st, "ada").await.unwrap().unwrap();
     let direct_future = live::snapshot(&app.st, &user, Some(future)).await.unwrap();

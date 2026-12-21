@@ -684,7 +684,7 @@ p code {
   cursor: crosshair;
 }
 
-.dial svg {
+.dial > svg {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -705,7 +705,7 @@ p code {
   justify-content: center;
   text-align: center;
   pointer-events: none;
-  padding: 0 28%;
+  padding: 0 21%;
 }
 
 .dial .mid b {
@@ -714,10 +714,52 @@ p code {
   font-variant-numeric: tabular-nums;
 }
 
+.dial-cap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 8px;
+  max-width: 100%;
+}
+
 .dial .mid span {
   font-size: 14px;
+  line-height: 1.2;
   color: #dcd9f7;
-  margin-top: 8px;
+  white-space: nowrap;
+}
+
+.dial-step {
+  pointer-events: auto;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 0;
+  color: #6f66a0;
+  cursor: pointer;
+}
+
+.dial-step svg {
+  width: 6px;
+  height: 10px;
+  display: block;
+  fill: currentColor;
+}
+
+.dial-step:hover,
+.dial-step:focus-visible {
+  color: #fff;
+}
+
+.dial-step:disabled {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .solo {
@@ -962,6 +1004,10 @@ p code {
     max-width: 320px;
   }
 
+  .dial .mid span {
+    font-size: 13px;
+  }
+
   .rows li {
     grid-template-columns: minmax(0,1fr) auto;
   }
@@ -1110,6 +1156,14 @@ p code {
 
 .wk.pickable .wk-day {
   cursor: pointer;
+}
+
+.wk.dim .wk-day {
+  opacity: .28;
+}
+
+.wk.dim .wk-day.on {
+  opacity: 1;
 }
 
 .wk .cols {

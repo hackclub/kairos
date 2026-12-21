@@ -40,6 +40,7 @@ pub struct DayView {
     pub date: String,
     pub label: String,
     pub total: String,
+    pub agent: String,
 }
 
 #[derive(Serialize)]
@@ -140,14 +141,16 @@ pub async fn snapshot(st: &St, u: &User, day: Option<NaiveDate>) -> Res<Snapshot
     let day_view = match picked {
         None => None,
         Some(d) => {
-            let secs: f64 = c
+            let row = c
                 .query_one(
-                    "SELECT COALESCE(sum(seconds), 0)::float8 FROM user_days WHERE user_id = $1 AND day = $2 AND class <> 'agent'",
+                    "SELECT COALESCE(sum(seconds) FILTER (WHERE class <> 'agent'), 0)::float8,
+                            COALESCE(sum(seconds) FILTER (WHERE class = 'agent'), 0)::float8
+                     FROM user_days WHERE user_id = $1 AND day = $2",
                     &[&u.id, &d],
                 )
-                .await?
-                .get(0);
-            Some(DayView { date: d.to_string(), label: day_label(d, today), total: short(secs) })
+                .await?;
+            let (secs, agent_secs): (f64, f64) = (row.get(0), row.get(1));
+            Some(DayView { date: d.to_string(), label: day_label(d, today), total: short(secs), agent: short(agent_secs) })
         }
     };
     let (f, a) = days.last().map_or((0.0, 0.0), |d| (d.1, d.2));

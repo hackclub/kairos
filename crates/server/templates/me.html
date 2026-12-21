@@ -11,9 +11,16 @@
     <div class="dialbox">
       <div class="dial" id="dialbox" role="img" aria-label="{% if let Some(d) = snap.day %}{{ d.label }} as a pixel clock. Colored cells are focus time, by kind of work.{% else %}Today as a pixel clock. Colored cells are focus time, by kind of work.{% endif %}">
         <svg id="dial" viewBox="0 0 25 25" shape-rendering="crispEdges" aria-hidden="true"></svg>
-        <div class="mid"><b id="dial-b">{% if let Some(d) = snap.day %}{{ d.total }}{% else %}{{ snap.today }}{% endif %}</b><span id="dial-s">{% if let Some(d) = snap.day %}{{ d.label }}{% else %}focus time today{% endif %}</span></div>
+        <div class="mid">
+          <b id="dial-b">{% if let Some(d) = snap.day %}{{ d.total }}{% else %}{{ snap.today }}{% endif %}</b>
+          <div class="dial-cap">
+            <button type="button" class="dial-step" id="dial-prev" aria-label="Previous day"{% if !dial_prev %} disabled{% endif %}><svg viewBox="0 0 3 5" shape-rendering="crispEdges" aria-hidden="true"><rect x="2" y="0" width="1" height="1"/><rect x="1" y="1" width="1" height="1"/><rect x="0" y="2" width="1" height="1"/><rect x="1" y="3" width="1" height="1"/><rect x="2" y="4" width="1" height="1"/></svg></button>
+            <span id="dial-s">{% if let Some(d) = snap.day %}{{ d.label }}{% else %}focus time today{% endif %}</span>
+            <button type="button" class="dial-step" id="dial-next" aria-label="Next day"{% if snap.day.is_none() %} disabled{% endif %}><svg viewBox="0 0 3 5" shape-rendering="crispEdges" aria-hidden="true"><rect x="0" y="0" width="1" height="1"/><rect x="1" y="1" width="1" height="1"/><rect x="2" y="2" width="1" height="1"/><rect x="1" y="3" width="1" height="1"/><rect x="0" y="4" width="1" height="1"/></svg></button>
+          </div>
+        </div>
       </div>
-      <p class="agentline">Your agents ran <b data-live="agent">{{ snap.agent }}</b> today</p>
+      <p class="agentline" id="agentline">{% if let Some(d) = snap.day %}Your agents ran <b>{{ d.agent }}</b> that day{% else %}Your agents ran <b data-live="agent">{{ snap.agent }}</b> today{% endif %}</p>
     </div>
   </div>
 {% endblock %}
@@ -68,7 +75,7 @@
   <section>
     <h2>This week</h2>
     <div class="card px">
-      {% call m::week(snap.bars, true, true) %}{% endcall %}
+      {% if let Some(d) = snap.day %}{% call m::week(snap.bars, true, true, d.date.as_str()) %}{% endcall %}{% else %}{% call m::week(snap.bars, true, true, "") %}{% endcall %}{% endif %}
       <p class="legend"><span><i class="f"></i>Focus time</span><span><i class="a"></i>Agents ran</span></p>
     </div>
   </section>
