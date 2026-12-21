@@ -627,12 +627,14 @@ fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &str) -
     let text = |t: &str| (json!({ "role": "assistant", "content": t }), "stop");
     let planned = if !tools.is_empty() && is_child(state, lane, newest) {
         child_plan(state, lane, &answered)
-    } else if newest.starts_with("<background-result")
-        || newest.starts_with("Subagent report (")
+    } else if newest.starts_with("<background-result") {
+        // OpenCode asks again when the model answers with nothing, so its wake-up gets a short answer of its own.
+        Plan::Say("The helper is done.".to_string())
+    } else if newest.starts_with("Subagent report (")
         || newest.trim() == "Summarize what you just did."
         || (newest.contains(" sender=system ") && newest.contains(" content=Subagent ") && newest.contains(" has gone idle."))
     {
-        // OpenCode, agy and fx hand a subagent's result to the model as one more message once it is done, which would add words
+        // agy and fx hand a subagent's result to the model as one more message once it is done, which would add words
         // to the turn's reply whenever Kairos reads the turn late enough to include it. fx answers that empty reply, after
         // the turn's silent steps, by asking once for a summary.
         Plan::Say(String::new())

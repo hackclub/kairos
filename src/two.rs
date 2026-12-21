@@ -283,16 +283,17 @@ pub fn run(h: &'static Harness, args: &Args) -> Result<bool> {
     let (mine_b, mine_a): (Vec<&Value>, Vec<&Value>) =
         mine.iter().partition(|e| first_seen.get(e["session"].as_str().unwrap_or_default()).is_some_and(|&t| t >= started));
     let saves = |second: bool| -> Vec<&Value> { all.iter().filter(|e| e["kind"] == "file_save" && e["project"] == if second { SECOND } else { "proj" }).collect() };
+    let kairosd = kairosd_version(&args.kairosd)?;
     let mut problems = model.problems();
-    problems.extend(check_session(h, h.writes_version.then_some(version.as_str()), &a, &[], &mine_a, &saves(false), &p.project, "proj")?);
-    let wrong_b = check_session(h, h.writes_version.then_some(version.as_str()), &b, &[], &mine_b, &saves(true), &second, SECOND)?;
+    problems.extend(check_session(h, h.writes_version.then_some(version.as_str()), &kairosd, &a, &[], &mine_a, &saves(false), &p.project, "proj")?);
+    let wrong_b = check_session(h, h.writes_version.then_some(version.as_str()), &kairosd, &b, &[], &mine_b, &saves(true), &second, SECOND)?;
     problems.extend(wrong_b.into_iter().map(|w| format!("second window, {w}")));
     let shown = desk.spans(end);
     problems.extend(front(&all, &shown));
     let (wrong, said) = credit::check_windows(&p.kd, &shown, &person)?;
     problems.extend(wrong);
     let mine: Vec<Value> = mine.into_iter().cloned().collect();
-    let passed = report(h.id, &version, &a, &kairosd_version(&args.kairosd)?, &mine, &problems);
+    let passed = report(h.id, &version, &a, &kairosd, &mine, &problems);
     println!("  {said}");
     Ok(passed)
 }

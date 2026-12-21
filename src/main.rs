@@ -374,14 +374,24 @@ fn front(all: &[Value], harness: &str, class: &str, project: Option<&str>, close
 }
 
 /// `version` is the harness's, when the lab knows which one runs (an app brings its own).
-fn check(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path) -> Result<Vec<String>> {
-    check_with(h, version, scenario, esc, all, project, None)
+fn check(h: &Harness, version: Option<&str>, kairosd: &str, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path) -> Result<Vec<String>> {
+    check_with(h, version, kairosd, scenario, esc, all, project, None)
 }
 
-fn check_with(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Option<f64>], all: &[Value], project: &Path, wsl: Option<&Wsl>) -> Result<Vec<String>> {
+#[allow(clippy::too_many_arguments)]
+fn check_with(
+    h: &Harness,
+    version: Option<&str>,
+    kairosd: &str,
+    scenario: &Scenario,
+    esc: &[Option<f64>],
+    all: &[Value],
+    project: &Path,
+    wsl: Option<&Wsl>,
+) -> Result<Vec<String>> {
     let mine: Vec<&Value> = all.iter().filter(|e| e["harness"] == h.id).collect();
     let saves: Vec<&Value> = all.iter().filter(|e| e["kind"] == "file_save").collect();
-    check_session_with(h, version, scenario, esc, &mine, &saves, project, "proj", wsl)
+    check_session_with(h, version, kairosd, scenario, esc, &mine, &saves, project, "proj", wsl)
 }
 
 /// One session's events (`mine`) against its script, and the file saves in its project, named `name` by Kairos.
@@ -389,6 +399,7 @@ fn check_with(h: &Harness, version: Option<&str>, scenario: &Scenario, esc: &[Op
 fn check_session(
     h: &Harness,
     version: Option<&str>,
+    kairosd: &str,
     scenario: &Scenario,
     esc: &[Option<f64>],
     mine: &[&Value],
@@ -396,13 +407,14 @@ fn check_session(
     project: &Path,
     name: &str,
 ) -> Result<Vec<String>> {
-    check_session_with(h, version, scenario, esc, mine, saves, project, name, None)
+    check_session_with(h, version, kairosd, scenario, esc, mine, saves, project, name, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn check_session_with(
     h: &Harness,
     version: Option<&str>,
+    kairosd: &str,
     scenario: &Scenario,
     esc: &[Option<f64>],
     mine: &[&Value],
@@ -478,9 +490,10 @@ fn check_session_with(
             want.files = paths.len();
         }
         let of = |kind: &str| got.iter().filter(|e| e["kind"] == kind).copied().collect::<Vec<_>>();
-        // Claude Code runs a subagent in the background and holds its report until the turn has ended, so the report
-        // wakes the agent for a turn of its own, with nothing left to do.
-        let woken = usize::from(h.id == "claude-code" && turn.acts.iter().any(|a| matches!(a, Act::Spawn { .. })));
+        // Claude Code and OpenCode run a subagent in the background and hand its report over once the turn has ended, so
+        // the report wakes the agent for a turn of its own, with nothing left to do.
+        let wakes = h.id == "claude-code" || (h.id == "opencode" && knows_wakes(kairosd));
+        let woken = usize::from(wakes && turn.acts.iter().any(|a| matches!(a, Act::Spawn { .. })));
         let prompt = got[0];
         differ(&mut problems, n, "prompt.words", &prompt["words"], json!(want.prompt_words));
         differ(&mut problems, n, "prompt.pasted", &prompt["pasted"], json!(want.pasted));
@@ -706,6 +719,13 @@ const SENT_FROM: &str = "0.1.47";
 /// A candidate is a build of main, which keeps the version of the release before it until the bump.
 fn knows_sent(kairosd: &str) -> bool {
     !older(kairosd, SENT_FROM) || std::env::var("CANDIDATE").is_ok_and(|c| !c.is_empty())
+}
+
+/// The first kairosd that reads OpenCode handing over a background subagent's report as a turn of its own.
+const WAKES_FROM: &str = "0.1.57";
+
+fn knows_wakes(kairosd: &str) -> bool {
+    !older(kairosd, WAKES_FROM) || std::env::var("CANDIDATE").is_ok_and(|c| !c.is_empty())
 }
 
 /// What the events say about the prompts sent while the agent worked: when each arrived, and for OpenCode when it was
@@ -1340,7 +1360,7 @@ fn run() -> Result<bool> {
     let all = events(kd)?;
     let mine: Vec<Value> = all.iter().filter(|e| e["harness"] == h.id).cloned().collect();
     let mut problems = model.problems();
-    problems.extend(check_with(h, h.writes_version.then_some(version.as_str()), &scenario, &done.esc, &all, project, wsl.as_ref())?);
+    problems.extend(check_with(h, h.writes_version.then_some(version.as_str()), &kairosd_version(&args.kairosd)?, &scenario, &done.esc, &all, project, wsl.as_ref())?);
     problems.extend(hashes(kd, &kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {

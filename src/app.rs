@@ -1889,7 +1889,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     if matches!(app.source, Source::AntigravityApp) && mine.iter().any(|e| e["kind"] == "prompt" && e["via"] != "antigravity_app") {
         problems.push("a prompt didn't name the Antigravity app it was typed in".to_string());
     }
-    problems.extend(crate::check(h, None, &scenario, &[], &all, &p.project)?);
+    problems.extend(crate::check(h, None, &crate::kairosd_version(&args.kairosd)?, &scenario, &[], &all, &p.project)?);
     problems.extend(crate::hashes(&p.kd, &crate::kairosd_version(&args.kairosd)?, &mine, &scenario));
     let mut summary = None;
     if args.window {
