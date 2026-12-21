@@ -103,9 +103,11 @@ jobs:
             Key 0x0D
             Start-Sleep -Seconds 40
             Shot 'opened'
-            # The Gemini sign-in box a first start shows: Escape is "Skip for now".
-            Key 0x1B
-            Start-Sleep -Seconds 3
+            # The Gemini sign-in box a first start shows, centered on a 1024x768 runner: click "Skip for now".
+            Add-Type -Namespace Kairos -Name Mouse -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);'
+            [Kairos.Mouse]::SetCursorPos(512, 546) | Out-Null
+            [Kairos.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [Kairos.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Seconds 5
             Shot 'skipped'
             Start-Process -FilePath $studio -ArgumentList "`"$repo\Notes.kt`""
             Start-Sleep -Seconds 15
