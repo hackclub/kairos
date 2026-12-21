@@ -216,6 +216,13 @@ async fn a_picked_past_day_shows_only_that_days_spans_in_the_users_zone() {
     assert!(snap_of(&range_page.body).get("day").is_none());
     assert!(range_page.body.contains("class=\"wk pickable\" id=\"wk\""), "{}", range_page.body);
 
+    let older = today.checked_sub_days(Days::new(14)).unwrap();
+    let older_page = ada.get(&format!("/me?from={older}&to={older}")).await;
+    assert_eq!(older_page.status, StatusCode::OK);
+    assert_eq!(snap_of(&older_page.body)["day"]["date"], older.to_string());
+    assert!(older_page.body.contains("class=\"wk pickable\" id=\"wk\""), "{}", older_page.body);
+    assert!(!older_page.body.contains("wk-day on"), "{}", older_page.body);
+
     let user = user_by_name(&app.st, "ada").await.unwrap().unwrap();
     let direct_future = live::snapshot(&app.st, &user, Some(future)).await.unwrap();
     assert!(direct_future.day.is_none());

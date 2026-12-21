@@ -59,9 +59,11 @@
       const wk = document.getElementById('wk');
       if (!wk) return;
       const picked = isPast() ? snapshot.day.date : '';
-      wk.classList.toggle('dim', !!picked);
-      wk.querySelectorAll('.wk-day').forEach((day) => {
-        day.classList.toggle('on', !!picked && day.dataset.day === picked);
+      const days = wk.querySelectorAll('.wk-day');
+      const hasPicked = !!picked && Array.from(days).some((day) => day.dataset.day === picked);
+      wk.classList.toggle('dim', hasPicked);
+      days.forEach((day) => {
+        day.classList.toggle('on', hasPicked && day.dataset.day === picked);
       });
     }
 

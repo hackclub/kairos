@@ -25,7 +25,7 @@
 {% endmacro %}
 
 {% macro week(bars, agents, pickable, picked) %}
-  <div class="wk{% if pickable %} pickable{% endif %}{% if !picked.is_empty() %} dim{% endif %}" id="wk">
+  <div class="wk{% if pickable %} pickable{% endif %}{% for b in bars %}{% if b.day == picked %} dim{% endif %}{% endfor %}" id="wk">
     {% for b in bars %}
       <div class="wk-day{% if b.today %} now{% endif %}{% if b.day == picked %} on{% endif %}" title="{{ b.title }}"{% if pickable %} data-day="{{ b.day }}"{% endif %}>
         <span class="cols"><i class="f" style="height:{{ b.focus }}%"></i>
