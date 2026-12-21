@@ -280,6 +280,7 @@ struct MsgRow {
     agent: Option<String>,
     text: Option<String>,
     app: bool,
+    wake: bool,
 }
 
 struct PartRow {
@@ -411,15 +412,16 @@ impl Schema {
             Schema::Legacy => {
                 "SELECT id, time_created, json_extract(data, '$.role') = 'user', json_extract(data, '$.time.completed'),
                     json_extract(data, '$.finish'), COALESCE(json_type(data, '$.error') = 'object', 0),
-                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0
+                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0, 0
                  FROM message WHERE session_id = ?1 AND time_created >= ?2 ORDER BY time_created, id"
             }
             Schema::V2 { .. } => {
                 "SELECT id, time_created, type = 'user', json_extract(data, '$.time.completed'),
                     json_extract(data, '$.finish'), COALESCE(json_type(data, '$.error') = 'object', 0),
                     json_extract(data, '$.model.id'), json_extract(data, '$.agent'), json_extract(data, '$.text'),
-                    COALESCE(json_type(data, '$.metadata') = 'object', 0)
-                 FROM session_message WHERE session_id = ?1 AND type IN ('user', 'assistant') AND time_created >= ?2
+                    COALESCE(json_type(data, '$.metadata') = 'object', 0), type = 'synthetic'
+                 FROM session_message WHERE session_id = ?1 AND time_created >= ?2
+                    AND (type IN ('user', 'assistant') OR (type = 'synthetic' AND json_extract(data, '$.text') LIKE '<background-result%'))
                  ORDER BY seq"
             }
         };
@@ -436,6 +438,7 @@ impl Schema {
                 agent: r.get(7).ok().flatten(),
                 text: r.get(8).ok().flatten(),
                 app: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                wake: r.get::<_, i64>(10).unwrap_or(0) != 0,
             })
         })?;
         rows.collect()
@@ -484,6 +487,8 @@ struct Msg {
     user: bool,
     // Sent from OpenCode's own app (desktop, or `opencode web`): only its composer gives a message `metadata`, the TUI never does.
     app: bool,
+    // OpenCode handing the agent a background subagent's result.
+    wake: bool,
     created: i64,
     sent: Option<i64>,
     text: String,
@@ -529,6 +534,7 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
         msgs.push(Msg {
             user: r.user,
             app: r.app,
+            wake: r.wake,
             created: r.created,
             sent,
             text: r.text.unwrap_or_default(),
@@ -572,6 +578,44 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
     }
     msgs.retain(|m| !m.user || !m.text.trim().is_empty());
     msgs
+}
+
+fn reply(unit: &[Msg], from: i64, after: Option<i64>, sid: &str, cwd: &Option<PathBuf>) -> Found {
+    let activity = unit.iter().filter(|m| !m.wake).map(|m| m.completed.unwrap_or(m.created)).max().unwrap_or(from);
+    let end = after.map_or(activity, |a| activity.min(a));
+    // On Windows opencode 1 names a file with backslashes in the tool call and with slashes in its patch part.
+    let files: BTreeSet<String> = unit.iter().flat_map(|m| &m.files).map(|f| f.replace('\\', "/")).collect();
+    Found {
+        ts: secs(end),
+        cwd: cwd.clone(),
+        kind: Kind::ReplyDone {
+            session: sid.to_string(),
+            reply_words: unit.iter().map(|m| m.words).sum(),
+            tools: unit.iter().map(|m| m.tools.len()).sum(),
+            files_changed: files.len(),
+            model: unit.iter().rev().find_map(|m| m.model.clone()),
+        },
+    }
+}
+
+fn finished(unit: &[Msg]) -> bool {
+    unit.iter().rev().find(|m| !m.wake).is_some_and(|m| m.errored || (m.completed.is_some() && m.finish.as_deref() != Some("tool-calls")))
+}
+
+// A background subagent's result reaches the agent as a message of its own. Once the turn has answered, what the agent
+// does with it is a turn of its own from that message, as Claude Code's and Antigravity's wake-ups are. Before that it
+// is part of the turn.
+fn woken(unit: &[Msg]) -> Vec<&[Msg]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for k in 0..unit.len() {
+        if unit[k].wake && finished(&unit[start..k]) {
+            parts.push(&unit[start..k]);
+            start = k;
+        }
+    }
+    parts.push(&unit[start..]);
+    parts
 }
 
 // opencode 2.2 names the file `path` (it was `filePath`), counts each file an edit or patch changed in `metadata.files`,
@@ -647,6 +691,8 @@ struct Progress {
     done: bool,
     w: i64,
     wid: String,
+    // The last wake-up reported as a turn of its own.
+    woke: i64,
 }
 
 pub struct OpenCode {
@@ -692,10 +738,12 @@ impl OpenCode {
             .collect();
         for (n, &i) in users.iter().enumerate() {
             let next = users.get(n + 1).copied();
-            let (u, unit) = (&msgs[i], &msgs[i + 1..next.unwrap_or(msgs.len())]);
+            let u = &msgs[i];
             if u.created <= since || u.created < st.u {
                 continue;
             }
+            let parts = woken(&msgs[i + 1..next.unwrap_or(msgs.len())]);
+            let (unit, wakes) = (parts[0], &parts[1..]);
             if u.created > st.u {
                 *st = Progress { u: u.created, w: st.w, wid: std::mem::take(&mut st.wid), ..Progress::default() };
                 let (words, pasted) = prompt_stats(&u.text);
@@ -726,25 +774,27 @@ impl OpenCode {
                     });
                 }
             }
-            let finished =
-                unit.last().is_some_and(|m| m.errored || (m.completed.is_some() && m.finish.as_deref() != Some("tool-calls")));
-            if (next.is_some() || finished) && !st.done {
+            let after = wakes.first().map(|w| w[0].created).or(next.map(|j| msgs[j].created));
+            if (after.is_some() || finished(unit)) && !st.done {
                 st.done = true;
-                let activity = unit.iter().map(|m| m.completed.unwrap_or(m.created)).max().unwrap_or(u.created);
-                let end = next.map_or(activity, |j| activity.min(msgs[j].created));
-                // On Windows opencode 1 names a file with backslashes in the tool call and with slashes in its patch part.
-                let files: BTreeSet<String> = unit.iter().flat_map(|m| &m.files).map(|f| f.replace('\\', "/")).collect();
-                out.push(Found {
-                    ts: secs(end),
-                    cwd: cwd.clone(),
-                    kind: Kind::ReplyDone {
-                        session: sid.to_string(),
-                        reply_words: unit.iter().map(|m| m.words).sum(),
-                        tools: unit.iter().map(|m| m.tools.len()).sum(),
-                        files_changed: files.len(),
-                        model: unit.iter().rev().find_map(|m| m.model.clone()),
-                    },
-                });
+                out.push(reply(unit, u.created, after, sid, &cwd));
+            }
+            for (k, part) in wakes.iter().enumerate() {
+                let woke = part[0].created;
+                if woke <= st.woke {
+                    continue;
+                }
+                let after = wakes.get(k + 1).map(|w| w[0].created).or(next.map(|j| msgs[j].created));
+                let answered = part.iter().any(|m| m.words > 0 || !m.tools.is_empty());
+                // OpenCode asks again when the agent answers with nothing, so it isn't done until it says something.
+                if !(after.is_some() || (answered && finished(part))) {
+                    break;
+                }
+                st.woke = woke;
+                if answered {
+                    out.push(Found { ts: secs(woke), cwd: cwd.clone(), kind: Kind::AgentStart { session: sid.to_string() } });
+                    out.push(reply(part, woke, after, sid, &cwd));
+                }
             }
         }
     }
@@ -842,7 +892,7 @@ impl Source for OpenCode {
         let sessions: Map<String, Value> = self
             .progress
             .iter()
-            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid })))
+            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid, "k": p.woke })))
             .collect();
         json!({ "since": self.since, "cursor": self.cursor, "sessions": sessions })
     }
@@ -863,6 +913,8 @@ impl Source for OpenCode {
                     done: p.get("d").and_then(Value::as_bool).unwrap_or(false),
                     w: p.get("w").and_then(Value::as_i64).unwrap_or(0),
                     wid: p.get("wid").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    // Saved before wake-ups were turns of their own: the turn in flight may have counted them already.
+                    woke: p.get("k").and_then(Value::as_i64).unwrap_or(i64::MAX),
                 },
             );
         }
@@ -956,6 +1008,13 @@ mod tests {
                     .execute("INSERT OR REPLACE INTO message VALUES (?1, ?2, ?3, ?3, ?4)", params![id, sid, at, data])
                     .unwrap();
             }
+        }
+
+        fn synthetic(&self, sid: &str, id: &str, at: i64, text: &str) {
+            let data = json!({ "text": text, "time": { "created": at } }).to_string();
+            self.c
+                .execute("INSERT INTO session_message VALUES (?1, ?2, 'synthetic', ?3, ?3, ?3, ?4)", params![id, sid, at, data])
+                .unwrap();
         }
 
         fn touch(&self, id: &str, at: i64, data: &str) {
@@ -1113,6 +1172,82 @@ mod tests {
         assert!(again.poll().is_empty());
         db.user("s1", "m6", 3_000_000, "now add a test for the parser");
         assert_eq!(names(&again.poll()), ["prompt"]);
+    }
+
+    const WAKE: &str = r#"<background-result kind="subagent" id="t1">The helper is in sub.py.</background-result>"#;
+
+    fn reply(f: &Found) -> (f64, usize) {
+        match f.kind {
+            Kind::ReplyDone { reply_words, .. } => (f.ts, reply_words),
+            ref k => panic!("{k:?}"),
+        }
+    }
+
+    // OpenCode 2.6: the turn answers while its subagent works in the background, the subagent's result wakes the agent,
+    // and an empty answer gets OpenCode's "no visible output" nudge.
+    fn wake_flow(db: Db) {
+        history(&db);
+        let (mut early, mut late) = (OpenCode::new(db.path.clone()), OpenCode::new(db.path.clone()));
+        assert!(early.poll().is_empty() && late.poll().is_empty());
+        db.user("s1", "m3", 2_000_000, "please write a main program and have a helper made");
+        db.assistant("s1", "m4", 2_000_100, None);
+        db.tool("s1", "m4", 1, 2_001_000, "task", None);
+        db.finish("m4", 2_000_100, 2_002_000, "tool-calls");
+        db.assistant("s1", "m5", 2_002_100, None);
+        db.text("s1", "m5", 1, 2_003_000, "Done. main.py is written and the helper is in sub.py.");
+        db.finish("m5", 2_002_100, 2_010_000, "stop");
+        let out = early.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        assert_eq!(reply(&out[2]), (2010.0, 10));
+
+        db.synthetic("s1", "m6", 2_020_000, WAKE);
+        db.assistant("s1", "m7", 2_020_100, None);
+        db.finish("m7", 2_020_100, 2_021_000, "stop");
+        db.synthetic("s1", "m8", 2_021_500, "Your previous response had no visible output. Continue and produce a visible response.");
+        assert!(early.poll().is_empty(), "an empty answer isn't the end, OpenCode asks again");
+        db.assistant("s1", "m9", 2_021_600, None);
+        db.text("s1", "m9", 1, 2_022_000, "All set, the helper returns hello.");
+        db.finish("m9", 2_021_600, 2_023_000, "stop");
+        let out = early.poll();
+        assert_eq!(names(&out), ["agent_start", "reply_done"]);
+        assert_eq!(out[0].ts, 2020.0);
+        assert_eq!(reply(&out[1]), (2023.0, 6), "the wake-up is its own reply");
+        assert!(early.poll().is_empty());
+
+        let out = late.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "agent_start", "reply_done"]);
+        assert_eq!([reply(&out[2]), reply(&out[4])], [(2010.0, 10), (2023.0, 6)], "the same whenever it's read");
+
+        let mut again = OpenCode::new(db.path.clone());
+        again.restore(&early.state());
+        db.synthetic("s1", "m10", 2_030_000, WAKE);
+        db.user("s1", "m11", 2_040_000, "thanks");
+        assert_eq!(names(&again.poll()), ["prompt"], "a wake-up the agent doesn't answer is nothing");
+    }
+
+    #[test]
+    fn a_background_result_after_the_reply_is_a_turn_of_its_own() {
+        wake_flow(Db::new("v2-wake", true));
+        wake_flow(Db::rows("rows-wake"));
+    }
+
+    #[test]
+    fn a_background_result_before_the_reply_is_part_of_the_turn() {
+        let db = Db::rows("wake-mid");
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        assert!(src.poll().is_empty());
+        db.user("s1", "m3", 2_000_000, "make a helper and wait for it");
+        db.assistant("s1", "m4", 2_000_100, None);
+        db.tool("s1", "m4", 1, 2_001_000, "task", None);
+        db.finish("m4", 2_000_100, 2_002_000, "tool-calls");
+        db.synthetic("s1", "m5", 2_003_000, WAKE);
+        db.assistant("s1", "m6", 2_003_100, None);
+        db.text("s1", "m6", 1, 2_004_000, "The helper is ready.");
+        db.finish("m6", 2_003_100, 2_005_000, "stop");
+        let out = src.poll();
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        assert_eq!(reply(&out[2]), (2005.0, 4));
     }
 
     #[test]
