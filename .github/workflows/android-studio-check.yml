@@ -1,0 +1,192 @@
+name: android-studio-check
+# Throwaway end-to-end check for Android Studio (BUGS #180), never merged to main.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['windows-check/android-studio']
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: build kairos
+        shell: bash
+        run: cargo build --locked -p kairos-agent -p kairos-cli
+      - name: install Android Studio like a person would
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $list = Invoke-RestMethod https://jb.gg/android-studio-releases-list.json
+          $rel = $list.content.item | Where-Object { $_.channel -eq 'Release' } | Select-Object -First 1
+          $url = ($rel.download | Where-Object { $_.link -like '*-windows.exe' } | Select-Object -First 1).link
+          Write-Host "$($rel.name) $url"
+          $exe = Join-Path $env:RUNNER_TEMP 'as.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          Start-Process -FilePath $exe -ArgumentList '/S' -Wait
+          $home_ = 'C:\Program Files\Android\Android Studio'
+          if (-not (Test-Path "$home_\bin\studio64.exe")) { throw 'the installer put no studio64.exe in Program Files\Android' }
+          $dd = (Get-Content "$home_\product-info.json" | ConvertFrom-Json).dataDirectoryName
+          Write-Host "config folder $dd"
+          # Opened once before Kairos comes: its config folder exists. No first-run wizard or trust question later.
+          $cfg = Join-Path $env:APPDATA "Google\$dd"
+          New-Item -ItemType Directory -Force -Path $cfg | Out-Null
+          Set-Content -Path "$cfg\studio64.exe.vmoptions" -Value "-Ddisable.android.first.run=true`n-Didea.trust.all.projects=true"
+          "AS_CFG=$cfg" | Out-File -Append $env:GITHUB_ENV
+      - name: kairos install adds the plugin, Android Studio is an editor, heartbeats arrive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:LOCALAPPDATA 'Kairos'
+          $studio = 'C:\Program Files\Android\Android Studio\bin\studio64.exe'
+          $id = 'kairos-as-e2e'
+          $repo = Join-Path $env:USERPROFILE "AndroidStudioProjects\$id"
+          function Read-Events {
+            foreach ($line in (Get-Content -Path "$data\events-*.jsonl" -ErrorAction SilentlyContinue)) {
+              try { $line | ConvertFrom-Json } catch { }
+            }
+          }
+          function Wait-Kairos([string]$what, [scriptblock]$match, [int]$secs) {
+            $deadline = (Get-Date).AddSeconds($secs)
+            while ((Get-Date) -lt $deadline) {
+              $hit = @(Read-Events | Where-Object $match)
+              if ($hit.Count -gt 0) { Write-Host "kairosd wrote $what"; return $hit[0] }
+              Start-Sleep -Seconds 1
+            }
+            throw "kairosd wrote no $what within $secs s"
+          }
+          Add-Type -Namespace Kairos -Name Input -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);'
+          function Key([byte]$vk) { [Kairos.Input]::keybd_event($vk, 0, 0, [UIntPtr]::Zero); [Kairos.Input]::keybd_event($vk, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80 }
+          function Shot([string]$name) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\shots" | Out-Null
+            $bmp.Save("$env:RUNNER_TEMP\shots\$name.png")
+          }
+
+          New-Item -ItemType Directory -Force -Path $repo | Out-Null
+          git -C $repo init -q -b main
+          git -C $repo config user.email e2e@example.com
+          git -C $repo config user.name e2e
+          [IO.File]::WriteAllText("$repo\Notes.kt", "fun main() {`n    println(`"hi`")`n}`n")
+          git -C $repo add -A
+          git -C $repo commit -q -m first
+
+          $out = & target\debug\kairos.exe install --no-login 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "Added Hackatime's plugin to Android Studio") { throw 'install did not add the plugin to Android Studio' }
+          $plugin = @(Get-ChildItem "$env:AS_CFG\plugins" | Where-Object { $_.Name -match 'wakatime' })
+          if ($plugin.Count -ne 1) { throw "plugins folder: $((Get-ChildItem "$env:AS_CFG\plugins").Name -join ', ')" }
+          Write-Host "plugin at $($plugin[0].FullName)"
+          Get-Content "$env:USERPROFILE\.wakatime.cfg" | Where-Object { $_ -match 'api_url' }
+
+          $as = $null
+          try {
+            $as = Start-Process -FilePath $studio -ArgumentList "`"$repo`"" -PassThru
+            $focus = Wait-Kairos 'Android Studio in front as an editor' { $_.kind -eq 'focus' -and $_.class -eq 'editor' } 240
+            Start-Sleep -Seconds 20
+            Shot 'opened'
+            Start-Process -FilePath $studio -ArgumentList "`"$repo\Notes.kt`""
+            Start-Sleep -Seconds 15
+            # Typing in the open file, then Ctrl+S: what a person editing does.
+            foreach ($round in 1..6) {
+              foreach ($vk in 0x41, 0x42, 0x43, 0x0D) { Key $vk }
+              [Kairos.Input]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero); Key 0x53; [Kairos.Input]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
+              Start-Sleep -Seconds 10
+            }
+            Shot 'typed'
+            $beat = Wait-Kairos 'an Android Studio heartbeat' { $_.kind -eq 'heartbeat' -and $_.editor -like 'androidstudio*' } 180
+            Write-Host "heartbeat editor=$($beat.editor) project=$($beat.project) path=$($beat.path)"
+            if ($beat.project -ne $id) { throw "the heartbeat's project was $($beat.project), expected $id" }
+            Wait-Kairos 'a present while Android Studio is in front' { $_.kind -eq 'present' } 120 | Out-Null
+            $editor = @(Read-Events | Where-Object { $_.kind -eq 'focus' -and $_.class -eq 'editor' })
+            Write-Host "editor focus projects: $(($editor | ForEach-Object { if ($_.project) { $_.project } else { '(none)' } }) -join ', ')"
+            if (-not @($editor | Where-Object { $_.project -eq $id })) { Write-Host '::warning::no editor focus event named the project (the heartbeats still do)' }
+            & "$env:LOCALAPPDATA\Programs\Kairos\kairos.exe" status
+          } finally {
+            Shot 'end'
+            if ($as) { Stop-Process -Id $as.Id -ErrorAction SilentlyContinue }
+            Get-Process studio64 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 3
+            Write-Host '--- events'
+            Get-Content -Path "$data\events-*.jsonl" -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch '"kind":"(machine|backends)"' }
+            Write-Host '--- kairosd.log (tail)'
+            Get-Content -Path "$data\kairosd.log" -Tail 60 -ErrorAction SilentlyContinue
+          }
+
+          # Uninstall with nobody at a terminal and no Hackatime: the plugin Kairos added goes.
+          & "$env:LOCALAPPDATA\Programs\Kairos\kairos.exe" uninstall
+          if (@(Get-ChildItem "$env:AS_CFG\plugins" | Where-Object { $_.Name -match 'wakatime' }).Count -ne 0) { throw 'uninstall left the plugin' }
+          Write-Host 'uninstall took the plugin out'
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: android-studio-windows-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build --locked -p kairos-agent -p kairos-cli
+      - name: install Android Studio, kairos install adds the plugin
+        run: |
+          set -euo pipefail
+          url=$(curl -fsSL https://jb.gg/android-studio-releases-list.json | jq -r '[.content.item[] | select(.channel == "Release")][0].download[].link | select(endswith("-mac_arm.dmg"))')
+          echo "$url"
+          curl -fsSL -o "$RUNNER_TEMP/as.dmg" "$url"
+          mnt=$(hdiutil attach -nobrowse -noautoopen "$RUNNER_TEMP/as.dmg" | awk -F'\t' '/\/Volumes\//{print $NF}' | tail -1)
+          cp -R "$mnt/Android Studio.app" /Applications/
+          hdiutil detach "$mnt" -quiet
+          dd=$(jq -r .dataDirectoryName "/Applications/Android Studio.app/Contents/Resources/product-info.json")
+          cfg="$HOME/Library/Application Support/Google/$dd"
+          mkdir -p "$cfg"
+          printf -- '-Ddisable.android.first.run=true\n-Didea.trust.all.projects=true\n' > "$cfg/studio.vmoptions"
+          out=$(target/debug/kairos install --no-login 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          grep -q "Added Hackatime's plugin to Android Studio" <<<"$out"
+          ls "$cfg/plugins"
+          ls "$cfg/plugins" | grep -qi wakatime
+          target/debug/kairos uninstall </dev/null || true
+          if ls "$cfg/plugins" 2>/dev/null | grep -qi wakatime; then echo "uninstall left the plugin"; exit 1; fi
+          echo "uninstall took the plugin out"
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build --locked -p kairos-agent -p kairos-cli
+      - name: unpack Android Studio in home, kairos install adds the plugin
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq xvfb >/dev/null
+          Xvfb :99 -screen 0 1600x1000x24 &
+          export DISPLAY=:99
+          url=$(curl -fsSL https://jb.gg/android-studio-releases-list.json | jq -r '[.content.item[] | select(.channel == "Release")][0].download[].link | select(endswith("-linux.tar.gz"))')
+          echo "$url"
+          curl -fsSL "$url" | tar -xz -C "$HOME"
+          ls "$HOME/android-studio/bin" | grep -E '^studio'
+          dd=$(jq -r .dataDirectoryName "$HOME/android-studio/product-info.json")
+          mkdir -p "$HOME/.config/Google/$dd"
+          out=$(target/debug/kairos install --no-login 2>&1) || true
+          echo "$out"
+          grep -q "Added Hackatime's plugin to Android Studio" <<<"$out"
+          ls "$HOME/.local/share/Google/$dd"
+          ls "$HOME/.local/share/Google/$dd" | grep -qi wakatime
