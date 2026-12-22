@@ -18,11 +18,11 @@ jobs:
           - { os: macos-latest, target: macos-aarch64 }
           - { os: macos-15-intel, target: macos-x86_64 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
       - name: test database
         if: runner.os == 'Linux'
         run: |
@@ -50,7 +50,23 @@ jobs:
       - name: the official wakatime-cli replaces an older one Kairos got
         shell: bash
         run: cargo test --locked -p kairos-core --features client -- --ignored --exact wakatime_cli::tests::the_official_wakatime_cli_replaces_an_older_one_kairos_got --nocapture
-      - name: package
+  # Apart from the tests, so a lab run can take the binaries as soon as they are built.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux-x86_64 }
+          - { os: windows-latest, target: windows-x86_64 }
+          - { os: macos-latest, target: macos-aarch64 }
+          - { os: macos-15-intel, target: macos-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build
         shell: bash
         env:
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
@@ -63,10 +79,22 @@ jobs:
           mkdir -p "dist/${{ matrix.target }}"
           cp "target/dist/kairos$ext" "target/dist/kairosd$ext" "dist/${{ matrix.target }}/"
           if [ "$RUNNER_OS" = macOS ]; then sh packaging/macos-sign.sh "dist/${{ matrix.target }}"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kairos-${{ matrix.target }}
+          path: dist/${{ matrix.target }}
+          if-no-files-found: error
+      - name: package
+        shell: bash
+        run: |
+          set -eu
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
+          cargo build --locked -p kairos-release
           version=$("target/dist/kairosd$ext" --version | tr -d '\r' | cut -d ' ' -f 2)
           KAIROS_SIGNING_KEY=$(openssl rand -base64 32)
           export KAIROS_SIGNING_KEY
-          release="target/release/kairos-release$ext"
+          release="target/debug/kairos-release$ext"
           "$release" sign --dist dist --version "$version"
           MSYS_NO_PATHCONV=1 "$release" verify --dist dist --version "$version" --pubkey "$("$release" pubkey)"
           mkdir -p site/download/latest
@@ -153,7 +181,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\Kairos'
           $data = Join-Path $env:LOCALAPPDATA 'Kairos'
-          $built = Join-Path (Get-Location) 'target\release'
+          $built = Join-Path (Get-Location) 'target\dist'
           function Fail($m) { throw $m }
           function Hash($p) { try { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash } catch { '' } }
           function Daemons { @(Get-CimInstance Win32_Process -Filter "Name='kairosd.exe'" | Where-Object { $_.CommandLine -notmatch '--watchdog' }).Count }
@@ -225,6 +253,8 @@ jobs:
             try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 'http://127.0.0.1:8099/' | Out-Null; break } catch { Start-Sleep -Milliseconds 200 }
           }
           $env:KAIROS_SERVER = 'http://127.0.0.1:8099'
+          # Over ssh the install opens no browser, which it would wait 10 minutes for.
+          $env:SSH_CONNECTION = 'ci'
           try {
             Get-Content packaging/install.ps1 -Raw | Invoke-Expression
           } finally {
@@ -278,8 +308,3 @@ jobs:
           test ! -e "$config/autostart/kairos.desktop"
           test ! -e "$config/systemd/user/kairosd.service"
           test ! -e "$HOME/Library/LaunchAgents/dev.obayy.kairos.plist"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kairos-${{ matrix.target }}
-          path: dist/${{ matrix.target }}
-          if-no-files-found: error
