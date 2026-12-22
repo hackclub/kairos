@@ -712,6 +712,32 @@ fn daemon_with_home(args: &Args, p: &Place, home: &Path) -> Result<Daemon> {
     Ok(Daemon(child))
 }
 
+/// Keeps a good run for kairos-core's lab_samples test: what the harness wrote and what kairosd made of it.
+fn sample(args: &Args, id: &str, harness: &str, version: &str, p: &Place, mine: &[Value]) -> Result<()> {
+    let Some(save) = &args.save else { return Ok(()) };
+    let dir = std::path::absolute(save)?.join(id).join(version).join(&args.scenario);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    fs::create_dir_all(&dir)?;
+    // OpenCode's database is 14 MB of mostly cache, so the store is kept packed, byte for byte as the harness left it.
+    // Named without its drive, which tar on Windows takes for a host.
+    let packed = Command::new("tar").args(["-czf", "store.tar.gz", "store"]).current_dir(&p.run).status()?;
+    if !packed.success() {
+        bail!("tar could not pack the sample's store");
+    }
+    fs::copy(p.run.join("store.tar.gz"), dir.join("store.tar.gz"))?;
+    fs::remove_file(p.run.join("store.tar.gz"))?;
+    let lines: String = mine.iter().map(|e| format!("{e}\n")).collect();
+    fs::write(dir.join("events.jsonl"), lines)?;
+    let about = json!({
+        "harness": harness, "version": version, "scenario": args.scenario, "os": std::env::consts::OS,
+        "home": p.home, "project": p.project, "kairosd": kairosd_version(&args.kairosd)?,
+    });
+    fs::write(dir.join("run.json"), serde_json::to_string_pretty(&about)?)?;
+    Ok(())
+}
+
 /// Copies what the harness wrote next to the run, so a wrong event can be traced to the line it came from.
 fn keep(p: &Place, stores: &[&str]) -> Result<()> {
     for store in stores {
@@ -1491,22 +1517,8 @@ fn run() -> Result<bool> {
     for note in notes {
         println!("  {note}");
     }
-    if let (Some(save), true) = (&args.save, problems.is_empty()) {
-        let dir = save.join(h.id).join(&version).join(scenario.name);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::create_dir_all(&dir)?;
-        // OpenCode's database is 14 MB of mostly cache, so the store is kept packed, byte for byte as the harness left it.
-        let packed = Command::new("tar").arg("-czf").arg(dir.join("store.tar.gz")).arg("-C").arg(run).arg("store").status()?;
-        if !packed.success() {
-            bail!("tar could not pack the sample's store");
-        }
-        let lines: String = mine.iter().map(|e| format!("{e}\n")).collect();
-        fs::write(dir.join("events.jsonl"), lines)?;
-        let about = json!({ "harness": h.id, "version": version, "scenario": scenario.name, "os": std::env::consts::OS, "home": home, "project": project });
-        fs::write(dir.join("run.json"), serde_json::to_string_pretty(&about)?)?;
-        println!("saved the sample to {}", dir.display());
+    if problems.is_empty() {
+        sample(&args, h.id, h.id, &version, &p, &mine)?;
     }
     Ok(passed)
 }

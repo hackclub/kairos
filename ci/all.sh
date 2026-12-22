@@ -33,7 +33,7 @@ while read -r harness version scenario <&3; do
   line=$((line + 1))
   [ $((line % ${SHARDS:-1})) -eq "${SHARD:-0}" ] || continue
   windows "before $harness $version $scenario"
-  "./target/release/lab$exe" run "$harness" "$version" --kairosd "dist/$target/kairosd$exe" --scenario "${scenario:-basic}" --work "$work" "$@" > out.txt 2>&1 || failed=1
+  "./target/release/lab$exe" run "$harness" "$version" --kairosd "dist/$target/kairosd$exe" --scenario "${scenario:-basic}" --work "$work" --save saved "$@" > out.txt 2>&1 || failed=1
   # The screen or page a run gave up on is kept, indented, under its line.
   awk '/^(PASS|FAIL|SKIP|lab:|  )/ { print; s = /^lab: .*(Screen|Page):/; next } s { print "  | " $0 }' out.txt > part.txt
   if [ -s part.txt ]; then cat part.txt; else tail -20 out.txt | tee part.txt; fi

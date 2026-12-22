@@ -295,5 +295,8 @@ pub fn run(h: &'static Harness, args: &Args) -> Result<bool> {
     let mine: Vec<Value> = mine.into_iter().cloned().collect();
     let passed = report(h.id, &version, &a, &kairosd, &mine, &problems);
     println!("  {said}");
+    if problems.is_empty() {
+        crate::sample(args, h.id, h.id, &version, &p, &mine)?;
+    }
     Ok(passed)
 }

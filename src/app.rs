@@ -1907,5 +1907,8 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     if let Some(said) = summary {
         println!("  {said}");
     }
+    if problems.is_empty() {
+        crate::sample(args, app.id, h.id, &version, &p, &mine)?;
+    }
     Ok(passed)
 }
