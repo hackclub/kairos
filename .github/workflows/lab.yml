@@ -19,7 +19,7 @@ env:
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all. intel is an Intel Mac, only for ci/ssh.txt: a Linux VM can't run on the others.
   ONLY: ''
-  SYSTEMS: intel
+  SYSTEMS: intel windows
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39), or ci/wsl.txt for Codex in WSL on Windows
   # (fails until BUGS #172 and #173 are fixed), or ci/ssh.txt for agents on a server reached over ssh or mosh, and
@@ -162,8 +162,6 @@ jobs:
           sudo installer -pkg "$RUNNER_TEMP/mosh.pkg" -target /
           limactl start --tty=false --name box --vm-type vz --network vzNAT --mount /tmp/lima:w template://ubuntu-24.04
           limactl shell --workdir / box sudo sh -c 'apt-get update -q && apt-get install -y -q --no-install-recommends git mosh tmux screen'
-          nohup ci/stalls.sh > /dev/null 2>&1 &
-          sleep 2
       - name: every version (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -175,7 +173,6 @@ jobs:
           for i in $(seq 3300); do [ -f failed.txt ] && break; sleep 2; done
           if [ -d /tmp/lima/work ]; then cp -R /tmp/lima/work "$RUNNER_TEMP/work"; fi
           cat result.txt
-          if [ -d /tmp/lima/work/stalls ]; then (cd /tmp/lima/work/stalls && wc -l ./*.txt && sort -k2 -rn keys.txt mac.txt vm.txt disk.txt | head -40 && tail -2 kairosd.txt | cut -c1-120); fi
           [ "$(cat failed.txt 2>/dev/null)" = 0 ] || cat windows.txt 2>/dev/null
           [ -f failed.txt ] || { echo "the runs did not finish in 110 minutes"; exit 1; }
           exit "$(cat failed.txt)"

@@ -1390,9 +1390,12 @@ fn run() -> Result<bool> {
             }
         }
     }
-    // Codex takes a while to start there, and loses a prompt sent before it has.
-    if args.scenario == "wsl-ssh" {
-        sleep(Duration::from_secs(45));
+    // Codex takes up to two minutes to start there, and loses a prompt sent before it has. It shows its model once it has.
+    if h.id == "codex" && (vm || args.scenario == "wsl-ssh") {
+        let until = Instant::now() + Duration::from_secs(240);
+        while !term.screen().contains("gpt-5.1-codex") && !term.exited() && Instant::now() < until {
+            sleep(Duration::from_millis(250));
+        }
     }
     let mut reopen = || {
         if launch.archive && !vm {
