@@ -3,7 +3,7 @@
 //! can't read is left alone.
 
 use std::io::{self, ErrorKind};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -134,8 +134,11 @@ fn wait_for_agent(s: &Session, link: &mut Link) -> io::Result<Result<Option<Foun
         Err(why) => return Ok(Err(why)),
     };
     if let Some(m) = same(&look.id) {
-        let _one = lock(&FILE);
-        return another_way(m, &s.dest).map(|()| Ok(None));
+        another_way(m, &s.dest, &lock(&FILE))?;
+        if !m.r.skip {
+            shows(s, m.ask(s, s.dest.clone()));
+        }
+        return Ok(Ok(None));
     }
     if look.kairosd {
         return Ok(Err("Kairos runs there itself".into()));
@@ -172,7 +175,17 @@ fn same(id: &str) -> Option<&'static Machine> {
     machines().into_iter().find(|m| !id.is_empty() && m.r.id == id)
 }
 
-fn another_way(m: &Machine, dest: &[String]) -> io::Result<()> {
+/// The window's answer, so it needn't wait for the next look. The others that go there are asked again.
+fn shows(session: &Session, mut shown: Option<Shown>) {
+    for (s, a) in lock(&ASKED).iter_mut().filter(|(_, a)| matches!(a.got, Answer::Elsewhere)) {
+        a.at = None;
+        if let Some(there) = shown.take_if(|_| s == session) {
+            (a.got, a.heard) = (Answer::Shows(there), Some(Instant::now()));
+        }
+    }
+}
+
+fn another_way(m: &Machine, dest: &[String], _one: &MutexGuard<()>) -> io::Result<()> {
     if let Some(mut all) = remote::load() {
         if let Some(r) = all.machines.iter_mut().find(|r| r.name == m.r.name) {
             r.also.push(dest.to_vec());
@@ -181,12 +194,11 @@ fn another_way(m: &Machine, dest: &[String]) -> io::Result<()> {
     }
     diag!("kairosd: remote {}: also reached as {}", m.r.name, dest.join(" "));
     lock(&m.also).push(dest.to_vec());
-    lock(&ASKED).iter_mut().filter(|(_, a)| matches!(a.got, Answer::Elsewhere)).for_each(|(_, a)| a.at = None);
     Ok(())
 }
 
 fn add(found: Found, link: Link) -> anyhow::Result<()> {
-    let _one = lock(&FILE);
+    let one = lock(&FILE);
     // `kairos remote` can have changed the file a moment ago, and starts kairosd again after that.
     let Some(mut all) = remote::load().filter(|a| a.on) else { return Ok(()) };
     let Found { mut r, before, from, shown, lines } = found;
@@ -194,7 +206,7 @@ fn add(found: Found, link: Link) -> anyhow::Result<()> {
         return Ok(());
     }
     if let Some(m) = same(&r.id) {
-        return Ok(another_way(m, &r.ssh)?);
+        return Ok(another_way(m, &r.ssh, &one)?);
     }
     r.name = name_for(r.ssh.last().map_or("", String::as_str), &all.machines);
     r.mount = remote::mount(&r.name);
@@ -203,17 +215,12 @@ fn add(found: Found, link: Link) -> anyhow::Result<()> {
     remote::save(&all)?;
     diag!("kairosd: remote {}: runs an agent, added", r.name);
     let m = Machine::new(r, from, Login { link: Some(link), ..Login::default() });
-    let now_shows = Answer::Shows(m.shows(&lines));
+    let there = m.shows(&lines);
     // Its copy starts right away, and keeps the login.
     lock(&m.used).at = Some(Instant::now());
     lock(&setup().machines).push(m);
     lock(&FOUND).push(m);
-    for (s, a) in lock(&ASKED).iter_mut().filter(|(_, a)| matches!(a.got, Answer::Elsewhere)) {
-        a.at = None;
-        if *s == shown {
-            (a.got, a.heard) = (now_shows.clone(), Some(Instant::now()));
-        }
-    }
+    shows(&shown, Some(there));
     Ok(())
 }
 

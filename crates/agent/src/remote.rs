@@ -608,7 +608,8 @@ pub fn shown(s: &Session) -> Answer {
     });
     let a = &mut asked[i].1;
     a.looked = Instant::now();
-    if s.works_there && setup().on == Some(true) && matches!(a.got, Answer::Elsewhere) {
+    let searched = s.works_there && setup().on == Some(true);
+    if searched && matches!(a.got, Answer::Elsewhere) {
         search::start(s);
     }
     let wait = if matches!(a.got, Answer::Elsewhere) { ELSEWHERE } else { FRESH };
@@ -618,6 +619,7 @@ pub fn shown(s: &Session) -> Answer {
         thread::spawn(move || {
             let machine = find(&s.dest).filter(|(m, _)| !m.r.skip);
             let got = machine.map_or(Answer::Elsewhere, |(m, way)| m.ask(&s, way).map_or(Answer::Waiting, Answer::Shows));
+            let search = searched && matches!(got, Answer::Elsewhere);
             if let Some((_, a)) = lock(&ASKED).iter_mut().find(|(k, _)| *k == s) {
                 (a.at, a.asking) = (Some(Instant::now()), false);
                 if !matches!(got, Answer::Waiting) {
@@ -626,6 +628,9 @@ pub fn shown(s: &Session) -> Answer {
                 if a.heard.is_none_or(|t| t.elapsed() >= HOLD) || !matches!(got, Answer::Waiting) {
                     a.got = got;
                 }
+            }
+            if search {
+                search::start(&s);
             }
         });
     }
