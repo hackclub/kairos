@@ -171,6 +171,19 @@ pub struct Seen<'a> {
     pub clock_skew: Option<f64>,
 }
 
+/// Notes how far the device's clock is behind the server's. What an upload took to get here is in it, so an hour's least is
+/// the closest.
+pub async fn clock(c: &impl GenericClient, device_id: i64, skew: f64) -> Result<()> {
+    let hour = ((now() - skew) / 3600.0).floor() * 3600.0;
+    c.execute(
+        "INSERT INTO device_clocks (device_id, since, skew) VALUES ($1, $2, $3)
+         ON CONFLICT (device_id, since) DO UPDATE SET skew = EXCLUDED.skew WHERE EXCLUDED.skew < device_clocks.skew",
+        &[&device_id, &hour, &skew],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn record(c: &impl GenericClient, device_id: i64, s: &Seen<'_>) -> Result<()> {
     let asn = s.place.as_ref().map(|p| p.asn as i64);
     let country = s.place.as_ref().and_then(|p| p.country.clone());

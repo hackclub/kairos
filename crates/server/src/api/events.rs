@@ -210,6 +210,9 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         clock_skew: networks::clock_skew(&h),
     };
     networks::record(&tx, dev.id, &seen).await?;
+    if let Some(skew) = seen.clock_skew {
+        networks::clock(&tx, dev.id, skew).await?;
+    }
     receipts::store(&tx, st.receipt_key.as_ref(), dev.id, &up.events, &seqs, now()).await?;
 
     let mut seen: HashMap<String, (f64, f64)> = HashMap::new();

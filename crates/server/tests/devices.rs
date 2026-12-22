@@ -5,7 +5,7 @@ use common::{day_seconds, query_of, upload, user_id, Chain, TestApp};
 use kairos_core::account;
 use kairos_core::pairing::Pairing;
 use kairos_core::pkce;
-use kairos_core::event::{Class, Kind};
+use kairos_core::event::{App, Class, Kind};
 use serde_json::json;
 
 #[tokio::test]
@@ -601,5 +601,52 @@ async fn signing_in_twice_before_any_upload_leaves_one_device_connected() {
     assert_eq!(me(&app, &tokens[1]).await.status, StatusCode::OK);
     assert_eq!(me(&app, &tokens[0]).await.status, StatusCode::UNAUTHORIZED);
     let _ = std::fs::remove_dir_all(&dir);
+    app.finish().await;
+}
+
+// The laptop's T3 Code window and the agent it works with on a Raspberry Pi, whose clock says `ahead` seconds more.
+async fn t3_code_and_a_pi(app: &TestApp, name: &str, ahead: f64, pi_first: bool) -> Vec<(String, String, String, f64)> {
+    let mut b = app.browser();
+    b.sign_in(name, &format!("{}@example.com", name.to_lowercase())).await;
+    let (laptop, pi) = (b.pair("laptop").await, b.pair("pi").await);
+    let t0 = kairos_server::util::now().floor() - 1800.0;
+    let mut here = Chain::default();
+    here.push(t0, None, Kind::Focus { class: Class::AgentApp, app: Some(App::T3Code), testing: None });
+    // Input in every second of the first two minutes.
+    for m in 1..=10 {
+        let input = if m <= 2 { "fffffffffffffff" } else { "000000000000000" };
+        here.push(t0 + 60.0 * f64::from(m), None, Kind::Present { input: Some(input.into()), keys: None, injected: None });
+    }
+    let mut there = Chain::default();
+    let prompt = Kind::Prompt { words: 35, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: Some(App::T3Code), permissions: None, text_hash: None, sent: None };
+    there.push_from(t0 + 120.0 + ahead, Some("ada/bot"), "opencode", prompt);
+    there.push_from(t0 + 240.0 + ahead, Some("ada/bot"), "opencode", Kind::ReplyDone { session: "ses_1".into(), reply_words: 230, tools: 1, files_changed: 0, model: None });
+    let mut uploads = [(laptop, here, 0.0), (pi, there, ahead)];
+    if pi_first {
+        uploads.reverse();
+    }
+    for (token, mut chain, ahead) in uploads {
+        let req = axum::http::Request::post("/api/v1/events")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("kairos-clock", (kairos_server::util::now() + ahead).to_string());
+        let body = serde_json::json!({ "events": chain.take() }).to_string();
+        assert_eq!(app.send(req.body(body.into()).unwrap()).await.status, axum::http::StatusCode::OK);
+    }
+    let user = user_id(app, &name.to_lowercase()).await;
+    let live = day_seconds(app, user).await;
+    kairos_server::credit::rebuild_user(&app.st.pool, user).await.unwrap();
+    assert_eq!(day_seconds(app, user).await, live, "a rebuild stores the same");
+    live
+}
+
+#[tokio::test]
+async fn a_prompt_typed_in_t3_code_counts_when_its_agent_runs_on_another_device() {
+    let app = TestApp::new().await;
+    for (i, (ahead, pi_first)) in [(0.0, false), (0.0, true), (200.0, false), (-45.0, true)].into_iter().enumerate() {
+        let days = t3_code_and_a_pi(&app, &format!("Ada{i}"), ahead, pi_first).await;
+        let of = |class: &str| days.iter().filter(|d| d.1 == "ada/bot" && d.2 == class).map(|d| d.3).sum::<f64>();
+        assert!((of("typing") - 60.0).abs() < 1.0 && (of("reading") - 180.0).abs() < 1.0, "clock {ahead}, pi first {pi_first}: {days:?}");
+    }
     app.finish().await;
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::antigravity;
+use crate::event::{App, Kind};
 
 // T3 Code runs Claude Code, Codex, Pi and Antigravity, so the transcript shows one kind of prompt whether a
 // person typed it in the app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's
@@ -77,7 +78,8 @@ const ITEMS: &str = "
            COALESCE(json_type(m.payload_json, '$.scheduledTaskId'), json_type(i.payload_json, '$.scheduledTaskId'),
                     json_type(m.payload_json, '$.senderThreadId'), json_type(i.payload_json, '$.senderThreadId'),
                     json_type(m.payload_json, '$.linkedSender'), json_type(i.payload_json, '$.linkedSender'),
-                    json_type(m.payload_json, '$.idleCompaction'), json_type(i.payload_json, '$.idleCompaction'))
+                    json_type(m.payload_json, '$.idleCompaction'), json_type(i.payload_json, '$.idleCompaction')),
+           (julianday(json_extract(m.payload_json, '$.createdAt')) - 2440587.5) * 86400.0
     FROM orchestration_v2_projection_provider_threads p
     LEFT JOIN orchestration_v2_projection_turn_items i ON i.provider_thread_id = p.provider_thread_id AND i.type = 'user_message'
     LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(i.payload_json, '$.messageId')
@@ -91,6 +93,8 @@ const FRESH_SECS: f64 = 15.0;
 struct Item {
     at: f64,
     typed: Option<bool>,
+    /// When the person sent it. One sent while the agent works waits in T3 Code's queue until `at`.
+    sent: Option<f64>,
 }
 
 pub struct T3Code {
@@ -125,6 +129,10 @@ impl T3Code {
     }
 
     fn check(&mut self, session: &str, after: Option<f64>, ts: f64, wait: bool) -> Option<bool> {
+        verdict(&self.items(session, ts, wait)?, after, ts)
+    }
+
+    fn items(&mut self, session: &str, ts: f64, wait: bool) -> Option<Vec<Item>> {
         if self.unknown.contains(session) {
             return None;
         }
@@ -134,7 +142,7 @@ impl T3Code {
             locked = false;
             for db in &self.dbs {
                 match items(db, session) {
-                    Ok(Some(items)) => return verdict(&items, after, ts),
+                    Ok(Some(items)) => return Some(items),
                     Ok(None) => {}
                     Err(e) => locked |= matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)),
                 }
@@ -152,6 +160,48 @@ impl T3Code {
     }
 }
 
+// T3 Code's store was written this recently: it's running, so a session it doesn't know yet may be one it just started.
+const RUNNING: Duration = Duration::from_secs(10);
+// The agent logs a prompt within seconds of T3 Code's message, or after the turn it waited for.
+const SENT_WITHIN: f64 = 600.0;
+
+/// Notes on each prompt a person sent from the T3 Code app that it came from there, whichever agent's log it is in.
+pub struct FromApp {
+    t3: T3Code,
+    /// Each session's last message a prompt was matched to.
+    used: HashMap<String, f64>,
+}
+
+impl FromApp {
+    pub fn new(dbs: Vec<PathBuf>) -> FromApp {
+        FromApp { t3: T3Code::new(dbs), used: HashMap::new() }
+    }
+
+    fn running(&self) -> bool {
+        self.t3.dbs.iter().any(|db| {
+            let wal = db.with_extension("sqlite-wal");
+            [db, &wal].iter().any(|p| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < RUNNING)))
+        })
+    }
+
+    /// `thread` is what T3 Code's store calls the session, when that isn't its id.
+    pub fn note(&mut self, ts: f64, kind: &mut Kind, thread: Option<&str>) {
+        let Kind::Prompt { session, via: via @ None, sent, .. } = kind else { return };
+        let wait = self.running();
+        let Some(items) = self.t3.items(thread.unwrap_or(session), ts, wait) else { return };
+        // Antigravity's times are whole seconds.
+        let Some(item) = items.iter().rfind(|i| i.at <= ts + 1.0).filter(|i| ts - i.at <= SENT_WITHIN) else { return };
+        // One message is one prompt, so a second prompt with no newer message was typed somewhere else, like `claude --resume`.
+        if self.used.insert(session.clone(), item.at) == Some(item.at) || item.typed != Some(true) {
+            return;
+        }
+        *via = Some(App::T3Code);
+        if sent.is_none() {
+            *sent = item.sent.filter(|at| *at < ts - 1.0);
+        }
+    }
+}
+
 // The user messages T3 Code sent into the provider session `session`, oldest first. `None` when it has no such session.
 fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
     if !db.exists() {
@@ -161,12 +211,12 @@ fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
     conn.busy_timeout(Duration::from_millis(250))?;
     let mut stmt = conn.prepare(ITEMS)?;
     let rows = stmt.query_map([session], |r| {
-        Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+        Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<f64>>(4)?))
     })?;
     let mut known = false;
     let mut out = Vec::new();
     for row in rows {
-        let (at, by, source, other) = row?;
+        let (at, by, source, other, sent) = row?;
         known = true;
         // A provider thread with no user message yet comes back as one row of nulls.
         let Some(at) = at else { continue };
@@ -174,7 +224,7 @@ fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
             (Some(by), Some(source)) => Some(by == "user" && source == "web" && other.is_none()),
             _ => None,
         };
-        out.push(Item { at, typed });
+        out.push(Item { at, typed, sent });
     }
     out.sort_by(|a, b| a.at.total_cmp(&b.at));
     Ok(known.then_some(out))
@@ -301,6 +351,41 @@ pub(crate) mod tests {
     // 2026-11-07T05:00:00Z, well in the past so nothing waits for a fresh session.
     fn secs(at: u32) -> f64 {
         1_794_027_600.0 + f64::from(at)
+    }
+
+    #[test]
+    fn a_prompt_sent_from_the_app_says_so_and_when_it_was_sent() {
+        let mut s = store("from-app");
+        s.thread_for("p1", "opencode", "ses_1");
+        s.message("p1", 10, "user", "web", "");
+        s.message("p1", 100, "user", "web", r#","createdAt":"2026-11-07T05:00:40.000Z""#);
+        s.message("p1", 200, "user", "mobile", "");
+        s.message("p1", 300, "agent", "mcp", "");
+        s.message("p1", 400, "user", "web", "");
+        s.message("p1", 500, "agent", "mcp", "");
+        s.message("p1", 520, "user", "web", "");
+        let mut app = FromApp::new(vec![s.path.clone()]);
+        let mut note = |session: &str, thread: Option<&str>, at: u32, via: Option<App>| {
+            let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent: None };
+            app.note(secs(at), &mut kind, thread);
+            let Kind::Prompt { via, sent, .. } = kind else { unreachable!() };
+            (via, sent.map(|t| (t - secs(0)).round()))
+        };
+        assert_eq!(note("ses_1", None, 11, None), (Some(App::T3Code), None));
+        assert_eq!(note("ses_1", None, 101, None), (Some(App::T3Code), Some(40.0)), "it waited behind the first one's turn");
+        assert_eq!(note("ses_1", None, 201, None), (None, None), "sent from a phone");
+        assert_eq!(note("ses_1", None, 301, None), (None, None), "sent by an agent");
+        assert_eq!(note("ses_1", None, 401, None), (Some(App::T3Code), None));
+        // The readers of Claude Code, Codex and Pi drop an agent's message, so the one at 500 never gets here.
+        assert_eq!(note("ses_1", None, 521, None), (Some(App::T3Code), None), "after an agent's");
+        assert_eq!(note("ses_1", None, 580, None), (None, None), "typed in a terminal after that");
+        assert_eq!(note("ses_2", None, 11, None), (None, None), "typed in a terminal");
+        assert_eq!(note("ses_1", None, 401, Some(App::CodexApp)), (Some(App::CodexApp), None));
+        assert_eq!(note("header-id", Some("ses_1"), 11, None), (Some(App::T3Code), None), "Pi's is the path of its log");
+        let mut app = FromApp::new(vec![s.path.clone()]);
+        let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None };
+        app.note(secs(520 + 3600), &mut kind, None);
+        assert!(matches!(kind, Kind::Prompt { via: None, .. }), "resumed in a terminal an hour later");
     }
 
     #[test]

@@ -49,6 +49,11 @@ pub const TYPED_HERE_SECS: f64 = 5.0;
 /// credit_v16 lets a reply or answer fit the window its session's prompt was typed in only when it comes at most this long
 /// after that prompt, so its credit never depends on input from further back than the server loads.
 pub const HERE_CARRY_SECS: f64 = 3600.0;
+/// credit_v17 compares times from two devices' clocks, which can be this far apart after the server set them right.
+pub const CLOCK_SLACK_SECS: f64 = 2.0;
+/// credit_v17 takes a T3 Code window that names no project to show one between two moments credited to it at most this far
+/// apart.
+pub const SHOWN_SECS: f64 = 600.0;
 /// credit_v10 reads one reply for at most this long: a 4,100-word reply at READ_WPM plus THINK_SECS.
 pub const READ_MAX_SECS: f64 = 1200.0;
 /// kairosd takes a frame every this many seconds, so one covers at most this much before it.
@@ -91,7 +96,7 @@ impl CreditClass {
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 16;
+pub const REVISION: i32 = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -110,10 +115,11 @@ pub enum Rule {
     V14,
     V15,
     V16,
+    V17,
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V16;
+    pub const CURRENT: Rule = Rule::V17;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -132,6 +138,7 @@ impl Rule {
             Rule::V14 => "credit_v14",
             Rule::V15 => "credit_v15",
             Rule::V16 => "credit_v16",
+            Rule::V17 => "credit_v17",
         }
     }
 
@@ -152,6 +159,7 @@ impl Rule {
             "v14" => Some(Rule::V14),
             "v15" => Some(Rule::V15),
             "v16" => Some(Rule::V16),
+            "v17" => Some(Rule::V17),
             _ => None,
         }
     }
@@ -173,6 +181,16 @@ impl Rule {
             Rule::V14 => credit_v14(events),
             Rule::V15 => credit_v15(events),
             Rule::V16 => credit_v16(events),
+            Rule::V17 => credit_v17(events, &[]),
+        }
+    }
+
+    /// `apply` for one device's events with those of the person's other devices (see `credit_v17`), their times on this
+    /// device's clock.
+    pub fn apply_with(self, events: &[Event], elsewhere: &[Vec<Event>]) -> Vec<Credit> {
+        match self {
+            Rule::V17 => credit_v17(events, elsewhere),
+            _ => self.apply(events),
         }
     }
 }
@@ -294,7 +312,7 @@ pub fn credit_v6(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v6_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, false, false, false, false, false, false, false, false, false, false)
+    credit_with(events, params, false, false, false, false, false, false, false, false, false, false, None)
 }
 
 /// credit_v6 made causal, so credit at a time depends only on events shortly after it and a bounded time before: a turn
@@ -306,7 +324,7 @@ pub fn credit_v7(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v7_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, false, false, false, false, false, false, false, false, false)
+    credit_with(events, params, true, false, false, false, false, false, false, false, false, false, None)
 }
 
 /// credit_v7 with what proves the person edited by hand while an agent runs taken from their editor: a file it saved (the
@@ -321,7 +339,7 @@ pub fn credit_v8(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v8_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, false, false, false, false, false, false, false, false)
+    credit_with(events, params, true, true, false, false, false, false, false, false, false, false, None)
 }
 
 /// credit_v8 where an agent app window that shows many projects fits the prompts typed in it: one whose log says the person
@@ -332,7 +350,7 @@ pub fn credit_v9(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v9_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, false, false, false, false, false, false, false)
+    credit_with(events, params, true, true, true, false, false, false, false, false, false, false, None)
 }
 
 /// credit_v9 where watching the agent work earns nothing in a terminal or test window either: while a turn runs in the
@@ -343,7 +361,7 @@ pub fn credit_v10(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v10_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, false, false, false, false, false, false)
+    credit_with(events, params, true, true, true, true, false, false, false, false, false, false, None)
 }
 
 /// credit_v10 with the typing, answering and reading of an agent event that names no project labeled with the one its
@@ -355,7 +373,7 @@ pub fn credit_v11(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v11_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, false, false, false, false, false)
+    credit_with(events, params, true, true, true, true, true, false, false, false, false, false, None)
 }
 
 /// credit_v11 where an agent turn that names no project runs in every project, so an agent started outside the folder it
@@ -366,7 +384,7 @@ pub fn credit_v12(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v12_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, false, false, false, false)
+    credit_with(events, params, true, true, true, true, true, true, false, false, false, false, None)
 }
 
 /// credit_v12 where a prompt's typing window ends when the person sent it, not when the harness wrote it, for a harness whose
@@ -377,7 +395,7 @@ pub fn credit_v13(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v13_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true, false, false, false)
+    credit_with(events, params, true, true, true, true, true, true, true, false, false, false, None)
 }
 
 /// credit_v13 where a reply gets THINK_SECS only when the person's prompt came before it: a reply that follows another of its
@@ -388,7 +406,7 @@ pub fn credit_v14(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v14_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true, true, false, false)
+    credit_with(events, params, true, true, true, true, true, true, true, true, false, false, None)
 }
 
 /// credit_v14 plus making time: the seconds a frame covers while the person was present, from when its window came to
@@ -399,7 +417,7 @@ pub fn credit_v15(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v15_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true, true, true, false)
+    credit_with(events, params, true, true, true, true, true, true, true, true, true, false, None)
 }
 
 /// credit_v15 where an agent terminal that shows no project fits the prompts typed in it, as an agent app does in credit_v9:
@@ -414,11 +432,119 @@ pub fn credit_v16(events: &[Event]) -> Vec<Credit> {
 }
 
 pub fn credit_v16_with(events: &[Event], params: &V6Params) -> Vec<Credit> {
-    credit_with(events, params, true, true, true, true, true, true, true, true, true, true)
+    credit_with(events, params, true, true, true, true, true, true, true, true, true, true, None)
+}
+
+/// credit_v16 where a prompt typed in T3 Code here counts when its agent runs on another of the person's devices, whose log
+/// has it. `elsewhere` has each other device's events. See `joined` for which of them count here. With none it is
+/// credit_v16.
+pub fn credit_v17(events: &[Event], elsewhere: &[Vec<Event>]) -> Vec<Credit> {
+    credit_v17_with(events, elsewhere, &V6Params::default())
+}
+
+pub fn credit_v17_with(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> Vec<Credit> {
+    let (all, typed_here) = joined(events, elsewhere, params);
+    credit_with(if all.is_empty() { events } else { &all }, params, true, true, true, true, true, true, true, true, true, true, Some(&typed_here))
+}
+
+/// The prompts credit_v17 found were typed here though another device has them, by session and time.
+type TypedHere = HashSet<(String, u64)>;
+
+// The session of an event that says how a turn went, not what it changed.
+fn turn_session(kind: &Kind) -> Option<&str> {
+    kind.session().filter(|_| !matches!(kind, Kind::AgentEdit { .. } | Kind::AgentCommit { .. }))
+}
+
+/// This device's events with the turns of other devices the person worked on from this one, or none when there are none. A
+/// prompt whose log says it was sent from the T3 Code app is typed here when T3 Code was in front with input in the
+/// TYPED_HERE_SECS before it. Its turn counts here, and so do the session's turns that begin within HERE_CARRY_SECS of it,
+/// though a prompt sent from elsewhere has no words to type. One that names no project is labeled by that device's edits
+/// (see `fills`). A turn two devices have counts once. When this is one of them (it copies the other's agent logs over ssh)
+/// it is this one's, which learns from the other that T3 Code sent the prompt.
+fn joined(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> (Vec<Event>, TypedHere) {
+    let from_t3 = |e: &Event| matches!(&e.kind, Kind::Prompt { via: Some(App::T3Code), .. });
+    let mut typed_here = TypedHere::new();
+    if !elsewhere.iter().flatten().any(from_t3) {
+        return (Vec::new(), typed_here);
+    }
+    let mut ev: Vec<&Event> = events.iter().collect();
+    ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let spans = focus_spans(&focuses(&ev), &apps(&ev));
+    let presents = presents(&ev);
+    let input = typing_base(&presents, &union(presents.iter().map(|p| (p.0, p.1)).collect()));
+    // Each session's prompts, and which of this device's own the other device says T3 Code sent, and when.
+    let mut have: HashMap<&str, Vec<f64>> = HashMap::new();
+    let mut told: HashMap<(&str, u64), Option<f64>> = HashMap::new();
+    for e in &ev {
+        if let Kind::Prompt { session, .. } = &e.kind {
+            have.entry(session).or_default().push(e.ts);
+        }
+    }
+    let mut out = Vec::new();
+    for theirs in elsewhere {
+        let mut theirs: Vec<&Event> = theirs.iter().collect();
+        theirs.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        let labels = fills(&theirs);
+        // Each session's last prompt typed here, and its last prompt when that one's turn counts here.
+        let mut state: HashMap<&str, (f64, Option<f64>)> = HashMap::new();
+        let mut new: Vec<(&str, f64)> = Vec::new();
+        for (e, label) in theirs.into_iter().zip(labels) {
+            let Some(id) = turn_session(&e.kind) else { continue };
+            let (last, turn) = state.entry(id).or_insert((f64::NEG_INFINITY, None));
+            let mut here = false;
+            if let Kind::Prompt { sent, .. } = &e.kind {
+                if let Some(at) = have.get(id).and_then(|h| h.iter().find(|at| (*at - e.ts).abs() <= CLOCK_SLACK_SECS)) {
+                    if from_t3(e) {
+                        told.insert((id, at.to_bits()), *sent);
+                    }
+                    *turn = None;
+                    continue;
+                }
+                let at = sent_at(*sent, e.ts, params.lookback_secs);
+                here = from_t3(e) && input_in(&spans, &input, at - TYPED_HERE_SECS - CLOCK_SLACK_SECS, at + CLOCK_SLACK_SECS, |s| s.app == Some(App::T3Code));
+                if here {
+                    *last = e.ts;
+                    typed_here.insert((id.to_string(), e.ts.to_bits()));
+                }
+                *turn = (e.ts - *last <= HERE_CARRY_SECS).then_some(e.ts);
+                if turn.is_some() {
+                    new.push((id, e.ts));
+                }
+            }
+            if turn.is_none_or(|at| e.ts - at > TURN_MAX_SECS) {
+                continue;
+            }
+            let mut e = Event { project: label.map(str::to_string), ..e.clone() };
+            if let Kind::Prompt { words, via, .. } = &mut e.kind {
+                if !here {
+                    (*words, *via) = (0, None);
+                }
+            }
+            out.push(e);
+        }
+        for (id, at) in new {
+            have.entry(id).or_default().push(at);
+        }
+    }
+    if out.is_empty() && told.is_empty() {
+        return (Vec::new(), typed_here);
+    }
+    let own = events.iter().map(|e| {
+        let mut e = e.clone();
+        let ts = e.ts;
+        if let Kind::Prompt { session, via: via @ None, sent, .. } = &mut e.kind {
+            if let Some(at) = told.get(&(session.as_str(), ts.to_bits())) {
+                (*via, *sent) = (Some(App::T3Code), sent.or(*at));
+            }
+        }
+        e
+    });
+    let all = own.chain(out).collect();
+    (all, typed_here)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool, v15: bool, v16: bool) -> Vec<Credit> {
+fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool, v15: bool, v16: bool, v17: Option<&TypedHere>) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
@@ -431,7 +557,7 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
     let presence = union(presents.iter().map(|p| (p.0, p.1)).collect());
     let spans = focus_spans(&focus, &if v9 { apps(&ev) } else { Vec::new() });
     let input = typing_base(&presents, &presence);
-    let typed = if v9 { typed_in_apps(&ev, &spans, &input, params.lookback_secs, v16) } else { Typed::new() };
+    let typed = if v9 { typed_in_apps(&ev, &spans, &input, params.lookback_secs, v16, v17) } else { Typed::new() };
     let turns = running_turns(&ev, params, v7);
     let evidence = if v8 { editor_evidence(&ev, &turns, params, v12) } else { edit_evidence(&ev, &turns, params, v7) };
     let v5 = presence_credits(&focus, &presence, class_v5);
@@ -450,6 +576,8 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
         without(resolve(vec![typing_l, answers_l, editing.clone(), terminal.clone(), testing.clone(), making.clone(), reading_l]), &pauses)
     });
     let credited = without(resolve(vec![typing, answers, editing, terminal, testing, making, reading]), &pauses);
+    let shown = v17.map(|_| shown(&credited, &spans)).unwrap_or_default();
+    let spans = if shown.is_empty() { spans } else { named_by(spans, &shown) };
     let out = if v8 {
         bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs, v12, v15)
     } else {
@@ -459,6 +587,54 @@ fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool
         Some(labeled) => relabel(out, &labeled),
         None => out,
     }
+}
+
+// Whether it is a T3 Code window that names no project.
+fn unnamed(s: &Span) -> bool {
+    s.app == Some(App::T3Code) && s.project.is_none()
+}
+
+/// Which project T3 Code's windows that name none showed when, as far as the credit earned in them says: one fits a prompt
+/// or a reply only when it's where that was typed, so it shows that one's project then, and between two of the same
+/// project at most SHOWN_SECS apart. For credit_v17's bridging.
+fn shown(credited: &[Credit], spans: &[Span]) -> Vec<(f64, f64, String)> {
+    let mut out: Vec<(f64, f64, Option<&str>)> = Vec::new();
+    for s in spans.iter().filter(|s| unnamed(s)) {
+        for c in credited[credited.partition_point(|c| c.end <= s.start)..].iter().take_while(|c| c.start < s.end) {
+            if !matches!(c.class, CreditClass::Typing | CreditClass::Reading) {
+                continue;
+            }
+            let (start, end) = (c.start.max(s.start), c.end.min(s.end));
+            match out.last_mut() {
+                Some(l) if l.2 == c.project.as_deref() && start - l.1 <= SHOWN_SECS => l.1 = l.1.max(end),
+                _ => out.push((start, end, c.project.as_deref())),
+            }
+        }
+    }
+    out.into_iter().filter_map(|(start, end, p)| Some((start, end, p?.to_string()))).collect()
+}
+
+fn named_by<'a>(spans: Vec<Span<'a>>, shown: &'a [(f64, f64, String)]) -> Vec<Span<'a>> {
+    let mut out = Vec::with_capacity(spans.len());
+    for s in spans {
+        if !unnamed(&s) {
+            out.push(s);
+            continue;
+        }
+        let mut cur = s.start;
+        for (start, end, project) in shown[shown.partition_point(|x| x.1 <= s.start)..].iter().take_while(|x| x.0 < s.end) {
+            let (start, end) = (start.max(cur), end.min(s.end));
+            if start > cur {
+                out.push(Span { start: cur, end: start, ..s });
+            }
+            out.push(Span { start, end, project: Some(project), ..s });
+            cur = end;
+        }
+        if cur < s.end {
+            out.push(Span { start: cur, ..s });
+        }
+    }
+    out
 }
 
 type Labeled<'a> = Vec<(Credit, Option<&'a str>)>;
@@ -541,33 +717,46 @@ fn apps(ev: &[&Event]) -> Vec<(f64, Option<App>)> {
 enum Here {
     App(App),
     Terminal,
+    /// T3 Code while its window names no project (credit_v17).
+    Unnamed,
 }
 
 // Where each prompt typed in such a window was typed, by session and time.
 type Typed<'a> = HashMap<(&'a str, u64), Here>;
 
-// credit_v16 looks at the seconds before the person sent the prompt, where its log says (see credit_v13).
-fn typed_in_apps<'a>(ev: &[&'a Event], spans: &[Span], input: &[Interval], lookback: f64, v16: bool) -> Typed<'a> {
+// When the person sent a prompt that came at `ts`, where its log says (see credit_v13).
+fn sent_at(sent: Option<f64>, ts: f64, lookback: f64) -> f64 {
+    sent.filter(|s| *s >= ts - lookback && *s <= ts).unwrap_or(ts)
+}
+
+// Whether there was input in [lo, hi) with a window in front that `fits`.
+fn input_in(spans: &[Span], input: &[Interval], lo: f64, hi: f64, fits: impl Fn(&Span) -> bool) -> bool {
+    let first = spans.partition_point(|s| s.end <= lo);
+    spans[first..].iter().take_while(|s| s.start < hi).any(|s| fits(s) && !within(input, s.start.max(lo), s.end.min(hi)).is_empty())
+}
+
+// credit_v16 looks at the seconds before the person sent the prompt. `v17` has the prompts from other devices it
+// checked already. A window that names its project fits T3 Code's prompts on this device by that.
+fn typed_in_apps<'a>(ev: &[&'a Event], spans: &[Span], input: &[Interval], lookback: f64, v16: bool, v17: Option<&TypedHere>) -> Typed<'a> {
     let mut out = Typed::new();
     for e in ev {
         let Kind::Prompt { session, via, sent, .. } = &e.kind else { continue };
+        if v17.is_some_and(|t| !t.is_empty() && t.contains(&(session.clone(), e.ts.to_bits()))) {
+            out.insert((session.as_str(), e.ts.to_bits()), Here::App(App::T3Code));
+            continue;
+        }
         let here = match via {
-            Some(app) => Here::App(*app),
-            None if v16 && e.project.is_some() => Here::Terminal,
-            None => continue,
+            Some(App::T3Code) if v17.is_some() => Here::Unnamed,
+            Some(app) if *app != App::T3Code => Here::App(*app),
+            _ if v16 && e.project.is_some() => Here::Terminal,
+            _ => continue,
         };
-        let at = sent.filter(|s| v16 && *s >= e.ts - lookback && *s <= e.ts).unwrap_or(e.ts);
-        let lo = at - TYPED_HERE_SECS;
-        let first = spans.partition_point(|s| s.end <= lo);
+        let at = if v16 { sent_at(*sent, e.ts, lookback) } else { e.ts };
         let window = match here {
-            Here::App(_) => Class::AgentApp,
             Here::Terminal => Class::AgentTerminal,
+            _ => Class::AgentApp,
         };
-        let typed_here = spans[first..]
-            .iter()
-            .take_while(|s| s.start < at)
-            .any(|s| s.class == window && is_here(s, Some(here)) && !within(input, s.start.max(lo), s.end.min(at)).is_empty());
-        if typed_here {
+        if input_in(spans, input, at - TYPED_HERE_SECS, at, |s| s.class == window && is_here(s, Some(here))) {
             out.insert((session.as_str(), e.ts.to_bits()), here);
         }
     }
@@ -586,6 +775,7 @@ type HereOf<'a> = HashMap<&'a str, (Option<Here>, f64)>;
 // after it).
 fn carried(here_of: &HereOf, session: &str, at: f64, v16: bool) -> Option<Here> {
     here_of.get(session).and_then(|&(here, prompt)| if v16 && at - prompt > HERE_CARRY_SECS { None } else { here })
+        .map(|here| if here == Here::App(App::T3Code) { Here::Unnamed } else { here })
 }
 
 // The window is the kind a prompt was typed in.
@@ -593,6 +783,7 @@ fn is_here(s: &Span, here: Option<Here>) -> bool {
     match here {
         Some(Here::App(app)) => s.app == Some(app),
         Some(Here::Terminal) => s.class == Class::AgentTerminal && s.project.is_none(),
+        Some(Here::Unnamed) => unnamed(s),
         None => false,
     }
 }
@@ -788,6 +979,7 @@ fn outside(list: &[Interval], lo: f64, hi: f64) -> Vec<Interval> {
     out
 }
 
+#[derive(Clone, Copy)]
 struct Span<'a> {
     start: f64,
     end: f64,
@@ -1058,7 +1250,7 @@ fn reading_credits_v6<'a>(
                 let mut at = x;
                 while at < stop {
                     let strong = |i: usize| is_agent(span.class) && span.project.is_some() && replies[i].project == span.project;
-                    let typed_here = |i: usize| matches!(replies[i].here, Some(Here::App(_))) && is_here(span, replies[i].here);
+                    let typed_here = |i: usize| matches!(replies[i].here, Some(Here::App(_) | Here::Unnamed)) && is_here(span, replies[i].here);
                     // credit_v16: one that fits only because it was typed in an agent terminal that shows no project comes
                     // after those whose project the window fits.
                     let borrowed = |i: usize| replies[i].here == Some(Here::Terminal) && !project_fits(replies[i].project, span.project, v7);

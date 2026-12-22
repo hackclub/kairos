@@ -52,6 +52,10 @@ pub trait Source: Send {
     fn harness_of(&self, _found: &Found) -> &'static str {
         self.harness()
     }
+    /// What T3 Code's store calls `session`, when that isn't its id.
+    fn t3_thread(&self, _session: &str) -> Option<String> {
+        None
+    }
     fn poll(&mut self) -> Vec<Found>;
     /// The counts since the last call.
     fn health(&mut self) -> Health {

@@ -59,6 +59,11 @@ const SECTIONS: &[(&str, &str)] = &[
          FROM device_networks n JOIN devices d ON d.id = n.device_id WHERE d.user_id = $1 ORDER BY n.device_id, n.since",
     ),
     (
+        "device_clocks",
+        "SELECT json_build_object('device_id', c.device_id, 'since', c.since, 'skew', c.skew)
+         FROM device_clocks c JOIN devices d ON d.id = c.device_id WHERE d.user_id = $1 ORDER BY c.device_id, c.since",
+    ),
+    (
         "receipts",
         "SELECT json_build_object('device_id', r.device_id, 'seq', r.seq, 'ts', r.ts, 'server_ts', r.server_ts, 'valid', r.valid)
          FROM receipts r JOIN devices d ON d.id = r.device_id WHERE d.user_id = $1 ORDER BY r.device_id, r.seq",

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use kairos_core::event::{Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{editor_folders_version, loose_project, project_of, save_editor_folders, Project};
+use kairos_core::sources::t3code::{self, FromApp};
 use kairos_core::sources::{self, Found, Health};
 use serde_json::{Map, Value};
 
@@ -223,6 +224,7 @@ impl Logs {
         &self,
         srcs: &mut [Box<dyn sources::Source>],
         mut wsl: Option<&mut crate::wsl::Readers>,
+        t3: &mut FromApp,
         projects: &mut Lookups,
         saved_at: &mut Option<Instant>,
     ) {
@@ -241,7 +243,9 @@ impl Logs {
             // Read after the poll: anything it found was written before this, so a folder
             // excluded in the meantime is already on the list.
             let ex = self.excluded.current();
-            for f in found {
+            for mut f in found {
+                let thread = f.kind.session().and_then(|id| s.t3_thread(id));
+                t3.note(f.ts, &mut f.kind, thread.as_deref());
                 if let (Some(session), Some(cwd)) = (f.kind.session(), f.cwd.as_deref()) {
                     self.sessions.note(session, cwd);
                 }
@@ -287,6 +291,7 @@ impl Logs {
     }
 
     fn run(&self, mut srcs: Vec<Box<dyn sources::Source>>, mut wsl: Option<crate::wsl::Readers>, saved: Value) {
+        let mut t3 = FromApp::new(t3code::default_dbs());
         let mut projects = Lookups::new();
         let mut saved_at = None;
         let mut sessions_saved = Instant::now();
@@ -300,7 +305,7 @@ impl Logs {
             if wsl.is_none() {
                 srcs.extend(crate::remote::found());
             }
-            self.poll(&mut srcs, wsl.as_mut(), &mut projects, &mut saved_at);
+            self.poll(&mut srcs, wsl.as_mut(), &mut t3, &mut projects, &mut saved_at);
             if wsl.is_none() {
                 if health_at.elapsed() >= HEALTH_EVERY {
                     self.report();
@@ -518,7 +523,7 @@ mod tests {
         let wsl = thread::spawn(move || {
             let source = One { name: "codex@wsl:running", cwd: Some(ab), block: Some((started, release)), health: Health::default() };
             let mut wsl = crate::wsl::Readers::new(other.state_path.with_file_name("wsl"));
-            other.poll(&mut [Box::new(source)], Some(&mut wsl), &mut Lookups::new(), &mut None);
+            other.poll(&mut [Box::new(source)], Some(&mut wsl), &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None);
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut native: [Box<dyn sources::Source>; 1] = [Box::new(One {
@@ -527,13 +532,13 @@ mod tests {
         let mut saved = Some(Instant::now());
         let tmp = logs.state_path.with_extension("json.tmp");
         fs::create_dir(&tmp).unwrap();
-        logs.poll(&mut native, None, &mut Lookups::new(), &mut saved);
+        logs.poll(&mut native, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut saved);
         assert!(saved.is_none());
         assert!(matches!(rx.try_recv(), Ok(Msg::Event(e)) if e.kind.session() == Some("codex")));
         assert_eq!(logs.sessions.cwd("codex"), Some(a));
         assert_eq!(logs.status.read().unwrap().readers["codex"].read, 1);
         fs::remove_dir(tmp).unwrap();
-        logs.poll(&mut native, None, &mut Lookups::new(), &mut saved);
+        logs.poll(&mut native, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut saved);
         let disk = || serde_json::from_slice::<Value>(&fs::read(&logs.state_path).unwrap()).unwrap();
         assert_eq!(disk(), json!({"codex":true}));
         unblock.send(()).unwrap();

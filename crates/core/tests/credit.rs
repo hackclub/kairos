@@ -1,6 +1,6 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
@@ -762,7 +762,7 @@ fn pinned_v16_events() -> Vec<Event> {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v16_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (16, "6aaa8dc5f74aa2829110d8d3b95e4b001dd697a4ab6c9b9d1f7432ea48fb5774".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (17, "6aaa8dc5f74aa2829110d8d3b95e4b001dd697a4ab6c9b9d1f7432ea48fb5774".to_string()), "{out}");
 }
 
 // An agent terminal in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a 35
@@ -786,8 +786,159 @@ fn v16_a_prompt_typed_in_an_agent_terminal_that_shows_no_project_fits_it() {
     assert_eq!(typed_and_read(&credit_v15(&events)), (0.0, 0.0));
     let v16 = credit_v16(&events);
     assert_eq!(typed_and_read(&v16), (60.0, 180.0), "35 words at 35 wpm; 230 words at 230 wpm and 120 s to think");
-    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 16));
+    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 17));
     assert_eq!(Rule::V16.apply(&events), v16);
+}
+
+// T3 Code in front from 0 showing `shows`, the person's input every second for `typing` seconds.
+fn in_t3_code(shows: Option<&str>, typing: u32) -> Vec<Event> {
+    let mut events = vec![ev(0.0, shows, Kind::Focus { class: Class::AgentApp, app: Some(App::T3Code), testing: None })];
+    let inputs = active(0.0, typing);
+    events.extend((1..=10).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
+    events
+}
+
+fn t3_prompt(ts: f64, session: &str, via: Option<App>, sent: Option<f64>) -> Event {
+    ev(ts, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent })
+}
+
+// What an agent on another device logs: a 35 word prompt at 100 and a 230 word reply at 200.
+fn on_the_server(via: Option<App>) -> Vec<Event> {
+    vec![t3_prompt(100.0, "pi", via, None), reply_of(200.0, "pi", Some("o/r"), 230)]
+}
+
+const T3: Option<App> = Some(App::T3Code);
+
+#[test]
+fn v17_a_prompt_typed_in_t3_code_here_counts_when_its_agent_runs_on_another_device() {
+    let here = in_t3_code(None, 100);
+    let both = credit_v17(&here, &[on_the_server(T3)]);
+    assert_eq!(typed_and_read(&both), (60.0, 180.0), "35 words at 35 wpm; 230 words at 230 wpm and 120 s to think");
+    assert_eq!(total_credit_secs(&both), 240.0, "nothing while the agent works");
+    assert_eq!(credit_v17(&here, &[]), vec![], "this device alone");
+    assert_eq!(credit_v17(&on_the_server(T3), &[]), vec![], "that one alone");
+    assert_eq!(credit_v17(&on_the_server(T3), &[here.clone()]), vec![], "nor there, with this one's");
+    assert_eq!((Rule::parse("v17"), Rule::V17.name()), (Some(Rule::V17), "credit_v17"));
+    assert_eq!(Rule::V17.apply_with(&here, &[on_the_server(T3)]), both);
+    assert_eq!(typed_and_read(&credit_v17(&in_t3_code(Some("o/r"), 100), &[on_the_server(T3)])), (60.0, 180.0), "the project is on both");
+}
+
+#[test]
+fn v17_needs_the_app_in_front_with_input_just_before_the_prompt() {
+    let nothing = |here: &[Event], there: Vec<Event>, why: &str| assert_eq!(credit_v17(here, &[there]), vec![], "{why}");
+    nothing(&in_t3_code(None, 90), on_the_server(T3), "sent from elsewhere");
+    nothing(&in_t3_code(None, 100), on_the_server(None), "not from the app: a terminal there, an agent, a phone");
+    nothing(&in_t3_code(None, 100), on_the_server(Some(App::CodexApp)), "another app");
+    let mut codex = in_t3_code(None, 100);
+    codex[0] = ev(0.0, None, Kind::Focus { class: Class::AgentApp, app: Some(App::CodexApp), testing: None });
+    nothing(&codex, on_the_server(T3), "another app in front");
+    // Its reply can't be read while the window shows a project of this device.
+    let other = credit_v17(&in_t3_code(Some("x/y"), 100), &[on_the_server(T3)]);
+    assert_eq!(typed_and_read(&other), (60.0, 0.0));
+}
+
+#[test]
+fn v17_goes_by_when_the_prompt_was_sent_and_allows_for_two_clocks() {
+    let typed = |typing: u32, at: f64, sent: Option<f64>| typed_and_read(&credit_v17(&in_t3_code(None, typing), &[vec![t3_prompt(at, "pi", T3, sent)]])).0;
+    assert_eq!(typed(100, 180.0, None), 0.0);
+    assert_eq!(typed(100, 180.0, Some(100.0)), 60.0, "it waited in the queue");
+    assert_eq!(typed(100, 106.0, None), 60.0, "that clock is ahead");
+    assert_eq!(typed(100, 108.0, None), 0.0);
+}
+
+#[test]
+fn v17_later_turns_of_a_session_typed_here_count_without_typing() {
+    // Sent from a phone, then read here.
+    let there = |at: f64| vec![t3_prompt(100.0, "pi", T3, None), t3_prompt(at, "pi", None, None), reply_of(at + 20.0, "pi", Some("o/r"), 230)];
+    let read = |shows, at| {
+        let mut here = in_t3_code(shows, 100);
+        here.extend((1..=10).map(|m| present(at + 60.0 * f64::from(m))));
+        typed_and_read(&credit_v17(&here, &[there(at)]))
+    };
+    assert_eq!(read(Some("o/r"), 300.0), (60.0, 180.0));
+    assert_eq!(read(Some("o/r"), 100.0 + HERE_CARRY_SECS + 60.0), (60.0, 0.0));
+}
+
+#[test]
+fn v17_bridges_in_a_t3_code_window_that_names_no_project() {
+    // Typed from 40 to 100 and from 200 to 260, with input all along.
+    let bridged = |second: &str, two: bool| {
+        let here = in_t3_code(None, 600);
+        let prompts = vec![t3_prompt(100.0, "pi", T3, None), Event { project: Some(second.into()), ..t3_prompt(260.0, "pi", T3, None) }];
+        let credits = if two { credit_v17(&here, &[prompts]) } else { credit_v17(&[here, prompts].concat(), &[]) };
+        credits.iter().filter(|c| c.class == CreditClass::Bridge).map(|c| c.end - c.start).sum::<f64>()
+    };
+    for two in [false, true] {
+        assert_eq!(bridged("o/r", two), 100.0);
+        assert_eq!(bridged("x/y", two), 0.0, "it showed another project by then");
+    }
+}
+
+#[test]
+fn v17_a_turn_counts_for_four_hours_after_its_prompt() {
+    let read = |at: f64| {
+        let mut here = in_t3_code(Some("o/r"), 100);
+        here.extend((1..=10).map(|m| present(at + 60.0 * f64::from(m))));
+        typed_and_read(&credit_v17(&here, &[vec![t3_prompt(100.0, "pi", T3, None), reply_of(at, "pi", Some("o/r"), 230)]]))
+    };
+    assert_eq!(read(100.0 + 4.0 * 3600.0), (60.0, 180.0));
+    assert_eq!(read(160.0 + 4.0 * 3600.0), (60.0, 0.0));
+}
+
+#[test]
+fn v17_a_prompt_that_names_no_project_is_labeled_by_the_other_devices_edits() {
+    let mut there = on_the_server(T3);
+    there.iter_mut().for_each(|e| e.project = None);
+    there.push(ev(150.0, Some("o/r"), Kind::AgentEdit { session: "pi".into(), path: "src/a.rs".into(), added: 1, removed: 0 }));
+    let credits = credit_v17(&in_t3_code(None, 100), &[there]);
+    assert_eq!(typed_and_read(&credits), (60.0, 180.0));
+    assert!(credits.iter().all(|c| c.project.as_deref() == Some("o/r")), "{credits:?}");
+}
+
+#[test]
+fn v17_counts_a_session_two_devices_have_once() {
+    let here = in_t3_code(None, 100);
+    let once = credit_v17(&here, &[on_the_server(T3)]);
+    assert_eq!(credit_v17(&here, &[on_the_server(T3), on_the_server(T3)]), once);
+    let mut copied = here.clone();
+    copied.extend(on_the_server(None));
+    assert_eq!(credit_v17(&copied, &[on_the_server(T3)]), credit_v17(&[here.clone(), on_the_server(T3)].concat(), &[]), "copied over ssh, it learns T3 Code sent it");
+    assert_eq!(typed_and_read(&credit_v17(&copied, &[on_the_server(T3)])), (60.0, 180.0));
+    assert_eq!(credit_v17(&copied, &[on_the_server(None)]), credit_v16(&copied));
+    // An earlier turn of the session copied here takes nothing from this one.
+    let mut before = here.clone();
+    before.push(t3_prompt(-90_000.0, "pi", None, None));
+    assert_eq!(typed_and_read(&credit_v17(&before, &[on_the_server(T3)])), (60.0, 180.0));
+}
+
+#[test]
+fn v17_credit_in_another_window_does_not_say_what_t3_code_shows() {
+    // Typed in an editor's project window on both sides of a stretch in T3 Code.
+    let work = |t: f64, class, app| ev(t, if app == T3 { None } else { Some("o/r") }, Kind::Focus { class, app, testing: None });
+    let mut events = vec![work(0.0, Class::AgentTerminal, None), work(110.0, Class::AgentApp, T3), work(190.0, Class::AgentTerminal, None)];
+    let inputs = active(0.0, 600);
+    events.extend((1..=10).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
+    events.extend([t3_prompt(100.0, "s", None, None), t3_prompt(260.0, "s", None, None)]);
+    assert_eq!(credit_v17(&events, &[]), credit_v16(&events));
+}
+
+#[test]
+fn v17_is_v16_without_t3_code() {
+    let events = pinned_v16_events();
+    assert_eq!(credit_v17(&events, &[]), credit_v16(&events));
+}
+
+#[test]
+fn v17_t3_code_on_this_device_fits_its_prompts_when_its_window_names_no_project() {
+    let on = |shows, via| {
+        let mut events = in_t3_code(shows, 100);
+        events.extend(on_the_server(via));
+        typed_and_read(&credit_v17(&events, &[]))
+    };
+    assert_eq!(on(None, T3), (60.0, 180.0));
+    assert_eq!(on(None, None), (0.0, 0.0), "typed in a terminal, sent by an agent");
+    assert_eq!(on(Some("o/r"), T3), (60.0, 180.0));
+    assert_eq!(on(Some("x/y"), T3), (0.0, 0.0), "the window shows another project");
 }
 
 #[test]
@@ -967,7 +1118,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V16);
+    assert_eq!(Rule::CURRENT, Rule::V17);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));

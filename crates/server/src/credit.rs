@@ -7,12 +7,12 @@ use anyhow::Result;
 use chrono::{DateTime, Days, NaiveDate, TimeZone};
 use chrono_tz::Tz;
 use futures_util::{pin_mut, TryStreamExt};
-use kairos_core::credit::{agent_turns, filled_projects, unsettled_labels, Rule, FILL_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
-use kairos_core::event::{Event, Kind};
+use kairos_core::credit::{agent_turns, filled_projects, unsettled_labels, Rule, CLOCK_SLACK_SECS, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
+use kairos_core::event::{App, Event, Kind};
 use kairos_core::{union, Interval, IntervalSet};
 use serde_json::Value;
 use tokio_postgres::types::{Json, ToSql};
-use tokio_postgres::Transaction;
+use tokio_postgres::{GenericClient, Transaction};
 
 pub const RULE: Rule = Rule::CURRENT;
 // Spans that end more than SETTLE before a batch's first event are final, so a new event may only change credit that
@@ -31,6 +31,11 @@ const AGENT_CONTEXT: f64 = 24.0 * 3600.0;
 // cut started up to two TURN_MAX before it and took its project from a start one more TURN_MAX before that, and a turn is
 // labeled by the edits FILL before its prompt, which is up to TURN_MAX before the start.
 const EDIT_CONTEXT: f64 = 3.0 * TURN_MAX_SECS + FILL_SECS;
+// A reply on another device counts here when it came up to TURN_MAX after its prompt and a prompt of its session was typed
+// here up to HERE_CARRY before that one (credit_v17), so then this much is loaded: the last part finds where it was typed.
+const JOIN_CONTEXT: f64 = CONTEXT + TURN_MAX_SECS + HERE_CARRY_SECS + 900.0;
+// Two devices' clocks can be this far apart where a query only looks for a device to join with.
+const CLOCK_ROOM: f64 = 86_400.0;
 /// Stored spans are split to at most this length so range queries can bound start_ts.
 pub const MAX_SPAN: f64 = 6.0 * 3600.0;
 
@@ -77,7 +82,105 @@ fn split(start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> {
 
 /// Runs inside the upload transaction, which holds the device row lock.
 pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64) -> Result<()> {
-    recompute_device_inner(tx, device_id, user_id, from, to, true).await
+    recompute_device_inner(tx, device_id, user_id, from, to, true).await?;
+    // What an agent did here can count on the device the person typed to it from (credit_v17).
+    let viewers = t3_viewers(tx, device_id, user_id, from).await?;
+    if viewers.is_empty() {
+        return Ok(());
+    }
+    let from = from.min(unsettled(tx, device_id, from).await?.0);
+    for (id, clock) in viewers {
+        recompute_device_inner(tx, id, user_id, clock.shift(from), clock.shift(to), true).await?;
+    }
+    Ok(())
+}
+
+/// Turns times on one device's clock into another's, by how far each was behind the server's (see `networks::clock`).
+pub struct Clock {
+    of: Vec<(f64, f64)>,
+    to: Vec<(f64, f64)>,
+}
+
+impl Clock {
+    async fn between(c: &(impl GenericClient + Sync), of: i64, to: i64) -> Result<Clock> {
+        let rows = c.query("SELECT device_id, since, skew FROM device_clocks WHERE device_id IN ($1, $2) ORDER BY since", &[&of, &to]).await?;
+        let rows_of = |id: i64| rows.iter().filter(|r| r.get::<_, i64>(0) == id).map(|r| (r.get(1), r.get(2))).collect();
+        Ok(Clock { of: rows_of(of), to: rows_of(to) })
+    }
+
+    fn back(self) -> Clock {
+        Clock { of: self.to, to: self.of }
+    }
+
+    pub fn shift(&self, t: f64) -> f64 {
+        let of = self.of[..self.of.partition_point(|r| r.0 <= t)].last().or(self.of.first());
+        let Some(at) = of.map(|r| t + r.1) else { return t };
+        let to = self.to.iter().rfind(|r| r.0 + r.1 <= at).or(self.to.first());
+        // Closer than this the rule allows for, and what an upload takes to get here is in both.
+        to.map(|r| at - r.1).filter(|x| (x - t).abs() > CLOCK_SLACK_SECS).unwrap_or(t)
+    }
+}
+
+/// The person's other devices that had T3 Code in front around what this one sent from `from` on, when an agent here got
+/// a prompt from the T3 Code app.
+pub async fn t3_viewers(c: &(impl GenericClient + Sync), device_id: i64, user_id: i64, from: f64) -> Result<Vec<(i64, Clock)>> {
+    let rows = c
+        .query(
+            "SELECT d.id FROM devices d WHERE d.user_id = $1 AND d.id <> $2
+                AND EXISTS (SELECT 1 FROM events e WHERE e.device_id = $2 AND e.kind = 'prompt' AND e.ts >= $3 AND e.body->>'via' = 't3_code')
+                AND (EXISTS (SELECT 1 FROM events e WHERE e.device_id = d.id AND e.kind = 'focus' AND e.ts >= $3 AND e.body->>'app' = 't3_code')
+                  OR 't3_code' = (SELECT e.body->>'app' FROM events e WHERE e.device_id = d.id AND e.kind = 'focus' AND e.ts < $3 ORDER BY e.ts DESC, e.seq DESC LIMIT 1))
+             ORDER BY d.id",
+            &[&user_id, &device_id, &(from - TURN_MAX_SECS - HERE_CARRY_SECS - CLOCK_ROOM)],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id = r.get(0);
+        out.push((id, Clock::between(c, device_id, id).await?));
+    }
+    Ok(out)
+}
+
+/// The person's other devices where an agent got a prompt from the T3 Code app since `since`.
+pub async fn t3_hosts(c: &(impl GenericClient + Sync), device_id: i64, user_id: i64, since: f64) -> Result<Vec<i64>> {
+    let rows = c
+        .query(
+            "SELECT d.id FROM devices d WHERE d.user_id = $1 AND d.id <> $2
+                AND EXISTS (SELECT 1 FROM events e WHERE e.device_id = d.id AND e.kind = 'prompt' AND e.ts >= $3 AND e.body->>'via' = 't3_code')
+             ORDER BY d.id",
+            &[&user_id, &device_id, &(since - CLOCK_ROOM)],
+        )
+        .await?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
+/// What each of `hosts`' agents were asked and answered in [since, until), and the edits that name their projects, on this
+/// device's clock, with each event's seq: `Rule::apply_with`'s `elsewhere`.
+pub async fn t3_turns(c: &(impl GenericClient + Sync), device_id: i64, hosts: &[i64], since: f64, until: f64) -> Result<Vec<(i64, Vec<(i64, Event)>)>> {
+    let mut out = Vec::with_capacity(hosts.len());
+    for &host in hosts {
+        let clock = Clock::between(c, device_id, host).await?;
+        let (since, until) = (clock.shift(since), clock.shift(until));
+        let clock = clock.back();
+        let rows = c
+            .query(
+                "SELECT seq, body FROM events WHERE device_id = $1 AND ts < $4 AND (ts >= $2 AND kind IN ('prompt', 'agent_start', 'reply_done', 'answered')
+                    OR ts >= $3 AND kind = 'agent_edit') ORDER BY seq",
+                &[&host, &since, &(since - EDIT_CONTEXT), &until],
+            )
+            .await?;
+        let mut events: Vec<(i64, Event)> = rows.into_iter().filter_map(|r| Some((r.get(0), serde_json::from_value(r.get(1)).ok()?))).collect();
+        for (_, e) in &mut events {
+            e.ts = clock.shift(e.ts);
+            match &mut e.kind {
+                Kind::Prompt { sent: Some(at), .. } | Kind::Answered { asked: at, .. } => *at = clock.shift(*at),
+                _ => {}
+            }
+        }
+        out.push((host, events));
+    }
+    Ok(out)
 }
 
 async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64, update_days: bool) -> Result<()> {
@@ -92,6 +195,8 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
     // An agent turn that runs at the cut is rewritten from its start (below), and where it ends depends on every event
     // up to TURN_MAX after it.
     let ctx = cut - CONTEXT.max(TURN_MAX_SECS);
+    let hosts = t3_hosts(tx, device_id, user_id, cut - JOIN_CONTEXT).await?;
+    let ctx = if hosts.is_empty() { ctx } else { cut - JOIN_CONTEXT };
     let params: [&(dyn ToSql + Sync); 5] = [&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS), &(ctx - EDIT_CONTEXT)];
     let rows = tx
         .query_raw(
@@ -113,11 +218,16 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
     }
     events.sort_by_key(|e| e.0);
     let events: Vec<Event> = events.into_iter().map(|(_, e)| e).collect();
-    let n_events = events.len();
+    let shows_t3 = events.iter().any(|e| matches!(e.kind, Kind::Focus { app: Some(App::T3Code), .. }));
+    let elsewhere: Vec<Vec<Event>> = if shows_t3 { t3_turns(tx, device_id, &hosts, ctx, f64::INFINITY).await? } else { Vec::new() }
+        .into_iter()
+        .map(|(_, events)| events.into_iter().map(|(_, e)| e).collect())
+        .collect();
+    let n_events = events.len() + elsewhere.iter().map(Vec::len).sum::<usize>();
     phases.mark("load_events");
 
     let compute = move || {
-        let mut raw = RULE.apply(&events);
+        let mut raw = RULE.apply_with(&events, &elsewhere);
         raw.retain(|c| c.end > cut && c.end > c.start);
         raw.sort_by(|a, b| a.start.total_cmp(&b.start));
         let mut coalesced: Vec<(f64, f64, Option<String>, &'static str)> = Vec::with_capacity(raw.len());
@@ -1038,11 +1148,26 @@ mod tests {
     }
 
     #[test]
+    fn a_time_moves_by_what_both_clocks_were_off_in_its_hour() {
+        let h = 3600.0;
+        // The Pi started 200 s behind and was set right in its third hour, the laptop is 40 s ahead from its second on.
+        let c = Clock { of: vec![(0.0, 200.0), (2.0 * h, 0.5)], to: vec![(0.0, 0.0), (h, -40.0)] };
+        assert_eq!(c.shift(100.0), 300.0);
+        assert_eq!(c.shift(1.5 * h), 1.5 * h + 240.0);
+        assert_eq!(c.shift(3.0 * h), 3.0 * h + 40.5);
+        assert_eq!(c.back().shift(3.0 * h + 40.5), 3.0 * h);
+        let near = Clock { of: vec![(0.0, 1.9)], to: vec![(0.0, 0.2)] };
+        assert_eq!(near.shift(5.0), 5.0);
+        assert_eq!(Clock { of: vec![(0.0, 200.0)], to: Vec::new() }.shift(5.0), 5.0, "the other never said");
+    }
+
+    #[test]
     fn the_rule_stays_inside_what_the_server_loads() {
-        use kairos_core::credit::{BRIDGE_MAX_SECS, EDITOR_PROJECT_SECS, HEARTBEAT_LAG_SECS, HERE_CARRY_SECS, TYPED_HERE_SECS};
+        use kairos_core::credit::{BRIDGE_MAX_SECS, EDITOR_PROJECT_SECS, HEARTBEAT_LAG_SECS, HERE_CARRY_SECS, SHOWN_SECS, TYPED_HERE_SECS};
         use kairos_core::event::INPUT_WINDOW_SECS;
         let v6 = kairos_core::credit::V6Params::default();
-        let read = v6.read_expiry_secs + BRIDGE_MAX_SECS;
+        // credit_v17: which project a T3 Code window shows leans on credit up to SHOWN before it.
+        let read = v6.read_expiry_secs + BRIDGE_MAX_SECS + SHOWN_SECS;
         assert!(read <= CONTEXT, "a reply can be read {} s after it finished and bridged {BRIDGE_MAX_SECS} s on, the server loads {CONTEXT} s", v6.read_expiry_secs);
         assert!(2.0 * BRIDGE_MAX_SECS <= CONTEXT, "a gap's anchor reads input {BRIDGE_MAX_SECS} s before it, the server loads {CONTEXT} s");
         // credit_v16: a reply read and bridged at the cut fits the window its session's prompt was typed in, HERE_CARRY before
@@ -1059,7 +1184,7 @@ mod tests {
             // A present's input seconds run up to INPUT_WINDOW before it, and a gap's anchor reads BRIDGE_MAX after it.
             ("a gap's anchor", INPUT_WINDOW_SECS + BRIDGE_MAX_SECS),
         ] {
-            assert!(secs + BRIDGE_MAX_SECS <= SETTLE, "{name} {secs} and bridging reach back further than the settle window {SETTLE}");
+            assert!(secs + 2.0 * BRIDGE_MAX_SECS + SHOWN_SECS <= SETTLE, "{name} {secs} and bridging reach back further than the settle window {SETTLE}");
         }
         assert_eq!(v6.turn_max_secs, TURN_MAX_SECS, "the server cuts agent turns with TURN_MAX_SECS");
         assert!(FILL_SECS <= TURN_MAX_SECS, "a label reads the edits around its turn's prompt, which the server loads TURN_MAX_SECS after it");

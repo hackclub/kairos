@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{upload, user_id, TestApp};
 use kairos_core::credit::{agent_turns, filled_projects, Rule};
-use kairos_core::event::{Class, Event, Kind, GENESIS, VERSION};
+use kairos_core::event::{App, Class, Event, Kind, GENESIS, VERSION};
 use kairos_core::union;
 use kairos_server::credit::{local_day, rebuild_user};
 use propgen::{generate, measure, minus, norm, run_cases_from, Iv, Profile, Rng, BASE};
@@ -143,8 +143,8 @@ async fn reference_tool_days(app: &TestApp, user: i64, devices: &[(i64, Vec<Even
     out
 }
 
-fn reference(events: &[Event]) -> (Vec<Row>, Vec<Row>) {
-    let credits = coalesce(Rule::CURRENT.apply(events).into_iter().map(|c| (c.start, c.end, c.project, c.class.as_str().to_string())).collect());
+fn reference(events: &[Event], elsewhere: &[Vec<Event>]) -> (Vec<Row>, Vec<Row>) {
+    let credits = coalesce(Rule::CURRENT.apply_with(events, elsewhere).into_iter().map(|c| (c.start, c.end, c.project, c.class.as_str().to_string())).collect());
     let mut by_project: BTreeMap<Option<String>, Vec<(f64, f64)>> = BTreeMap::new();
     for (iv, p) in agent_turns(events) {
         by_project.entry(p.map(str::to_string)).or_default().push(iv);
@@ -158,7 +158,8 @@ fn reference(events: &[Event]) -> (Vec<Row>, Vec<Row>) {
 
 fn stored_vs_reference(with_agents: bool, stage: &str, spans: &BTreeMap<i64, Vec<Row>>, agents: &BTreeMap<i64, Vec<Row>>, devices: &[(i64, Vec<Event>)]) -> Result<(), String> {
     for (n, (id, events)) in devices.iter().enumerate() {
-        let (credits, runtime) = reference(events);
+        let elsewhere: Vec<Vec<Event>> = devices.iter().enumerate().filter(|(k, _)| *k != n).map(|(_, d)| d.1.clone()).collect();
+        let (credits, runtime) = reference(events, &elsewhere);
         let empty = Vec::new();
         if let Some(d) = diff(&format!("device {n} spans"), stage, spans.get(id).unwrap_or(&empty), "the rule over all events", &credits) {
             return Err(d);
@@ -279,9 +280,6 @@ async fn matches_full_rebuild(app: &TestApp, user: i64, devices: &[(i64, Vec<Eve
 const CASES_PER_APP: usize = 8;
 
 fn run(name: &str, default_cases: usize, p: Profile, two: bool, agents: bool) -> Result<(), String> {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let app = RefCell::new(rt.block_on(TestApp::new()));
-    let used = Cell::new(0);
     let make = |rng: &mut Rng, p: Profile| {
         let mut all = generate(rng, p);
         if two {
@@ -291,6 +289,13 @@ fn run(name: &str, default_cases: usize, p: Profile, two: bool, agents: bool) ->
         }
         all
     };
+    run_made(name, default_cases, p, make, two, agents)
+}
+
+fn run_made(name: &str, default_cases: usize, p: Profile, make: impl Fn(&mut Rng, Profile) -> Vec<Event>, two: bool, agents: bool) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let app = RefCell::new(rt.block_on(TestApp::new()));
+    let used = Cell::new(0);
     let result = run_cases_from(name, default_cases, 120, p, make, |events, seed| {
         if used.get() == CASES_PER_APP {
             let old = app.replace(rt.block_on(TestApp::new()));
@@ -320,6 +325,64 @@ fn incremental_equals_full_on_one_device() {
 #[test]
 fn incremental_equals_full_on_two_devices_of_one_user() {
     check("two_devices", 20, REALISTIC, true, true);
+}
+
+// Every agent window as T3 Code's, most of which name no project, and every prompt as sent from it.
+fn in_t3_code(mut events: Vec<Event>) -> Vec<Event> {
+    for (i, e) in events.iter_mut().enumerate() {
+        match &mut e.kind {
+            Kind::Focus { class: class @ (Class::AgentTerminal | Class::AgentApp), app, .. } => {
+                (*class, *app) = (Class::AgentApp, Some(App::T3Code));
+                e.project = e.project.take().filter(|_| i % 4 == 0);
+            }
+            Kind::Prompt { via, .. } => *via = Some(App::T3Code),
+            _ => {}
+        }
+    }
+    events
+}
+
+// One person's log as two devices have it: T3 Code in front on the first, and its agents on the second.
+fn split_by_t3_code(events: Vec<Event>) -> Vec<Event> {
+    let mut events = in_t3_code(events);
+    for e in &mut events {
+        match &mut e.kind {
+            Kind::Prompt { .. } => e.v = 2,
+            Kind::AgentStart { .. } | Kind::ReplyDone { .. } | Kind::Answered { .. } | Kind::AgentEdit { .. } | Kind::AgentCommit { .. } => e.v = 2,
+            _ => {}
+        }
+    }
+    events
+}
+
+fn check_t3(name: &str, default_cases: usize, p: Profile, two: bool) {
+    let make = |rng: &mut Rng, p: Profile| if two { split_by_t3_code(generate(rng, p)) } else { in_t3_code(generate(rng, p)) };
+    if let Err(e) = run_made(name, default_cases, p, make, two, true) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn incremental_equals_full_when_agents_run_on_another_device_than_t3_code() {
+    check_t3("t3", 40, REALISTIC, true);
+    check_t3("t3_long", 20, Profile { long_turns: true, crashed_turns: true, projectless_replies: true, ..REALISTIC }, true);
+}
+
+#[test]
+fn incremental_equals_full_in_t3_code_windows_that_name_no_project() {
+    check_t3("t3_here", 40, REALISTIC, false);
+}
+
+#[test]
+fn a_split_log_gives_the_first_device_credit_for_what_the_second_ran() {
+    let secs = |c: Vec<kairos_core::credit::Credit>| kairos_core::credit::total_credit_secs(&c);
+    let (mut alone, mut both) = (0.0, 0.0);
+    for seed in 0..20 {
+        let (here, there): (Vec<Event>, Vec<Event>) = split_by_t3_code(generate(&mut Rng::new(seed), REALISTIC)).into_iter().partition(|e| e.v != 2);
+        alone += secs(Rule::CURRENT.apply(&here));
+        both += secs(Rule::CURRENT.apply_with(&here, &[there]));
+    }
+    assert!(both > alone + 600.0, "{both} {alone}");
 }
 
 #[test]
@@ -401,7 +464,7 @@ fn incremental_equals_full_for_a_long_turn_and_a_long_pause_uploaded_as_they_hap
             assert_eq!(up.status, axum::http::StatusCode::OK, "{}", up.body);
         }
         let all: Vec<Event> = batches.concat();
-        let (credits, runtime) = reference(&all);
+        let (credits, runtime) = reference(&all, &[]);
         assert_eq!(runtime, vec![(t0 + 20.0, t0 + 3.0 * h, p.map(str::to_string), "agent".to_string())]);
         assert!(credits.iter().all(|c| c.0 >= t0 + 17.0 * h || c.1 <= t0 + 4.0 * h), "the pause holds until its end: {credits:?}");
         assert!(credits.iter().any(|c| c.0 >= t0 + 17.0 * h));
@@ -441,7 +504,7 @@ fn incremental_equals_full_when_the_focus_before_the_context_shares_its_timestam
                 .await;
             }
             let all: Vec<Event> = batches.concat();
-            assert_eq!(reference(&all).0.iter().any(|c| c.0 >= t0 + 6.0 * h), terminal_last);
+            assert_eq!(reference(&all, &[]).0.iter().any(|c| c.0 >= t0 + 6.0 * h), terminal_last);
             matches_full_rebuild(&app, user, &[(ids[0], all)], false).await?;
         }
         Ok::<(), String>(())
@@ -478,7 +541,7 @@ fn agent_time_stays_with_the_turns_start_when_its_reply_names_another_project() 
             assert_eq!(up.status, axum::http::StatusCode::OK, "{}", up.body);
         }
         let agent = |s: f64, e: f64, p: Option<&str>| (s, e, p.map(str::to_string), "agent".to_string());
-        assert_eq!(reference(&all).1, vec![agent(t0, t0 + 600.0, None), agent(t0 + h, t0 + h + 600.0, Some("ada/lib"))]);
+        assert_eq!(reference(&all, &[]).1, vec![agent(t0, t0 + 600.0, None), agent(t0 + h, t0 + h + 600.0, Some("ada/lib"))]);
         matches_full_rebuild(&app, user, &[(ids[0], all)], true).await
     });
     rt.block_on(app.finish());
@@ -570,7 +633,7 @@ fn at_every_boundary(events: Vec<Event>, projects: &[(&str, i64)]) {
 #[test]
 fn incremental_equals_full_for_an_agent_started_in_a_parent_folder() {
     let events = parent_folder_log(&[100.0, 1500.0], &[(200.0, "ada/snake"), (230.0, "ada/snake")], &[400.0, 1700.0]);
-    let (credits, runtime) = reference(&events);
+    let (credits, runtime) = reference(&events, &[]);
     assert!(secs_of(&credits, "typing", Some("ada/snake")) > 0.0 && secs_of(&credits, "reading", Some("ada/snake")) > 0.0, "{credits:?}");
     assert_eq!((secs_of(&credits, "typing", None), secs_of(&credits, "reading", None)), (0.0, 0.0));
     assert!(runtime.iter().all(|r| r.2.as_deref() == Some("ada/snake")) && !runtime.is_empty(), "{runtime:?}");
@@ -582,7 +645,7 @@ fn incremental_equals_full_for_an_agent_started_in_a_parent_folder() {
 fn incremental_equals_full_when_the_edit_that_names_the_project_arrives_hours_after_the_prompt() {
     let h = 3600.0;
     let events = parent_folder_log(&[100.0, 5.0 * h], &[(100.0 + 3.8 * h, "ada/snake"), (5.0 * h + 200.0, "ada/pong")], &[400.0, 5.0 * h + 300.0]);
-    let (credits, runtime) = reference(&events);
+    let (credits, runtime) = reference(&events, &[]);
     assert!(secs_of(&credits, "typing", Some("ada/snake")) > 0.0 && secs_of(&credits, "typing", Some("ada/pong")) > 0.0, "{credits:?}");
     assert_eq!(runtime.iter().map(|r| r.2.as_deref()).collect::<Vec<_>>(), vec![Some("ada/snake"), Some("ada/pong")]);
     at_every_boundary(events, &[("ada/pong", 1), ("ada/snake", 1)]);
@@ -591,7 +654,7 @@ fn incremental_equals_full_when_the_edit_that_names_the_project_arrives_hours_af
 #[test]
 fn incremental_equals_full_for_a_turn_that_touches_two_repos() {
     let events = parent_folder_log(&[100.0, 2000.0], &[(150.0, "ada/snake"), (170.0, "ada/pong"), (2100.0, "ada/snake")], &[400.0, 2200.0]);
-    let (credits, runtime) = reference(&events);
+    let (credits, runtime) = reference(&events, &[]);
     assert!(secs_of(&credits, "typing", None) > 0.0 && secs_of(&credits, "typing", Some("ada/snake")) > 0.0, "the first turn stays blank, the second is snake: {credits:?}");
     assert_eq!(runtime.iter().map(|r| r.2.as_deref()).collect::<Vec<_>>(), vec![None, Some("ada/snake")]);
     at_every_boundary(events, &[("", 1), ("ada/snake", 1)]);
@@ -602,7 +665,7 @@ fn incremental_equals_full_for_a_turn_that_touches_two_repos() {
 fn incremental_equals_full_for_a_turn_with_no_edits() {
     let h = 3600.0;
     let events = parent_folder_log(&[100.0, 1500.0, 3000.0, 6.0 * h], &[(150.0, "ada/snake")], &[400.0, 1700.0, 3200.0, 6.0 * h + 200.0]);
-    let (credits, _) = reference(&events);
+    let (credits, _) = reference(&events, &[]);
     assert!(secs_of(&credits, "typing", None) > 0.0 && secs_of(&credits, "typing", Some("ada/snake")) > 0.0, "{credits:?}");
     at_every_boundary(events, &[("", 1), ("ada/snake", 3)]);
 }

@@ -210,6 +210,8 @@ pub fn agent_app(name: &str, wclass: &str) -> Option<App> {
         Some(App::OpencodeDesktop)
     } else if !is_editor_app(name, &wclass) && (ANTIGRAVITY_APP.contains(&name) || ANTIGRAVITY_APP.contains(&wclass.as_str())) {
         Some(App::AntigravityApp)
+    } else if is_one_of(T3_CODE, name) || is_one_of(T3_CODE, &wclass) {
+        Some(App::T3Code)
     } else {
         None
     }
@@ -1667,7 +1669,8 @@ mod tests {
             ("chatgpt", "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0", None),
             ("ai.opencode", "ai.opencode.desktop", Some(App::OpencodeDesktop)),
             ("opencode", "", Some(App::OpencodeDesktop)),
-            ("t3code", "com.t3tools.t3code", None),
+            ("t3code", "com.t3tools.t3code", Some(App::T3Code)),
+            ("t3-code-(beta)", "", Some(App::T3Code)),
             ("antigravity", "", Some(App::AntigravityApp)),
             ("antigravity-app", "", Some(App::AntigravityApp)),
             ("electron", "com.google.antigravity", Some(App::AntigravityApp)),

@@ -377,6 +377,10 @@ impl Source for Pi {
         "pi"
     }
 
+    fn t3_thread(&self, session: &str) -> Option<String> {
+        self.turns.values().find(|t| t.session == session).map(|t| t.path.clone())
+    }
+
     fn poll(&mut self) -> Vec<Found> {
         let mut out = Vec::new();
         let (turns, t3, t3_prompts) = (&mut self.turns, &mut self.t3, &mut self.t3_prompts);
@@ -427,7 +431,9 @@ impl Source for Pi {
 
 #[cfg(test)]
 mod tests {
+    use super::super::t3code::FromApp;
     use super::*;
+    use crate::event::App;
 
     fn run(lines: &[&str]) -> Vec<Found> {
         let mut t = Turn::default();
@@ -716,7 +722,11 @@ mod tests {
 
         let mut body = format!("{header}\n{}\n{}\n", at(USER, 11), at(DONE, 15));
         std::fs::write(&f, &body).unwrap();
-        assert_eq!(names(&src.poll()), ["prompt", "reply_done"]);
+        let found = src.poll();
+        assert_eq!(names(&found), ["prompt", "reply_done"]);
+        let (mut kind, thread) = (found[0].kind.clone(), src.t3_thread(found[0].kind.session().unwrap()));
+        FromApp::new(vec![s.path.clone()]).note(found[0].ts, &mut kind, thread.as_deref());
+        assert!(matches!(kind, Kind::Prompt { via: Some(App::T3Code), .. }));
 
         // Restart after the turn closed: an agent message at 20 with a user message at 25 must still block the prompt at 26.
         s.message("p1", 20, "agent", "mcp", "");
