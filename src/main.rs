@@ -29,7 +29,7 @@ use scenario::{Act, Scenario, Turn, Want};
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen|wsl|ssh|mosh|ssh-tmux|ssh-screen|ssh-shared|wsl-ssh] [--work DIR] [--save DIR] [--real-home] [--window]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen|wsl|ssh|mosh|ssh-tmux|ssh-screen|ssh-shared|wsl-ssh] [--work DIR] [--save DIR] [--real-home] [--window] [--quick]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -53,12 +53,14 @@ struct Args {
     real_home: bool,
     /// The lab runs in the terminal window in front, so Kairos has to see the agent there.
     window: bool,
+    /// Only the first turns, without waiting for a minute to be counted or checking the credit: for trying a fix.
+    quick: bool,
     scenario: String,
 }
 
 fn args() -> Result<Args> {
     let mut words = Vec::new();
-    let (mut kairosd, mut work, mut save, mut real_home, mut window) = (None, PathBuf::from("work"), None, false, false);
+    let (mut kairosd, mut work, mut save, mut real_home, mut window, mut quick) = (None, PathBuf::from("work"), None, false, false, false);
     let mut scenario = "basic".to_string();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -68,6 +70,7 @@ fn args() -> Result<Args> {
             "--save" => save = it.next().map(PathBuf::from),
             "--real-home" => real_home = true,
             "--window" => window = true,
+            "--quick" => quick = true,
             "--scenario" => scenario = it.next().context(USAGE)?,
             _ => words.push(a),
         }
@@ -83,6 +86,7 @@ fn args() -> Result<Args> {
         save,
         real_home,
         window,
+        quick,
         scenario,
     })
 }
@@ -1243,6 +1247,10 @@ fn run() -> Result<bool> {
     if let Some(name) = over {
         scenario.name = name;
     }
+    if args.quick {
+        scenario.turns.truncate(3);
+        scenario.turns.iter_mut().for_each(|t| t.wait = 0);
+    }
     let scenario = Arc::new(scenario);
     let model_project = wsl.as_ref().map_or_else(|| project.clone(), |w| PathBuf::from(&w.linux_project));
     let model = Model::start(scenario.clone(), model_project)?.reads_first(h.reads_first).renames_calls(h.renames_calls);
@@ -1251,7 +1259,7 @@ fn run() -> Result<bool> {
     eprintln!("lab: {} {version}, scenario {}, run folder {}", h.id, scenario.name, run.display());
 
     let code = if in_editor { Some(app::Editor::install(&tools)?) } else { None };
-    let person = Person::new(args.window)?;
+    let person = if args.quick { Person::here() } else { Person::new(args.window)? };
     let server = over.map(|_| over::Server::start(run, home, wsl.as_ref().map(|w| w.distro.as_str()))).transpose()?;
     if let Some(s) = &server {
         s.add(&args.kairosd, kd)?;
@@ -1371,7 +1379,7 @@ fn run() -> Result<bool> {
     let done_at = now();
     // Readers look every 3 s and saves are batched for 2 s.
     sleep(Duration::from_secs(8));
-    if drove.is_ok() && args.window {
+    if drove.is_ok() && args.window && !args.quick {
         // Still reading the last reply until kairosd writes down the minute, which it does once a minute.
         let until = Instant::now() + Duration::from_secs(65);
         while Instant::now() < until && !events(kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > done_at)) {
@@ -1425,9 +1433,11 @@ fn run() -> Result<bool> {
     let mut summary = None;
     if args.window {
         problems.extend(front(&all, h.id, window, shown(&scenario), &done.closed));
-        let (wrong, said) = credit::check(kd, h.id, "proj", &person, &done.closed)?;
-        problems.extend(wrong);
-        summary = Some(said);
+        if !args.quick {
+            let (wrong, said) = credit::check(kd, h.id, "proj", &person, &done.closed)?;
+            problems.extend(wrong);
+            summary = Some(said);
+        }
     }
     drop(wsl);
     let mut notes = Vec::new();

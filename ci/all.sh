@@ -6,6 +6,7 @@ shift
 exe=""
 case "$target" in windows-*) exe=.exe ;; esac
 failed=0
+[ -z "${QUICK:-}" ] || set -- "$@" --quick
 # In CI, outside the lab's checkout: Kairos takes anything inside a git repo for that project (hackclub/kairos).
 work=work
 if [ -n "${RUNNER_TEMP:-}" ]; then

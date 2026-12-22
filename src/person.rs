@@ -22,6 +22,11 @@ struct Log {
 }
 
 impl Person {
+    /// Presses a key when asked, without waiting for the system to be idle first.
+    pub fn here() -> Person {
+        Person { on: true, busy: Arc::default(), log: Arc::default() }
+    }
+
     /// Off (no window to work in), it never touches anything.
     pub fn new(on: bool) -> Result<Person> {
         let person = Person { on, busy: Arc::default(), log: Arc::default() };

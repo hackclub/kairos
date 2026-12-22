@@ -13,20 +13,23 @@ permissions:
 env:
   # Empty means the version kairos.hackclub.com serves, the one people run.
   KAIROS: ""
-  # A ci run on main, to try its kairosd before it becomes a release.
-  CANDIDATE: "50934383914"
+  # A branch or a ci run, to try its kairosd before it becomes a release. For a branch it's the newest ci run, which can
+  # still be building: the lab waits for it.
+  CANDIDATE: fast-ci
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all. intel is an Intel Mac, only for ci/ssh.txt: a Linux VM can't run on the others.
-  ONLY: ''
-  SYSTEMS: 'windows'
+  ONLY: '^(claude-code|codex) latest $'
+  SYSTEMS: ''
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39), or ci/wsl.txt for Codex in WSL on Windows
   # (fails until BUGS #172 and #173 are fixed), or ci/ssh.txt for agents on a server reached over ssh or mosh.
-  VERSIONS: ci/wsl-ssh.txt
+  VERSIONS: versions.txt
   # Non-empty: on Windows the lab's window shows the title the agent sets, as a person's terminal would (WSL runs always do).
   TITLES: ''
   # A VS Code version for the editor runs, empty for the newest.
   VSCODE: '1.149.0'
+  # Non-empty: only each run's first turns, with no credit check, for trying a fix in a minute.
+  QUICK: '1'
   # The lines are split over up to this many jobs per system, which run at the same time.
   MAX_SHARDS: 10
   GITHUB_TOKEN: ${{ github.token }}
@@ -35,12 +38,23 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      candidate: ${{ steps.plan.outputs.candidate }}
+      branch: ${{ steps.plan.outputs.branch }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: lab
       - id: plan
         run: |
+          if [ -n "$CANDIDATE" ]; then
+            case "$CANDIDATE" in
+              *[!0-9]*) id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$CANDIDATE" --limit 1 --json databaseId --jq '.[0].databaseId'); branch=$CANDIDATE ;;
+              *) id=$CANDIDATE; branch=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE" --jq .head_branch) ;;
+            esac
+            [ -n "$id" ] || { echo "no ci run for $CANDIDATE"; exit 1; }
+            echo "ci run $id, branch $branch"
+            printf 'candidate=%s\nbranch=%s\n' "$id" "$branch" >> "$GITHUB_OUTPUT"
+          fi
           # The same lines ci/all.sh runs.
           n=0
           while read -r harness version scenario; do
@@ -69,6 +83,8 @@ jobs:
     env:
       SHARD: ${{ matrix.shard }}
       SHARDS: ${{ matrix.shards }}
+      CANDIDATE: ${{ needs.plan.outputs.candidate }}
+      BRANCH: ${{ needs.plan.outputs.branch }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,8 +96,7 @@ jobs:
       - shell: bash
         run: |
           if [ -n "$CANDIDATE" ]; then
-            branch=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE" --jq .head_branch)
-            sed -i.bak "s|branch = \"main\"|branch = \"$branch\"|" Cargo.toml
+            sed -i.bak "s|branch = \"main\"|branch = \"$BRANCH\"|" Cargo.toml
           fi
           cargo update -p kairos-core && cargo build --release --locked
       - name: the kairosd to test
@@ -89,7 +104,12 @@ jobs:
         run: |
           if [ -n "$CANDIDATE" ]; then
             echo "kairosd from ci run $CANDIDATE"
-            GH_TOKEN=$GITHUB_TOKEN gh run download "$CANDIDATE" -R "$GITHUB_REPOSITORY" -n "kairos-${{ matrix.target }}" -D "dist/${{ matrix.target }}"
+            name=kairos-${{ matrix.target }}
+            until gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE/artifacts" --jq '.artifacts[].name' | tr -d '\r' | grep -qx "$name"; do
+              [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE" --jq .status | tr -d '\r')" != completed ] || { echo "it has no $name"; exit 1; }
+              sleep 10
+            done
+            gh run download "$CANDIDATE" -R "$GITHUB_REPOSITORY" -n "$name" -D "dist/${{ matrix.target }}"
             chmod +x dist/${{ matrix.target }}/kairos*
             exit 0
           fi
@@ -146,7 +166,7 @@ jobs:
         run: |
           if grep -q ' tmux' "$VERSIONS"; then HOMEBREW_NO_AUTO_UPDATE=1 brew install -q tmux; fi
           swiftc -O ci/windows.swift -o "$RUNNER_TEMP/windows" || true
-          printf '#!/bin/bash\nexport PATH=%q CI=true GITHUB_TOKEN=%q ONLY=%q CANDIDATE=%q VSCODE=%q VERSIONS=%q SHARD=%q SHARDS=%q RUNNER_TEMP=%q WINDOWS=%q\ncd %q\nci/all.sh %s --window\n' "$PATH" "$GITHUB_TOKEN" "$ONLY" "$CANDIDATE" "$VSCODE" "$VERSIONS" "$SHARD" "$SHARDS" "$RUNNER_TEMP" "$RUNNER_TEMP/windows" "$PWD" "${{ matrix.target }}" > "$RUNNER_TEMP/run.command"
+          printf '#!/bin/bash\nexport PATH=%q CI=true GITHUB_TOKEN=%q ONLY=%q QUICK=%q CANDIDATE=%q VSCODE=%q VERSIONS=%q SHARD=%q SHARDS=%q RUNNER_TEMP=%q WINDOWS=%q\ncd %q\nci/all.sh %s --window\n' "$PATH" "$GITHUB_TOKEN" "$ONLY" "$QUICK" "$CANDIDATE" "$VSCODE" "$VERSIONS" "$SHARD" "$SHARDS" "$RUNNER_TEMP" "$RUNNER_TEMP/windows" "$PWD" "${{ matrix.target }}" > "$RUNNER_TEMP/run.command"
           chmod +x "$RUNNER_TEMP/run.command"
           open -a Terminal "$RUNNER_TEMP/run.command"
           for i in $(seq 3300); do [ -f failed.txt ] && break; sleep 2; done
