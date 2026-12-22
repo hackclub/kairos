@@ -30,12 +30,20 @@ jobs:
           for i in $(seq 60); do docker exec pg pg_isready -q -h 127.0.0.1 -U kairos -d kairos && exit 0; sleep 1; done
           docker logs pg; exit 1
       - name: sessions saved by the lab
-        if: runner.os == 'Linux'
+        if: runner.os != 'Windows'
         uses: actions/checkout@v4
         with:
           ref: lab
           path: lab
-          sparse-checkout: samples
+          sparse-checkout: |
+            samples
+            ci
+      # The newest nightly's, for every harness. Without them the ones above are still checked.
+      - name: last night's sessions
+        if: runner.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: lab/ci/samples.sh || echo "::warning::no sessions from the last nightly"
       - name: tests
         shell: bash
         run: |

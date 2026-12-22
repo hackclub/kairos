@@ -2,25 +2,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use kairos_core::sources::claude::Claude;
-use kairos_core::sources::codex::Codex;
-use kairos_core::sources::freebuff::Freebuff;
-use kairos_core::sources::fx::Fx;
-use kairos_core::sources::opencode::OpenCode;
-use kairos_core::sources::Source;
+use kairos_core::sources;
 use serde_json::{json, Value};
 
-// The lab branch keeps, for every supported version of a harness, what the harness wrote in a scripted session
-// (`store.tar.gz`) and what a released kairosd reported while it ran (`events.jsonl`). The readers here have to get
-// the same facts out of the same files.
-fn samples() -> Option<PathBuf> {
+// The lab keeps what a harness wrote in a scripted session (`store.tar.gz`) and what a released kairosd reported while
+// it ran (`events.jsonl`): `samples` has old versions of some, `saved` every run of a nightly (`lab/ci/samples.sh`
+// fetches them). The readers here have to get the same facts out of the same files.
+fn samples() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("KAIROS_LAB_SAMPLES") {
         let dir = PathBuf::from(dir);
         assert!(dir.is_dir(), "KAIROS_LAB_SAMPLES is set but {} is not a folder", dir.display());
-        return Some(dir);
+        return vec![dir];
     }
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/samples");
-    dir.is_dir().then_some(dir)
+    let lab = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab");
+    ["samples", "saved"].iter().map(|d| lab.join(d)).filter(|d| d.is_dir()).collect()
 }
 
 fn folders(dir: &Path) -> Vec<PathBuf> {
@@ -29,24 +24,15 @@ fn folders(dir: &Path) -> Vec<PathBuf> {
     all
 }
 
-fn source(harness: &str, store: &Path) -> Option<Box<dyn Source>> {
-    Some(match harness {
-        "claude-code" => Box::new(Claude::new(vec![store.join(".claude/projects")])),
-        "codex" => Box::new(Codex::new(vec![store.join(".codex/sessions")])),
-        "opencode" => Box::new(OpenCode::new(store.join(".local/share/opencode/opencode.db"))),
-        "freebuff" => Box::new(Freebuff::new(vec![store.join(".config/manicode")])),
-        "fx" => Box::new(Fx::new(vec![store.join(".fx/sessions/v2")])),
-        _ => return None,
-    })
-}
-
 const NEWER: &[&str] = &["permissions", "sent"];
+// What the daemon had from outside the saved files, or read before the harness had written all of it.
+const LIVE: &[(&str, &str)] = &[("antigravity", "via"), ("antigravity", "version"), ("freebuff", "version"), ("fx", "version")];
 
 fn ms(ts: f64) -> i64 {
     (ts * 1000.0).round() as i64
 }
 
-// The daemon adds the project and the harness, and names an edited file from the project's root.
+// The daemon adds the project and the harness.
 fn recorded(sample: &Path) -> Vec<(i64, Value)> {
     let text = fs::read_to_string(sample.join("events.jsonl")).unwrap();
     let mut events = Vec::new();
@@ -62,51 +48,68 @@ fn recorded(sample: &Path) -> Vec<(i64, Value)> {
         }
         events.push((ms(ts), e));
     }
+    events.sort_by_key(|(ts, _)| *ts);
     events
 }
 
-fn read(src: &mut dyn Source, project: &str) -> Vec<(i64, Value)> {
-    // A state with a start time and no files, so everything in the store is new.
-    src.restore(&json!({ "since": 0, "cursor": 0 }));
-    let root = format!("{}/", project.trim_end_matches('/'));
+/// Reads the home the way kairosd does, with every reader, as if nothing in it was read before.
+fn read(home: &Path, harness: &str) -> Vec<(i64, Value)> {
+    std::env::set_var("HOME", home);
     let mut found = Vec::new();
-    for f in src.poll() {
-        let mut kind = serde_json::to_value(&f.kind).unwrap();
-        if kind["kind"] == "agent_edit" {
-            let path = kind["path"].as_str().unwrap().replace('\\', "/");
-            kind["path"] = json!(path.strip_prefix(&root).unwrap_or(&path));
+    for mut src in sources::all() {
+        src.restore(&json!({ "since": 0, "cursor": 0 }));
+        for f in src.poll() {
+            if src.harness_of(&f) == harness {
+                found.push((ms(f.ts), serde_json::to_value(&f.kind).unwrap()));
+            }
         }
-        found.push((ms(f.ts), kind));
     }
+    found.sort_by_key(|(ts, _)| *ts);
     found
 }
 
 #[test]
 fn readers_report_what_the_released_daemon_did_for_every_saved_session() {
-    let Some(dir) = samples() else {
+    let dirs = samples();
+    if dirs.is_empty() {
         eprintln!("no lab/samples here, nothing checked");
         return;
-    };
+    }
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lab-samples");
     let _ = fs::remove_dir_all(&scratch);
     let (mut checked, mut wrong) = (0, Vec::new());
-    for sample in folders(&dir).iter().flat_map(|h| folders(h)).flat_map(|v| folders(&v)) {
+    for sample in dirs.iter().flat_map(|d| folders(d)).flat_map(|h| folders(&h)).flat_map(|v| folders(&v)) {
         let run: Value = serde_json::from_str(&fs::read_to_string(sample.join("run.json")).unwrap()).unwrap();
-        let name = sample.strip_prefix(&dir).unwrap().display().to_string();
-        let out = scratch.join(&name);
+        let harness = run["harness"].as_str().unwrap();
+        let name = sample.strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab")).unwrap_or(&sample).display().to_string();
+        let out = scratch.join(checked.to_string());
         fs::create_dir_all(&out).unwrap();
         let tar = Command::new("tar").arg("-xzf").arg(sample.join("store.tar.gz")).arg("-C").arg(&out).status().unwrap();
         assert!(tar.success(), "could not unpack {name}");
-        let Some(mut src) = source(run["harness"].as_str().unwrap(), &out.join("store")) else {
-            wrong.push(format!("{name}: no reader for {}", run["harness"]));
-            continue;
-        };
-        let (want, mut got) = (recorded(&sample), read(src.as_mut(), run["project"].as_str().unwrap()));
-        // A field newer than the daemon that recorded the sample is checked once a sample is recorded with it.
-        for (w, g) in want.iter().zip(got.iter_mut()) {
-            for field in NEWER {
-                if w.1.get(field).is_none() {
-                    g.1.as_object_mut().unwrap().remove(*field);
+        let (mut want, mut got) = (recorded(&sample), read(&out.join("store"), harness));
+        for (w, g) in want.iter_mut().zip(got.iter_mut()) {
+            // Antigravity's log doesn't say when a step ended, so the daemon goes by when it saw it. The end of a
+            // Freebuff reply was 2 ms off when read again.
+            if harness == "antigravity" || (w.0 - g.0).abs() <= 10 {
+                g.0 = w.0;
+            }
+            let (w, g) = (w.1.as_object_mut().unwrap(), g.1.as_object_mut().unwrap());
+            // A field newer than the daemon that recorded the sample is checked once a sample is recorded with it.
+            g.retain(|field, _| w.contains_key(field) || !NEWER.contains(&field.as_str()));
+            // Some readers know the model only from a reply, so the first prompt after the lab restarts the daemon has none.
+            if !w.contains_key("model") {
+                g.remove("model");
+            }
+            for (_, field) in LIVE.iter().filter(|(h, _)| *h == harness) {
+                if w.contains_key(*field) != g.contains_key(*field) {
+                    w.remove(*field);
+                    g.remove(*field);
+                }
+            }
+            // The daemon names a file from its project's root.
+            if let (Some(rel), Some(path)) = (w.get("path").and_then(Value::as_str), g.get_mut("path")) {
+                if path.as_str().is_some_and(|p| p.replace('\\', "/").ends_with(&format!("/{rel}"))) {
+                    *path = json!(rel);
                 }
             }
         }
@@ -124,5 +127,6 @@ fn readers_report_what_the_released_daemon_did_for_every_saved_session() {
     }
     let _ = fs::remove_dir_all(&scratch);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert!(checked > 0, "{} has no samples", dir.display());
+    assert!(checked > 0, "{dirs:?} has no samples");
+    eprintln!("{checked} sessions checked");
 }
