@@ -24,6 +24,12 @@ pub struct Remote {
     pub name: String,
     /// What `ssh` is given to reach the machine: options like `-p 2222`, then a host from ~/.ssh/config or user@host.
     pub ssh: Vec<String>,
+    /// The other ways the person reached it: by its address, or by its name in another network.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Vec<String>>,
+    /// `Look::id`, empty when it isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// The home folder there, where the agents keep their logs.
     pub home: String,
     /// Where the copy of that home's agent logs and repo configs is kept here.
@@ -112,6 +118,9 @@ pub fn look_script() -> String {
 cd && pwd -P
 find / -maxdepth 0 -printf 'find\n' 2>/dev/null || echo
 pgrep -u "$(id -u)" -x kairosd >/dev/null && echo kairosd || echo
+s=$(df -P . 2>/dev/null | awk 'NR > 1 {{print $1}}')
+case $s in *:/*) ;; *) s=$(cat /etc/machine-id 2>/dev/null); s=${{s:+"$s $(uname -n)"}};; esac
+echo "$s"
 for d in {}; do find "$d" -type f -name '*.jsonl' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | head -n 1; done
 find {OPENCODE} {KILO} -printf '%T@\t%p\n' 2>/dev/null
 "#,
@@ -125,13 +134,16 @@ pub struct Look {
     pub home: String,
     /// Kairos runs there too.
     pub kairosd: bool,
+    /// The same whatever name the home was reached by: the machine's own id and name, or where a network home is kept,
+    /// and the home's path. Empty when the machine has no id, as in many containers.
+    pub id: String,
     /// The last written log of each agent and when that was.
     newest: Vec<(f64, String)>,
 }
 
 /// The error is why Kairos can't work with the machine.
 pub fn look(said: &[String]) -> Result<Look, String> {
-    let [os, home, find, kairosd, newest @ ..] = said else { return Err("it gave no answer".into()) };
+    let [os, home, find, kairosd, id, newest @ ..] = said else { return Err("it gave no answer".into()) };
     if os != "Linux" {
         return Err(format!("it runs {os}, and Kairos works with Linux servers for now"));
     }
@@ -139,7 +151,8 @@ pub fn look(said: &[String]) -> Result<Look, String> {
         return Err("it needs GNU find, from the findutils package".into());
     }
     let newest = newest.iter().filter_map(|l| l.split_once('\t').and_then(|(t, p)| Some((t.parse().ok()?, p.to_string())))).collect();
-    Ok(Look { home: home.clone(), kairosd: !kairosd.is_empty(), newest })
+    let id = if id.is_empty() { String::new() } else { format!("{id} {home}") };
+    Ok(Look { home: home.clone(), kairosd: !kairosd.is_empty(), id, newest })
 }
 
 impl Look {
@@ -178,7 +191,12 @@ impl Remote {
     pub fn local(&self, there: &str) -> Option<PathBuf> {
         let rest = Path::new(there).strip_prefix(self.home.trim_end_matches('/')).ok()?;
         // One at a time: Windows would keep the `/` between them.
-        Some(rest.components().fold(self.mount.clone(), |p, c| p.join(c)))
+        rest.components().all(|c| matches!(c, Component::Normal(_))).then(|| rest.components().fold(self.mount.clone(), |p, c| p.join(c)))
+    }
+
+    /// Every way to reach it.
+    pub fn ways(&self) -> impl Iterator<Item = &Vec<String>> {
+        std::iter::once(&self.ssh).chain(&self.also)
     }
 }
 
@@ -193,6 +211,7 @@ mod tests {
         assert_eq!(r.local("/home/ada"), Some(PathBuf::from("/m/box")));
         assert_eq!(r.local("/home/adam/x"), None, "whole names only");
         assert_eq!(r.local("/srv/x"), None);
+        assert_eq!(r.local("/home/ada/../../etc"), None);
         assert_eq!(home_of(&mount("box").join("code/app")), Some(mount("box")));
         assert_eq!(home_of(&mount("box")), Some(mount("box")));
         assert_eq!(home_of(Path::new("/home/ada")), None);
@@ -222,11 +241,40 @@ mod tests {
     #[test]
     fn a_machine_kairos_cant_work_with_says_why() {
         let said = |text: &str| look(&text.lines().map(String::from).collect::<Vec<_>>());
-        assert_eq!(said("Linux\n/home/ada\nfind\n\n"), Ok(Look { home: "/home/ada".into(), kairosd: false, newest: Vec::new() }));
-        assert!(said("Linux\n/home/ada\nfind\nkairosd\n").unwrap().kairosd);
-        assert!(said("Darwin\n/Users/ada\n\n\n").unwrap_err().contains("runs Darwin"));
-        assert!(said("Linux\n/root\n\n\n").unwrap_err().contains("findutils"));
+        let empty = Look { home: "/home/ada".into(), kairosd: false, id: String::new(), newest: Vec::new() };
+        assert_eq!(said("Linux\n/home/ada\nfind\n\n\n"), Ok(empty));
+        assert!(said("Linux\n/home/ada\nfind\nkairosd\n\n").unwrap().kairosd);
+        assert!(said("Darwin\n/Users/ada\n\n\n\n").unwrap_err().contains("runs Darwin"));
+        assert!(said("Linux\n/root\n\n\n\n").unwrap_err().contains("findutils"));
         assert!(said("").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_machine_has_one_id_however_it_was_reached() {
+        let base = std::env::temp_dir().join(format!("kairos-look-id-{}", std::process::id()));
+        let bin = base.join("bin");
+        let ask = |home: &str, disk: &str, id: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(base.join(home)).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            for (name, says) in [("df", format!("Filesystem Blocks\\n{disk} 1")), ("cat", id.to_string()), ("uname", "box".into())] {
+                std::fs::write(bin.join(name), format!("#!/bin/sh\nprintf '{says}\\n'\n")).unwrap();
+                std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let script = look_script().replacen("uname -s", "echo Linux", 1);
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            let out = Command::new("sh").args(["-c", &script]).env("HOME", base.join(home)).env("PATH", path).output().unwrap();
+            look(&String::from_utf8(out.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()).unwrap().id
+        };
+        let ada = ask("ada", "/dev/sda1", "4f2a");
+        assert_eq!(ada, format!("4f2a box {}", base.join("ada").canonicalize().unwrap().display()));
+        assert_eq!(ada, ask("ada", "/dev/sdb1", "4f2a"));
+        assert_ne!(ada, ask("bob", "/dev/sda1", "4f2a"), "another person's home there");
+        assert_ne!(ada, ask("ada", "/dev/sda1", "77c1"));
+        assert_eq!(ask("ada", "overlay", ""), "", "a container without one");
+        assert_eq!(ask("ada", "nas:/home", "4f2a"), ask("ada", "nas:/home", "77c1"), "one home that two machines share");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "linux")]

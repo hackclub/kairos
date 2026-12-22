@@ -622,6 +622,9 @@ fn keep(m: &Machine, mut copy: Copy) {
             continue;
         }
         let more = m.with(&mut login, |l| copy.pass(l, &folders, |now, asked| m.clock(now, asked)));
+        if more.is_some() {
+            *lock(&m.looked) = folders.iter().filter_map(|f| m.r.local(f)).collect();
+        }
         last = (more != Some(true)).then(Instant::now);
     }
 }
@@ -641,7 +644,7 @@ fn read(m: &Machine, copy: &Copy) -> Vec<Box<dyn Source>> {
     add(None, Box::new(claude::Claude::on_remote(vec![at(".claude/projects")], m.r.clone())));
     add(None, Box::new(codex::Codex::without_t3(vec![at(".codex/sessions")])));
     let agy = ["antigravity", "antigravity-cli", "antigravity-ide"].iter().map(|d| at(".gemini").join(d)).collect();
-    add(None, Box::new(antigravity::Antigravity::new(agy)));
+    add(None, Box::new(antigravity::Antigravity::on_remote(agy, m.ahead.clone())));
     add(Some(&copy.dbs[0].gate), Box::new(opencode::OpenCode::new(at(OPENCODE))));
     add(Some(&copy.dbs[1].gate), Box::new(opencode::OpenCode::named("kilo_cli", "kilo", at(KILO))));
     out

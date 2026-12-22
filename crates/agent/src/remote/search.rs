@@ -11,7 +11,7 @@ use kairos_core::remote::{self, Remote};
 
 use super::copy::{Before, FOUND};
 use super::link::{self, Link};
-use super::{find, lock, setup, Answer, Login, Machine, Session, Shown, ASKED, ELSEWHERE, FRESH, QUIET, TELL};
+use super::{find, lock, machines, setup, Answer, Login, Machine, Session, Shown, ASKED, ELSEWHERE, FRESH, QUIET, TELL};
 use crate::classify::runs_copied_agent;
 use crate::diag::diag;
 use crate::{now, status, wsl};
@@ -133,6 +133,10 @@ fn wait_for_agent(s: &Session, link: &mut Link) -> io::Result<Result<Option<Foun
         Ok(l) => l,
         Err(why) => return Ok(Err(why)),
     };
+    if let Some(m) = same(&look.id) {
+        let _one = lock(&FILE);
+        return another_way(m, &s.dest).map(|()| Ok(None));
+    }
     if look.kairosd {
         return Ok(Err("Kairos runs there itself".into()));
     }
@@ -141,7 +145,7 @@ fn wait_for_agent(s: &Session, link: &mut Link) -> io::Result<Result<Option<Foun
     }
     let from = now();
     let before = Before::read(link)?;
-    let r = Remote { ssh: s.dest.clone(), home: look.home, ..Remote::default() };
+    let r = Remote { ssh: s.dest.clone(), home: look.home, id: look.id, ..Remote::default() };
     let mut last = Instant::now();
     while last.elapsed() < LATER {
         for shown in in_front(&s.dest) {
@@ -160,15 +164,37 @@ fn in_front(dest: &[String]) -> Vec<Session> {
     lock(&ASKED).iter().filter(|(s, a)| s.dest == dest && s.works_there && a.looked.elapsed() < IN_FRONT).map(|(s, _)| s.clone()).collect()
 }
 
+/// Held while remotes.json is changed. Two windows can get to a machine by different names at once.
+static FILE: Mutex<()> = Mutex::new(());
+
+/// The machine that has the home `id` is from. Read as two machines, everything in its logs would count twice.
+fn same(id: &str) -> Option<&'static Machine> {
+    machines().into_iter().find(|m| !id.is_empty() && m.r.id == id)
+}
+
+fn another_way(m: &Machine, dest: &[String]) -> io::Result<()> {
+    if let Some(mut all) = remote::load() {
+        if let Some(r) = all.machines.iter_mut().find(|r| r.name == m.r.name) {
+            r.also.push(dest.to_vec());
+        }
+        remote::save(&all).map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    diag!("kairosd: remote {}: also reached as {}", m.r.name, dest.join(" "));
+    lock(&m.also).push(dest.to_vec());
+    lock(&ASKED).iter_mut().filter(|(_, a)| matches!(a.got, Answer::Elsewhere)).for_each(|(_, a)| a.at = None);
+    Ok(())
+}
+
 fn add(found: Found, link: Link) -> anyhow::Result<()> {
-    // Two windows can get there by different names.
-    static ADDING: Mutex<()> = Mutex::new(());
-    let _one = lock(&ADDING);
+    let _one = lock(&FILE);
     // `kairos remote` can have changed the file a moment ago, and starts kairosd again after that.
     let Some(mut all) = remote::load().filter(|a| a.on) else { return Ok(()) };
     let Found { mut r, before, from, shown, lines } = found;
     if find(&r.ssh).is_some() {
         return Ok(());
+    }
+    if let Some(m) = same(&r.id) {
+        return Ok(another_way(m, &r.ssh)?);
     }
     r.name = name_for(r.ssh.last().map_or("", String::as_str), &all.machines);
     r.mount = remote::mount(&r.name);
@@ -176,8 +202,10 @@ fn add(found: Found, link: Link) -> anyhow::Result<()> {
     all.machines.push(r.clone());
     remote::save(&all)?;
     diag!("kairosd: remote {}: runs an agent, added", r.name);
-    let now_shows = Answer::Shows(Shown::parse(&r, &lines));
     let m = Machine::new(r, from, Login { link: Some(link), ..Login::default() });
+    let now_shows = Answer::Shows(m.shows(&lines));
+    // Its copy starts right away, and keeps the login.
+    lock(&m.used).at = Some(Instant::now());
     lock(&setup().machines).push(m);
     lock(&FOUND).push(m);
     for (s, a) in lock(&ASKED).iter_mut().filter(|(_, a)| matches!(a.got, Answer::Elsewhere)) {

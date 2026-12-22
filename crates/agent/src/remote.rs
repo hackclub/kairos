@@ -98,6 +98,8 @@ struct Setup {
 
 struct Machine {
     r: Remote,
+    /// `Remote::also`, with what was found since.
+    also: Mutex<Vec<Vec<String>>>,
     /// When it was added, or kairosd started.
     from: f64,
     used: Mutex<Used>,
@@ -105,6 +107,8 @@ struct Machine {
     look: Mutex<Login>,
     /// How many milliseconds its clock is ahead of this one, 0 for less than 2 seconds.
     ahead: Arc<AtomicI64>,
+    /// The folders whose repo the last pass of the copy looked for, as folders in the copy.
+    looked: Mutex<Vec<PathBuf>>,
 }
 
 /// A login of Kairos's own. The window's questions and the copy each have one, so neither waits for the other.
@@ -119,9 +123,16 @@ struct Login {
 #[derive(Default)]
 struct Used {
     at: Option<Instant>,
-    agent: Option<String>,
+    by: SignIn,
     /// The folders its programs ran in, as it names them.
     folders: BTreeSet<String>,
+}
+
+/// How the window in front reached the machine, so Kairos gets there too: a name can work in one network only.
+#[derive(Clone, Default, PartialEq)]
+struct SignIn {
+    way: Vec<String>,
+    agent: Option<String>,
 }
 
 /// Sign-ins that failed in a row.
@@ -129,7 +140,7 @@ struct Used {
 struct Tries {
     failed: u32,
     refused: bool,
-    agent: Option<String>,
+    by: SignIn,
     at: Option<Instant>,
 }
 
@@ -177,18 +188,36 @@ fn uses_ssh() {
 
 impl Machine {
     fn new(r: Remote, from: f64, look: Login) -> &'static Machine {
-        let m = Machine { r, from, used: Mutex::default(), tries: Mutex::default(), look: Mutex::new(look), ahead: Arc::default() };
-        Box::leak(Box::new(m))
+        let used = Used { by: SignIn { way: r.ssh.clone(), agent: None }, ..Used::default() };
+        Box::leak(Box::new(Machine {
+            also: Mutex::new(r.also.clone()),
+            r,
+            from,
+            used: Mutex::new(used),
+            tries: Mutex::default(),
+            look: Mutex::new(look),
+            ahead: Arc::default(),
+            looked: Mutex::default(),
+        }))
+    }
+
+    fn ways(&self) -> Vec<Vec<String>> {
+        std::iter::once(self.r.ssh.clone()).chain(lock(&self.also).iter().cloned()).collect()
+    }
+
+    /// The way that goes to `to`.
+    fn way(&self, to: &Endpoint) -> Option<Vec<String>> {
+        self.ways().into_iter().find(|w| endpoint(w).as_ref() == Some(to))
     }
 
     /// A new login, unless the last one failed too recently. Both threads that use the machine wait for one try.
     fn open(&self) -> Option<Link> {
-        let agent = lock(&self.used).agent.clone();
+        let by = lock(&self.used).by.clone();
         let mut t = lock(&self.tries);
-        if t.agent == agent && t.at.is_some_and(|at| at.elapsed() < link::pause(t.failed, t.refused)) {
+        if t.by == by && t.at.is_some_and(|at| at.elapsed() < link::pause(t.failed, t.refused)) {
             return None;
         }
-        match Link::open(remote::login(&self.r.ssh, agent.as_deref())) {
+        match Link::open(remote::login(&by.way, by.agent.as_deref())) {
             Ok(l) => {
                 if t.failed > 0 {
                     diag!("kairosd: remote {}: signed in", self.r.name);
@@ -198,11 +227,11 @@ impl Machine {
             }
             Err(why) => {
                 let refused = link::refused(&why);
-                let same = t.failed > 0 && t.agent == agent && t.refused == refused;
+                let same = t.failed > 0 && t.by == by && t.refused == refused;
                 if !same {
                     diag!("kairosd: remote {}: can't sign in, trying again later: {why}", self.r.name);
                 }
-                *t = Tries { failed: if same { t.failed + 1 } else { 1 }, refused, agent, at: Some(Instant::now()) };
+                *t = Tries { failed: if same { t.failed + 1 } else { 1 }, refused, by, at: Some(Instant::now()) };
                 None
             }
         }
@@ -244,10 +273,10 @@ impl Machine {
     }
 
     /// None when the machine doesn't answer.
-    fn ask(&self, s: &Session) -> Option<Shown> {
+    fn ask(&self, s: &Session, way: Vec<String>) -> Option<Shown> {
         {
             let mut u = lock(&self.used);
-            (u.at, u.agent) = (Some(Instant::now()), s.agent.clone());
+            (u.at, u.by) = (Some(Instant::now()), SignIn { way, agent: s.agent.clone() });
         }
         let lines = self.with(&mut lock(&self.look), |l| {
             let asked = Instant::now();
@@ -255,13 +284,37 @@ impl Machine {
             self.clock(clock_of(&mut lines)?, asked);
             Ok(lines)
         })?;
+        Some(self.shows(&lines))
+    }
+
+    /// What `PROBE` printed. A folder is left out until the copy has its repo's config, if it has one: named after the
+    /// folder until then, the project would be another one.
+    fn shows(&self, lines: &[String]) -> Shown {
         let mut u = lock(&self.used);
         if u.folders.len() > MAX_FOLDERS {
             u.folders.clear();
         }
         u.folders.extend(lines.iter().filter_map(|l| l.split('\t').nth(4)).filter(|c| c.starts_with('/')).map(String::from));
-        Some(Shown::parse(&self.r, &lines))
+        drop(u);
+        let mut shown = Shown::parse(&self.r, lines);
+        let looked = lock(&self.looked);
+        for p in shown.procs.values_mut() {
+            p.cwd.take_if(|c| c.starts_with(&self.r.mount) && !repo_known(&self.r.mount, &looked, c));
+        }
+        shown
     }
+}
+
+/// Whether the copy at `mount` has the config of the repo `folder` is in, or has looked for one there and in the folders
+/// around it.
+fn repo_known(mount: &Path, looked: &[PathBuf], folder: &Path) -> bool {
+    folder.ancestors().take_while(|a| *a != mount).any(|a| a.join(".git").exists()) || looked.iter().any(|l| l.starts_with(folder))
+}
+
+/// Whether the project at `root` is known by its right name, which on a machine takes a look at its repo.
+pub fn named(root: &Path) -> bool {
+    let Some(mount) = remote::home_of(root) else { return true };
+    machines().iter().find(|m| m.r.mount == mount).is_some_and(|m| repo_known(&mount, &lock(&m.looked), root))
 }
 
 /// Every script's first line is "T<tab>" and the machine's time.
@@ -391,16 +444,17 @@ fn endpoint(args: &[String]) -> Option<Endpoint> {
     Some(e)
 }
 
-/// The machine ssh goes to with `dest`. ssh's config says where a host name goes, so both are asked for theirs.
-fn find(dest: &[String]) -> Option<&'static Machine> {
+/// The machine ssh goes to with `dest`, and its way there. ssh's config says where a host name goes, so both are asked
+/// for theirs.
+fn find(dest: &[String]) -> Option<(&'static Machine, Vec<String>)> {
     let to = endpoint(dest)?;
-    machines().into_iter().find(|m| endpoint(&m.r.ssh).as_ref() == Some(&to))
+    machines().into_iter().find_map(|m| Some((m, m.way(&to)?)))
 }
 
 /// Whether it's known without asking ssh that `dest` is no machine here, like every `git push` after the first.
 fn elsewhere(dest: &[String]) -> bool {
     let all = machines();
-    all.is_empty() || known(dest).is_some_and(|to| all.iter().all(|m| m.r.skip || known(&m.r.ssh).is_some_and(|e| e != to)))
+    all.is_empty() || known(dest).is_some_and(|to| all.iter().all(|m| m.r.skip || m.ways().iter().all(|w| known(w).is_some_and(|e| e != to))))
 }
 
 // Runs on the machine with $1: tcp:PORT, udp:PORT or typed. Finds the login: a process that an sshd or mosh-server (which
@@ -525,6 +579,11 @@ impl Procs for Shown {
     fn session(&self, _pid: u32) -> Option<Session> {
         None
     }
+
+    // The machine's OpenCode has a database of its own.
+    fn tui_folder(&self, _tui: u32) -> Option<PathBuf> {
+        None
+    }
 }
 
 struct Asked {
@@ -557,8 +616,8 @@ pub fn shown(s: &Session) -> Answer {
         a.asking = true;
         let s = s.clone();
         thread::spawn(move || {
-            let machine = find(&s.dest).filter(|m| !m.r.skip);
-            let got = machine.map_or(Answer::Elsewhere, |m| m.ask(&s).map_or(Answer::Waiting, Answer::Shows));
+            let machine = find(&s.dest).filter(|(m, _)| !m.r.skip);
+            let got = machine.map_or(Answer::Elsewhere, |(m, way)| m.ask(&s, way).map_or(Answer::Waiting, Answer::Shows));
             if let Some((_, a)) = lock(&ASKED).iter_mut().find(|(k, _)| *k == s) {
                 (a.at, a.asking) = (Some(Instant::now()), false);
                 if !matches!(got, Answer::Waiting) {
@@ -610,6 +669,38 @@ mod tests {
         assert_eq!(classify_terminal_for_test(&s, ROOT).0, Class::AgentTerminal);
         let shell = Shown::parse(&oracle(), &lines("5\t4\tbash\t/usr/bin/bash\t/srv\tbash\n"));
         assert_eq!(classify_terminal_for_test(&shell, ROOT).0, Class::Other);
+    }
+
+    #[test]
+    fn a_window_shows_no_folder_until_its_repo_was_looked_for() {
+        let mount = std::env::temp_dir().join(format!("kairos-shows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mount);
+        let m = Machine::new(Remote { mount: mount.clone(), ..oracle() }, 0.0, Login::default());
+        let folder = || m.shows(&lines(PANE)).cwd(2887800);
+        assert_eq!(folder(), None);
+        assert_eq!(classify_terminal_for_test(&m.shows(&lines(PANE)), ROOT), (Class::AgentTerminal, None));
+        assert!(lock(&m.used).folders.contains("/home/opc/app"), "the copy looks there next");
+        *lock(&m.looked) = vec![mount.join("app")];
+        assert_eq!(folder(), Some(mount.join("app")), "it's no repo");
+        lock(&m.looked).clear();
+        std::fs::create_dir_all(mount.join("app/.git")).unwrap();
+        assert_eq!(folder(), Some(mount.join("app")), "its config came before kairosd started");
+        assert!(repo_known(&mount, &[mount.join("a/b")], &mount.join("a")), "the folders around one are looked at too");
+        assert!(!repo_known(&mount, &[mount.join("a")], &mount.join("a/b")));
+        std::fs::remove_dir_all(mount).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_machine_is_found_by_every_way_the_person_reached_it() {
+        let args = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let m = Machine::new(Remote { ssh: args("ada@box.invalid"), also: vec![args("-p 2222 ada@192.0.2.5")], ..oracle() }, 0.0, Login::default());
+        let way = |line: &str| m.way(&endpoint(&args(line)).unwrap()).map(|w| w.join(" "));
+        assert_eq!(way("-l ada box.invalid").as_deref(), Some("ada@box.invalid"));
+        assert_eq!(way("-l ada 192.0.2.5 -p 2222").as_deref(), Some("-p 2222 ada@192.0.2.5"));
+        assert_eq!(way("ada@box.lan"), None);
+        lock(&m.also).push(args("ada@box.lan"));
+        assert_eq!(way("ada@box.lan").as_deref(), Some("ada@box.lan"));
     }
 
     #[test]
