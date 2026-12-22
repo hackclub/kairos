@@ -377,10 +377,6 @@ pub enum Kind {
         folder: Guarded,
         blocked: bool,
     },
-    /// The person works on another machine over ssh or mosh (never which), or already set `kairos remote` up or turned it off.
-    Ssh {
-        set_up: bool,
-    },
     /// How many folders `kairos exclude` keeps out, sent at start when there are some and whenever the list changes.
     Exclusions {
         count: u32,
@@ -478,7 +474,6 @@ impl Kind {
             Kind::Reader { .. } => "reader",
             Kind::Blocked { .. } => "blocked",
             Kind::Exclusions { .. } => "exclusions",
-            Kind::Ssh { .. } => "ssh",
             Kind::Frame { .. } => "frame",
             Kind::FrameDeleted { .. } => "frame_deleted",
             Kind::FrameProject { .. } => "frame_project",

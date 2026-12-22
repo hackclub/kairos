@@ -190,19 +190,16 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
 
     phases.mark("insert_events");
     let new_head = up.events.last().and_then(|v| v.get("hash")).and_then(Value::as_str).map(str::to_string);
-    let last = |kind: &str| up.events.iter().rev().find(|v| v.get("kind").and_then(Value::as_str) == Some(kind));
-    let backends = last("backends").map(|v| {
+    let backends = up.events.iter().rev().find(|v| v.get("kind").and_then(Value::as_str) == Some("backends")).map(|v| {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(|x| x.chars().take(32).collect::<String>());
         json!({ "focus": s("focus"), "idle": s("idle") })
     });
-    let ssh = last("ssh").map(|v| v.get("set_up").and_then(Value::as_bool) == Some(false));
     tx.execute(
         "UPDATE devices SET head = $2, event_count = event_count + $3, anchor = COALESCE(anchor, $4), last_seen_at = now(),
             client_version = COALESCE($5, client_version), backends = COALESCE($6, backends),
-            first_event_ts = LEAST(first_event_ts, $7), last_event_ts = GREATEST(last_event_ts, $8),
-            ssh_at = CASE WHEN $9::boolean IS NULL THEN ssh_at WHEN $9 THEN now() END
+            first_event_ts = LEAST(first_event_ts, $7), last_event_ts = GREATEST(last_event_ts, $8)
          WHERE id = $1",
-        &[&dev.id, &new_head, &n, &first_prev, &version, &backends, &lo, &hi, &ssh],
+        &[&dev.id, &new_head, &n, &first_prev, &version, &backends, &lo, &hi],
     )
     .await?;
     let ip = limits::client_ip(&ext, &h, &st.config.trusted_proxies);

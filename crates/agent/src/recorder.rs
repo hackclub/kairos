@@ -151,7 +151,6 @@ fn is_fact(k: &Kind) -> bool {
             | Kind::Machine { .. }
             | Kind::WakatimeSetup { .. }
             | Kind::Exclusions { .. }
-            | Kind::Ssh { .. }
             | Kind::Blocked { .. }
             | Kind::Uploads { .. }
             | Kind::Reader { .. }
