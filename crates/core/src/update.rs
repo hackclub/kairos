@@ -284,6 +284,13 @@ pub fn begin(install_dir: &Path, data_dir: &Path, running: &str) -> bool {
     false
 }
 
+/// A kairosd that is quit from its menu did stay up, so its start doesn't count against the update.
+pub fn was_quit(install_dir: &Path) {
+    let Some(mut t) = trial(install_dir) else { return };
+    t.starts = t.starts.saturating_sub(1);
+    let _ = fs::write(trial_path(install_dir), serde_json::to_string(&t).unwrap_or_default());
+}
+
 /// Puts back the binaries the last update set aside and marks its version to be skipped. False when there is nothing
 /// to put back.
 pub fn roll_back(install_dir: &Path, data_dir: &Path) -> bool {
@@ -795,6 +802,10 @@ mod tests {
         let files = vec![("2.0.0/linux-x86_64/kairos".into(), b"new cli".to_vec()), ("2.0.0/linux-x86_64/kairosd".into(), daemon.clone())];
         install(&r, "linux-x86_64", &bin, &mut serve(files.clone())).unwrap();
 
+        for _ in 0..TRIAL_STARTS + 2 {
+            assert!(!begin(&bin, &data, "2.0.0"));
+            was_quit(&bin);
+        }
         for _ in 0..TRIAL_STARTS {
             assert!(!begin(&bin, &data, "2.0.0"));
         }

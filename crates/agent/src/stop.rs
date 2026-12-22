@@ -1,11 +1,16 @@
 //! When kairosd stops for an update, or the system asks it to quit at logout or shutdown, the recorder first writes the
 //! part of the minute since its last `present`, which would be lost otherwise.
 
+use std::fs;
+use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+use kairos_core::{paths, update, wakatime};
+
+use crate::diag::diag;
 use crate::Msg;
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -28,13 +33,31 @@ pub fn flush() {
     }
 }
 
+/// Off until the next login or `kairos start`. Editor plugins get their own settings back until then, or their heartbeats
+/// would wait on a Kairos that isn't there instead of reaching Hackatime.
+pub fn quit(dir: &Path) -> ! {
+    diag!("kairosd: quit from the tray");
+    let _held = prepare_quit(dir);
+    // 0 is what keeps systemd and launchd from starting it again.
+    std::process::exit(0)
+}
+
+fn prepare_quit(dir: &Path) -> Option<fs::File> {
+    if let Err(e) = fs::write(dir.join(paths::QUIT_MARKER), "") {
+        diag!("kairosd: could not leave the quit marker: {e}");
+    }
+    if let Some(install_dir) = update::running_installed() {
+        update::was_quit(&install_dir);
+    }
+    flush();
+    wakatime::park_to_quit(dir).inspect_err(|e| diag!("kairosd: could not give back the WakaTime config: {e:#}")).ok()
+}
+
 /// SIGTERM, SIGINT and SIGHUP still end kairosd the way they did, by the same signal, once the minute is written. A
 /// signal kairosd was started ignoring (nohup ignores SIGHUP) stays ignored.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn on_quit() {
     use std::sync::atomic::{AtomicI32, Ordering};
-
-    use crate::diag::diag;
 
     let ignored = |s: libc::c_int| {
         // SAFETY: all zeroes is a valid sigaction, and a null action only reads the current one into old.
@@ -142,3 +165,24 @@ fn on_quit() {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn on_quit() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quitting_leaves_the_marker_and_gives_plugins_their_settings_back() {
+        let dir = std::env::temp_dir().join(format!("kairos-quit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join(".wakatime.cfg");
+        let before = "[settings]\napi_url = https://hackatime.hackclub.com/api/hackatime/v1\napi_key = theirs\n";
+        fs::write(&cfg, before).unwrap();
+        wakatime::take(&dir, &cfg).unwrap();
+        drop(prepare_quit(&dir));
+        assert!(dir.join(paths::QUIT_MARKER).exists());
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), before);
+        assert_eq!(wakatime::unpark(&dir).unwrap(), Some(cfg), "the next start takes it again");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

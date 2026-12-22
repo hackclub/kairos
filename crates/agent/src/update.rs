@@ -109,6 +109,9 @@ pub fn watch() {
     let Some(target) = update::current_target() else { return };
     for wait in WATCH {
         thread::sleep(wait);
+        if dir.join(paths::QUIT_MARKER).exists() {
+            return;
+        }
         let Ok(Some(instance)) = crate::instance::acquire(&dir) else { continue };
         let Ok(Some(_lock)) = update::lock(&dir) else { return };
         if !update::roll_back(&install_dir, &dir) {

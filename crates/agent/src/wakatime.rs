@@ -37,6 +37,13 @@ pub fn keep(data: PathBuf, bound: Arc<AtomicBool>) {
     let _ = thread::Builder::new().name("wakatime".into()).spawn(move || {
         let mut failed = None;
         let mut busy = 0;
+        // The port opens a moment after this starts, and a config given back at Quit shouldn't wait a whole RECHECK for it.
+        for _ in 0..50 {
+            if bound.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
         loop {
             if !bound.load(Ordering::Relaxed) {
                 busy += 1;
@@ -54,7 +61,7 @@ pub fn keep(data: PathBuf, bound: Arc<AtomicBool>) {
             }
             busy = 0;
             match wakatime::unpark(&data) {
-                Ok(Some(p)) => diag!("kairosd: port {} is free again, {} sends editor heartbeats to Kairos again", kairos_core::paths::API_PORT, p.display()),
+                Ok(Some(p)) => diag!("kairosd: {} sends editor heartbeats to Kairos again", p.display()),
                 Ok(None) => {}
                 Err(e) => diag!("kairosd: could not take the WakaTime config back: {e:#}"),
             }

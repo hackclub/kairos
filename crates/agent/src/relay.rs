@@ -257,6 +257,13 @@ impl Worker {
     fn drain(&mut self) -> Next {
         loop {
             let Some(to) = wakatime::upstream(&self.data) else {
+                // Quit and a taken port give the config back for a while, and what waits goes on once it's taken again.
+                if wakatime::parked(&self.data) {
+                    return Next::Idle;
+                }
+                if wakatime::upstream(&self.data).is_some() {
+                    continue;
+                }
                 if self.spool.len() > 0 {
                     diag!("kairosd: editor heartbeats have nowhere to go on to any more, dropping the ones waiting");
                     self.spool.clear();
@@ -356,7 +363,7 @@ fn start(data: PathBuf, timing: Timing, max_requests: usize, max_bytes: u64) -> 
 
 impl Relay {
     pub fn push(&self, entry: Entry) {
-        if wakatime::upstream(&self.data).is_none() {
+        if wakatime::upstream(&self.data).is_none() && !wakatime::parked(&self.data) {
             return;
         }
         match self.spool.push(&entry) {
@@ -610,6 +617,27 @@ mod tests {
         until("the spool is cleared", || waiting(&dir) == 0);
         relay.push(beat(2));
         assert_eq!(waiting(&dir), 0);
+    }
+
+    #[test]
+    fn waiting_requests_outlast_a_quit_and_go_on_at_the_next_start() {
+        let dir = Dir::new("quit");
+        let (url, seen) = fake(vec![(503, None)]);
+        dir.upstream(Some(&url), Some(KEY));
+        let slow = Timing { first_backoff: Duration::from_secs(60), max_backoff: Duration::from_secs(60), ..quick() };
+        let relay = start(dir.0.clone(), slow, 100, 1 << 20);
+        relay.push(beat(1));
+        within(&seen);
+        drop(wakatime::park_to_quit(&dir.0).unwrap());
+        drop(relay);
+
+        let relay = start(dir.0.clone(), quick(), 100, 1 << 20);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(waiting(&dir), 1, "kept until the config is taken again");
+        wakatime::unpark(&dir.0).unwrap().unwrap();
+        relay.push(beat(2));
+        assert_eq!(within(&seen).body, beat(1).body);
+        assert_eq!(within(&seen).body, beat(2).body);
     }
 
     #[test]

@@ -91,6 +91,10 @@ impl Tray {
 fn route_events(ctrl: &Arc<Controller>) {
     let ctrl = ctrl.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| match Action::from_id(e.id.as_ref()) {
+        // Ends the message loop below, which takes the icon down first: Windows leaves a dead one there otherwise.
+        // SAFETY: only posts to this thread's queue, and menu events come on the tray's thread.
+        #[cfg(windows)]
+        Some(Action::Quit) => unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) },
         Some(action) => ctrl.act(action),
         None => diag!("kairosd: unknown tray menu id {:?}", e.id.as_ref()),
     }));
@@ -116,6 +120,8 @@ pub fn run(ctrl: Arc<Controller>) -> Result<()> {
         // SAFETY: `msg` is a valid MSG for the calls below; null window means this thread's queue.
         let got = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if got == 0 {
+            drop(tray);
+            ctrl.act(Action::Quit);
             return Ok(());
         }
         if got < 0 {

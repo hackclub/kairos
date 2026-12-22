@@ -41,12 +41,16 @@ pub fn release() -> Result<Option<String>> {
 
 pub fn describe() -> Result<String> {
     let path = config()?;
+    let parked = wakatime::parked(&paths::data_dir());
+    if parked && !crate::install::daemon_running() {
+        return Ok("Kairos is off, so WakaTime plugins have their earlier settings back until it starts again.".into());
+    }
     let upstream = wakatime::upstream(&paths::data_dir());
     let mut out = say(wakatime::points(&path)?, upstream.as_ref().map(|u| u.host()), &path);
     if let Some(line) = repointed() {
         out = format!("{out}\n{line}");
     }
-    if wakatime::parked(&paths::data_dir()) {
+    if parked {
         out = format!(
             "{out}\nAnother program is using Kairos's port ({}), so Kairos gave WakaTime plugins their earlier settings back. It takes them again once the port is free.",
             paths::API_PORT

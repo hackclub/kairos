@@ -1,5 +1,6 @@
 //! Nothing restarts a kairosd that ends on Windows (the Run key only starts it at login), so `kairosd --watchdog` runs
-//! beside it and starts it again. Install, update and uninstall stop kairosd on purpose through the quit marker.
+//! beside it and starts it again. Install, update, uninstall
+//! and Quit in the tray stop kairosd on purpose through the quit marker.
 
 use std::fs;
 use std::path::{Path, PathBuf};

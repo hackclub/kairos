@@ -74,6 +74,7 @@ impl Controller {
                 None => diag!("kairosd: could not work out when to end the pause"),
             },
             Action::Resume => self.send(Msg::Resume),
+            Action::Quit => crate::stop::quit(&self.dir),
         }
     }
 

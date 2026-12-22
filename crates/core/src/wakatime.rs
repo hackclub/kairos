@@ -409,7 +409,7 @@ struct Parked {
     config: PathBuf,
 }
 
-/// Whether kairosd gave the config back because another program has Kairos's port.
+/// Whether kairosd gave the config back because another program has Kairos's port, or because it was quit.
 pub fn parked(data: &Path) -> bool {
     data.join(PARKED).exists()
 }
@@ -429,6 +429,20 @@ pub fn park(data: &Path) -> Result<Option<Released>> {
         return Ok(None);
     }
     let _lock = lock(data)?;
+    park_locked(data)
+}
+
+/// [`park`] for a kairosd that is about to exit. Hold what it returns until then, or kairosd's own check would take the
+/// config straight back. A config with no Hackatime key saved stays as it is: without one, editors ask for a key.
+pub fn park_to_quit(data: &Path) -> Result<File> {
+    let lock = lock(data)?;
+    if upstream(data).is_some() {
+        park_locked(data)?;
+    }
+    Ok(lock)
+}
+
+fn park_locked(data: &Path) -> Result<Option<Released>> {
     let Some(s) = state(data) else {
         return Ok(None);
     };
@@ -437,7 +451,8 @@ pub fn park(data: &Path) -> Result<Option<Released>> {
     release_locked(data).map(Some)
 }
 
-/// Takes back a config [`park`] gave back. `None` when none was.
+/// Takes back a config [`park`] gave back. `None` when none was. The marker goes last, so the relay never sees a config
+/// that is neither held nor parked and drops what waits for Hackatime.
 pub fn unpark(data: &Path) -> Result<Option<PathBuf>> {
     if !parked(data) {
         return Ok(None);
@@ -446,15 +461,12 @@ pub fn unpark(data: &Path) -> Result<Option<PathBuf>> {
     let Some(text) = read(&data.join(PARKED))? else {
         return Ok(None);
     };
-    unmark_parked(data)?;
-    let Ok(p) = serde_json::from_str::<Parked>(&text) else {
-        return Ok(None);
-    };
-    if state(data).is_some() {
-        return Ok(None);
+    let parked = serde_json::from_str::<Parked>(&text).ok().filter(|_| state(data).is_none());
+    if let Some(p) = &parked {
+        take_locked(data, &p.config)?;
     }
-    take_locked(data, &p.config)?;
-    Ok(Some(p.config))
+    unmark_parked(data)?;
+    Ok(parked.map(|p| p.config))
 }
 
 fn release_locked(data: &Path) -> Result<Released> {
@@ -651,6 +663,29 @@ mod tests {
         park(&dir).unwrap();
         take(&dir, &cfg).unwrap();
         assert!(!parked(&dir), "turning it on again clears it too");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quitting_parks_only_a_config_with_somewhere_to_send_and_holds_the_lock() {
+        let dir = std::env::temp_dir().join(format!("kairos-park-quit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join(".wakatime.cfg");
+        take(&dir, &cfg).unwrap();
+        drop(park_to_quit(&dir).unwrap());
+        assert!(!parked(&dir) && state(&dir).is_some());
+        assert_eq!(points(&cfg).unwrap(), Points::Kairos, "no key to give back");
+
+        release(&dir).unwrap();
+        fs::write(&cfg, "[settings]\napi_url = https://hackatime.hackclub.com/api/hackatime/v1\napi_key = theirs\n").unwrap();
+        take(&dir, &cfg).unwrap();
+        let held = park_to_quit(&dir).unwrap();
+        assert!(parked(&dir) && state(&dir).is_none());
+        let other = OpenOptions::new().write(true).open(dir.join(LOCK)).unwrap();
+        assert!(other.try_lock().is_err(), "nothing takes the config back while it is held");
+        drop(held);
+        assert_eq!(unpark(&dir).unwrap(), Some(cfg));
         let _ = fs::remove_dir_all(&dir);
     }
 
