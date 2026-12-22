@@ -257,7 +257,14 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
                     term.send(ENTER)?;
                 }
             }
-            hands.look(term, h.during)?;
+            let (screen, still) = hands.look(term, h.during)?;
+            // Codex takes Enter for a line break when it was busy and got the keys all at once, like a paste.
+            if h.id == "codex" && still > Duration::from_secs(20) && !screen.contains("Waiting for startup") {
+                println!("lab: turn {}: Codex didn't send it, pressed Enter again", i + 1);
+                person.press();
+                term.send(ENTER)?;
+                hands.since = Instant::now();
+            }
             sleep(Duration::from_millis(200));
         }
         if followers > 0 {
@@ -1386,10 +1393,6 @@ fn run() -> Result<bool> {
     // Codex takes a while to start there, and loses a prompt sent before it has.
     if args.scenario == "wsl-ssh" {
         sleep(Duration::from_secs(45));
-    }
-    // Trial: main's build, typing as late as with the fixed one.
-    if h.id == "codex" && cfg!(target_os = "macos") {
-        sleep(Duration::from_secs(6));
     }
     let mut reopen = || {
         if launch.archive && !vm {
