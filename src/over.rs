@@ -3,6 +3,7 @@
 //! home is one Kairos doesn't look for there) and on a Mac a Linux VM called box that lab.yml starts, which has
 //! /tmp/lima in common with the Mac. It needs root there and rewrites the account's ssh config, so it only runs in CI.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
@@ -17,7 +18,8 @@ use portable_pty::CommandBuilder;
 use crate::harness::output;
 
 /// ssh-direct has no ssh config to go by. ssh-add adds the server by hand, the others wait for Kairos to find it.
-pub const SCENARIOS: [&str; 8] = ["ssh", "mosh", "ssh-tmux", "ssh-screen", "ssh-shared", "ssh-direct", "ssh-add", "wsl-ssh"];
+/// ssh-names reaches it by another address once the agent is opened again.
+pub const SCENARIOS: [&str; 9] = ["ssh", "mosh", "ssh-tmux", "ssh-screen", "ssh-shared", "ssh-direct", "ssh-names", "ssh-add", "wsl-ssh"];
 /// The home in WSL. Kairos on Windows reads the homes it knows there by itself.
 pub const WSL_HOME: &str = "/opt/box";
 
@@ -31,6 +33,7 @@ pub struct Server {
     there: String,
     /// `-p PORT user@host`, for a person who types it all.
     address: Vec<String>,
+    opened: Cell<bool>,
 }
 
 /// What a plain `ssh` starts, on Windows its own and not Git's.
@@ -57,7 +60,7 @@ impl Server {
             None => (dir.clone(), dir.display().to_string(), home.display().to_string()),
         };
         fs::create_dir_all(&files)?;
-        let mut server = Server { distro: distro.map(String::from), dir, files, there, address: Vec::new() };
+        let mut server = Server { distro: distro.map(String::from), dir, files, there, address: Vec::new(), opened: Cell::new(false) };
         let keygen = ssh().with_file_name(if cfg!(windows) { "ssh-keygen.exe" } else { "ssh-keygen" });
         output(Command::new(keygen).args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(server.dir.join("key")))?;
         if distro.is_some() {
@@ -183,6 +186,7 @@ impl Server {
                     .status();
                 cmd.args(["-S", &shared, "-t", "box", &run])
             }
+            "ssh-names" if self.opened.get() => cmd.args(["-t", "-o", "HostName=127.0.0.2", "box", &run]),
             "ssh-direct" => {
                 cmd.args(["-t", "-i", "key", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"]);
                 cmd.args(&self.address);
@@ -191,6 +195,7 @@ impl Server {
             }
             _ => cmd.args(["-t", "box", &run]),
         }
+        self.opened.set(true);
         cmd.env("TERM", "xterm-256color");
         if cfg!(unix) {
             cmd.env("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" });

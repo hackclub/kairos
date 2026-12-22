@@ -13,3 +13,5 @@ codex latest mosh
 codex latest ssh-shared
 claude-code latest ssh-direct
 codex latest ssh-add
+claude-code latest ssh-names
+opencode 2.x ssh-names
