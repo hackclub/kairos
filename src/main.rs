@@ -229,7 +229,8 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
             continue;
         }
         let mut sent = followers == 0;
-        let until = Instant::now() + Duration::from_secs(90);
+        // Codex in a VM takes over a minute before it sends the first prompt.
+        let until = Instant::now() + Duration::from_secs(300);
         while !(model.said(i) || (turn.interrupt && model.stalled(i))) {
             if term.exited() {
                 bail!("{} quit during turn {}", h.id, i + 1);
