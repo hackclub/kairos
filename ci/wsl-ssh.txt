@@ -1,1 +1,3 @@
 codex latest wsl-ssh
+codex latest ssh
+codex latest mosh
