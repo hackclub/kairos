@@ -1288,7 +1288,7 @@ fn run() -> Result<bool> {
     let person = if args.quick { Person::here() } else { Person::new(args.window)? };
     let server = over.map(|_| over::Server::start(run, home, wsl.as_ref().map(|w| w.distro.as_str()))).transpose()?;
     if let Some(s) = &server {
-        s.add(&args.kairosd, kd)?;
+        s.set_up(&args.scenario, &args.kairosd, kd)?;
     }
     let daemon_home = if in_wsl {
         std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| run.join("win-home"))
@@ -1432,7 +1432,8 @@ fn run() -> Result<bool> {
         }
         let _ = stop.output();
     }
-    if server.is_some() {
+    if let Some(server) = &server {
+        server.doctor(&args.kairosd, kd)?;
         if let Ok(err) = fs::read_to_string(run.join("kairosd.err")) {
             err.lines().filter(|l| l.contains("remote")).for_each(|l| eprintln!("lab: {l}"));
         }

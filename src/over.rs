@@ -16,7 +16,8 @@ use portable_pty::CommandBuilder;
 
 use crate::harness::output;
 
-pub const SCENARIOS: [&str; 6] = ["ssh", "mosh", "ssh-tmux", "ssh-screen", "ssh-shared", "wsl-ssh"];
+/// ssh-direct has no ssh config to go by. ssh-add adds the server by hand, the others wait for Kairos to find it.
+pub const SCENARIOS: [&str; 8] = ["ssh", "mosh", "ssh-tmux", "ssh-screen", "ssh-shared", "ssh-direct", "ssh-add", "wsl-ssh"];
 /// The home in WSL. Kairos on Windows reads the homes it knows there by itself.
 pub const WSL_HOME: &str = "/opt/box";
 
@@ -28,6 +29,8 @@ pub struct Server {
     /// The folder it reads its own files from, as this side and as it names it.
     files: PathBuf,
     there: String,
+    /// `-p PORT user@host`, for a person who types it all.
+    address: Vec<String>,
 }
 
 /// What a plain `ssh` starts, on Windows its own and not Git's.
@@ -54,7 +57,7 @@ impl Server {
             None => (dir.clone(), dir.display().to_string(), home.display().to_string()),
         };
         fs::create_dir_all(&files)?;
-        let server = Server { distro: distro.map(String::from), dir, files, there };
+        let mut server = Server { distro: distro.map(String::from), dir, files, there, address: Vec::new() };
         let keygen = ssh().with_file_name(if cfg!(windows) { "ssh-keygen.exe" } else { "ssh-keygen" });
         output(Command::new(keygen).args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(server.dir.join("key")))?;
         if distro.is_some() {
@@ -75,8 +78,11 @@ impl Server {
         fs::write(home.join(".screenrc"), "startup_message off\nmaptimeout 0\n")?;
         // An account with no password set can't sign in without PAM.
         let user = if distro.is_some() { "root".into() } else { output(Command::new("id").arg("-un"))? };
+        // On Linux it's this machine, whose kairosd isn't to be seen from there.
+        let own = if cfg!(target_os = "linux") { "setsid unshare -pf --mount-proc" } else { "" };
         server.root(&format!(
-            "mkdir -p /run/sshd; usermod -p '*' {user}; rm -f {0} {0}.pub; ssh-keygen -q -t ed25519 -N '' -f {0} && /usr/sbin/sshd -f {1} -E {2}",
+            "mkdir -p /run/sshd; usermod -p '*' {user}; rm -f {0} {0}.pub; ssh-keygen -q -t ed25519 -N '' -f {0} || exit 1
+             if [ -n '{own}' ]; then {own} /usr/sbin/sshd -D -f {1} -E {2} </dev/null >/dev/null 2>&1 & else /usr/sbin/sshd -f {1} -E {2}; fi",
             at("host"), at("sshd_config"), at("sshd.log")
         ))?;
 
@@ -85,6 +91,7 @@ impl Server {
         } else {
             "127.0.0.1".into()
         };
+        server.address = vec!["-p".into(), port.to_string(), format!("{user}@{ip}")];
         let own = PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("no home folder")?).join(".ssh");
         fs::create_dir_all(&own)?;
         let conf = format!(
@@ -130,14 +137,21 @@ impl Server {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
-    /// What a person does once: `kairos remote add box`.
-    pub fn add(&self, kairosd: &Path, kd: &Path) -> Result<()> {
+    /// What a person does once.
+    pub fn set_up(&self, scenario: &str, kairosd: &Path, kd: &Path) -> Result<()> {
+        let words: &[&str] = if scenario == "ssh-add" { &["remote", "add", "box"] } else { &["remote", "on"] };
+        self.kairos(words, kairosd, kd, |_| true)
+    }
+
+    pub fn doctor(&self, kairosd: &Path, kd: &Path) -> Result<()> {
+        self.kairos(&["doctor"], kairosd, kd, |l| l.starts_with("remote"))
+    }
+
+    fn kairos(&self, words: &[&str], kairosd: &Path, kd: &Path, show: impl Fn(&str) -> bool) -> Result<()> {
         let kairos = kairosd.with_file_name(if cfg!(windows) { "kairos.exe" } else { "kairos" });
-        for words in [&["remote", "add", "box"][..], &["doctor"]] {
-            let said = Command::new(&kairos).args(words).env("KAIROS_DIR", kd).output().context("kairos")?;
-            let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
-            said.lines().filter(|l| words[0] == "remote" || l.starts_with("server")).for_each(|l| eprintln!("lab: {l}"));
-        }
+        let said = Command::new(&kairos).args(words).env("KAIROS_DIR", kd).output().context("kairos")?;
+        let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
+        said.lines().filter(|l| show(l)).for_each(|l| eprintln!("lab: {l}"));
         Ok(())
     }
 
@@ -169,6 +183,12 @@ impl Server {
                     .status();
                 cmd.args(["-S", &shared, "-t", "box", &run])
             }
+            "ssh-direct" => {
+                cmd.args(["-t", "-i", "key", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"]);
+                cmd.args(&self.address);
+                cmd.arg(&run);
+                cmd.cwd(&self.dir);
+            }
             _ => cmd.args(["-t", "box", &run]),
         }
         cmd.env("TERM", "xterm-256color");
@@ -193,7 +213,8 @@ impl Drop for Server {
             let _ = Command::new("ssh").args(["-S", &self.shared(), "-O", "exit", "box"]).output();
         }
         // CI keeps the run's folder and can't read root's files.
-        let _ = self.root(&format!("cd {} && kill $(cat pid); rm -f host; chmod a+r *", self.there));
+        let kill = if cfg!(target_os = "linux") { "pkill -KILL -f 'sshd -D -f '" } else { "kill $(cat pid)" };
+        let _ = self.root(&format!("cd {} && {kill}; rm -f host; chmod a+r *", self.there));
         let _ = fs::remove_file(self.dir.join("key"));
     }
 }

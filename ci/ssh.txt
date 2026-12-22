@@ -11,3 +11,5 @@ claude-code latest ssh-screen
 claude-code latest ssh-shared
 codex latest mosh
 codex latest ssh-shared
+claude-code latest ssh-direct
+codex latest ssh-add
