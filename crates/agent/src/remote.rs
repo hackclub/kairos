@@ -2,27 +2,25 @@
 //! (see `kairos_core::remote`). Its local process tree ends at ssh or mosh-client, so while it is in front the machine is
 //! asked, over a login of Kairos's own and away from the focus thread, which programs the session runs: the login's own,
 //! or the tmux pane its tmux client shows. The answer is classed like a local terminal's processes, with folders in the
-//! copy of the home kept here (see `copy`). With `kairos remote on` kairosd adds machines to remotes.json (see `search`).
+//! copy of the home kept here (see `copy`). When it's on in settings kairosd adds machines to remotes.json (see `search`).
 
 mod copy;
 mod link;
 mod search;
 
 use std::collections::{BTreeSet, HashMap};
-use std::io;
+use std::{fs, io};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kairos_core::event::{Event, Kind};
-use kairos_core::remote::{self, Endpoint, Remote};
+use kairos_core::remote::{self, Endpoint, Remote, Remotes};
 
 use crate::classify::{normalize, Procs, Tree};
 use crate::diag::diag;
-use crate::{now, status, Msg};
+use crate::{now, status, update};
 use link::Link;
 
 pub use copy::{found, readers};
@@ -41,8 +39,6 @@ const QUIET: Duration = Duration::from_secs(8);
 // ssh's config can change while kairosd runs.
 const CONFIG_FOR: Duration = Duration::from_secs(600);
 const MAX_FOLDERS: usize = 64;
-// How often a window has to show a session before Kairos says the person uses ssh: a minute in all.
-const LOOKS: u32 = 20;
 
 /// What the ssh or mosh in a window here is connected to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,11 +84,10 @@ pub enum Answer {
     Shows(Shown),
 }
 
-/// remotes.json as it was when kairosd started, and what kairosd added since. `kairos remote` starts kairosd again after
-/// it changes the file.
+/// remotes.json as it was when kairosd started, and what kairosd added since. After any other change to the file kairosd
+/// starts again.
 struct Setup {
-    /// None until the first `kairos remote` command.
-    on: Option<bool>,
+    on: bool,
     machines: Mutex<Vec<&'static Machine>>,
 }
 
@@ -151,10 +146,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn setup() -> &'static Setup {
     static SETUP: OnceLock<Setup> = OnceLock::new();
     SETUP.get_or_init(|| {
-        let all = remote::load();
-        let on = all.as_ref().map(|a| a.on);
-        let machines = all.into_iter().flat_map(|a| a.machines).map(|r| Machine::new(r, now(), Login::default()));
-        Setup { on, machines: Mutex::new(machines.collect()) }
+        let all = remote::load().unwrap_or_default();
+        let machines = all.machines.into_iter().map(|r| Machine::new(r, now(), Login::default()));
+        Setup { on: all.on, machines: Mutex::new(machines.collect()) }
     })
 }
 
@@ -162,28 +156,34 @@ fn machines() -> Vec<&'static Machine> {
     lock(&setup().machines).clone()
 }
 
-struct Tell {
-    tx: Sender<Msg>,
-    status: status::Shared,
-}
+static STATUS: OnceLock<status::Shared> = OnceLock::new();
 
-static TELL: OnceLock<Tell> = OnceLock::new();
-
-/// /me tells people who use ssh about `kairos remote`, until they set it up.
-pub fn init(tx: Sender<Msg>, status: status::Shared) {
-    if setup().on.is_some() {
-        let _ = tx.send(Msg::Event(Event::new(now(), None, Kind::Ssh { set_up: true })));
+/// Takes up what the person chose in settings.
+pub fn follow(dir: &Path, on: bool) {
+    if setup().on == on {
+        return;
     }
-    let _ = TELL.set(Tell { tx, status });
+    if let Err(e) = remote::save(&remote::load().unwrap_or_default().turned(on)) {
+        return diag!("kairosd: could not turn servers {}: {e}", if on { "on" } else { "off" });
+    }
+    update::start_again(dir, if on { "servers were turned on" } else { "servers were turned off" });
 }
 
-fn uses_ssh() {
-    static SEEN: AtomicU32 = AtomicU32::new(0);
-    if SEEN.fetch_add(1, Ordering::Relaxed) + 1 == LOOKS {
-        if let Some(t) = TELL.get() {
-            let _ = t.tx.send(Msg::Event(Event::new(now(), None, Kind::Ssh { set_up: false })));
+/// Deletes the copies of machines that aren't in `all` any more, or are left alone.
+fn drop_copies(all: &Remotes, copies: &Path) {
+    let kept = |p: &Path| all.machines.iter().any(|r| !r.skip && r.mount.file_name() == p.file_name());
+    for copy in fs::read_dir(copies).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| !kept(p)) {
+        if let Err(e) = fs::remove_dir_all(&copy) {
+            diag!("kairosd: could not delete {}: {e}", copy.display());
         }
     }
+}
+
+pub fn init(status: status::Shared) {
+    if let Some(all) = remote::load() {
+        drop_copies(&all, &remote::copies());
+    }
+    let _ = STATUS.set(status);
 }
 
 impl Machine {
@@ -331,9 +331,7 @@ impl Session {
 
 /// What the process is connected to, when it's ssh or mosh-client. None while nothing is set up.
 pub fn session<P: Procs + ?Sized>(p: &P, pid: u32) -> Option<Session> {
-    let on = setup().on;
-    let watched = on == Some(true) || machines().iter().any(|m| !m.r.skip);
-    if on.is_some() && !watched {
+    if !setup().on && machines().iter().all(|m| m.r.skip) {
         return None;
     }
     let name = p.name(pid);
@@ -341,12 +339,6 @@ pub fn session<P: Procs + ?Sized>(p: &P, pid: u32) -> Option<Session> {
         return None;
     }
     let mut s = connected_to(&name, &p.cmdline(pid), || p.cwd(pid), || p.local_port(pid))?;
-    if !watched {
-        if s.works_there {
-            uses_ssh();
-        }
-        return None;
-    }
     s.agent = p.agent_socket(pid);
     Some(s)
 }
@@ -608,7 +600,7 @@ pub fn shown(s: &Session) -> Answer {
     });
     let a = &mut asked[i].1;
     a.looked = Instant::now();
-    let searched = s.works_there && setup().on == Some(true);
+    let searched = s.works_there && setup().on;
     if searched && matches!(a.got, Answer::Elsewhere) {
         search::start(s);
     }
@@ -674,6 +666,23 @@ mod tests {
         assert_eq!(classify_terminal_for_test(&s, ROOT).0, Class::AgentTerminal);
         let shell = Shown::parse(&oracle(), &lines("5\t4\tbash\t/usr/bin/bash\t/srv\tbash\n"));
         assert_eq!(classify_terminal_for_test(&shell, ROOT).0, Class::Other);
+    }
+
+    #[test]
+    fn copies_of_machines_no_longer_tracked_are_deleted() {
+        let copies = std::env::temp_dir().join(format!("kairos-copies-{}", std::process::id()));
+        let m = |name: &str, skip| Remote { name: name.into(), mount: copies.join(name), skip, ..Remote::default() };
+        for name in ["box", "work", "old"] {
+            fs::create_dir_all(copies.join(name).join(".claude")).unwrap();
+        }
+        let left = || ["box", "work", "old"].map(|n| copies.join(n).exists());
+        let all = Remotes { on: true, machines: vec![m("box", false), m("work", true)] };
+        drop_copies(&all, &copies);
+        assert_eq!(left(), [true, false, false]);
+        drop_copies(&all.turned(false), &copies);
+        assert_eq!(left(), [false; 3]);
+        drop_copies(&Remotes::default(), &copies.join("none"));
+        fs::remove_dir_all(copies).unwrap();
     }
 
     #[test]

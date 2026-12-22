@@ -195,6 +195,24 @@ api_key = {{ k }}</pre>
         </form>
       {% endif %}
     </div>
+    <div class="card px" id="servers">
+      <h3>Agents on a server (beta)</h3>
+      <p class="muted">Track agents you run on a Linux server. When you ssh or mosh into one from your terminal, Kairos signs in there too and copies the agents' logs to your device. You need an ssh key that works without a password.</p>
+      {% if remote_on %}
+        <p class="muted small">To leave a server alone, run <code>kairos remote remove HOST</code>.</p>
+        <form class="inline" method="post" action="/settings/servers">
+          <input type="hidden" name="csrf" value="{{ base.csrf }}">
+          <input type="hidden" name="on" value="0">
+          <button class="btn light px">Turn off</button>
+        </form>
+      {% else %}
+        <form class="inline" method="post" action="/settings/servers">
+          <input type="hidden" name="csrf" value="{{ base.csrf }}">
+          <input type="hidden" name="on" value="1">
+          <button class="btn px">Turn on</button>
+        </form>
+      {% endif %}
+    </div>
     {% if let Some(f) = frames %}
     <div class="card px" id="frames">
       <h3>Frames</h3>

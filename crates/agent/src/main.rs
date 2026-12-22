@@ -144,7 +144,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     let excluded = Arc::new(Excluded::new(dir.clone()));
     let (tx, rx) = mpsc::channel::<Msg>();
     blocked::init(tx.clone());
-    remote::init(tx.clone(), status.clone());
+    remote::init(status.clone());
     stop::init(tx.clone());
     #[cfg(unix)]
     {

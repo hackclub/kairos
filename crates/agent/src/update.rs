@@ -141,6 +141,14 @@ pub fn start(dir: &Path, exe: &Path, args: &[String]) -> std::io::Result<()> {
     quiet(&mut cmd).spawn().map(|_| ())
 }
 
+/// For a change kairosd only takes up when it starts.
+pub fn start_again(dir: &Path, why: &str) {
+    match (update::running_installed(), update::current_target()) {
+        (Some(install_dir), Some(target)) => restart(dir, &install_dir, target, why),
+        _ => diag!("kairosd: {why}, from the next start"),
+    }
+}
+
 fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     let names = update::binaries(target);
     if cfg!(windows) {

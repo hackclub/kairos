@@ -58,7 +58,6 @@ fn an_open_turn_runs_to_the_last_event_the_device_did_not_write_about_itself() {
     events.push(ev(500.0, None, Kind::Machine { vm: Some("none".into()), remote: None }));
     events.push(ev(600.0, None, Kind::Blocked { folder: Guarded::Documents, blocked: true }));
     events.push(ev(650.0, None, Kind::Exclusions { count: 2 }));
-    events.push(ev(655.0, None, Kind::Ssh { set_up: false }));
     assert_eq!(total_secs(&agent_runtime(&events)), 55.0);
 }
 

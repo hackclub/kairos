@@ -1,4 +1,4 @@
-//! With `kairos remote on`: while a window here works on a machine that isn't in remotes.json, Kairos signs in to it the
+//! When it's on in settings: while a window here works on a machine that isn't in remotes.json, Kairos signs in to it the
 //! way the person did and waits for the window to show an agent. Then the machine is added. One it can't sign in to or
 //! can't read is left alone.
 
@@ -11,7 +11,7 @@ use kairos_core::remote::{self, Remote};
 
 use super::copy::{Before, FOUND};
 use super::link::{self, Link};
-use super::{find, lock, machines, setup, Answer, Login, Machine, Session, Shown, ASKED, ELSEWHERE, FRESH, QUIET, TELL};
+use super::{find, lock, machines, setup, Answer, Login, Machine, Session, Shown, ASKED, ELSEWHERE, FRESH, QUIET, STATUS};
 use crate::classify::runs_copied_agent;
 use crate::diag::diag;
 use crate::{now, status, wsl};
@@ -77,8 +77,8 @@ pub fn start(s: &Session) {
 }
 
 fn left_alone(host: String, why: Option<String>) {
-    let Some(t) = TELL.get() else { return };
-    status::set(&t.status, |s| match why {
+    let Some(status) = STATUS.get() else { return };
+    status::set(status, |s| match why {
         Some(why) => _ = s.left_alone.insert(host, why),
         None => _ = s.left_alone.remove(&host),
     });

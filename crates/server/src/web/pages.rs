@@ -394,8 +394,6 @@ struct Me {
     tokens: Option<tokens::View>,
     labels: Option<labels::View>,
     devices: Vec<DeviceCard>,
-    /// The device whose person uses ssh and hasn't run `kairos remote`.
-    ssh: Option<String>,
     connected: Option<&'static str>,
 }
 
@@ -427,16 +425,14 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
         None
     };
     let label_view = if labels::on(&c, u.id).await? || labels::any(&c, u.id).await? { Some(labels::view(&c, u.id).await?) } else { None };
-    let rows = c
+    let devices = c
         .query(
             "SELECT id, name, os, client_version, event_count, backends->>'focus', backends->>'idle',
-                    extract(epoch FROM now() - last_seen_at)::float8, COALESCE(ssh_at > now() - interval '7 days', false)
+                    extract(epoch FROM now() - last_seen_at)::float8
              FROM devices WHERE user_id = $1 AND revoked_at IS NULL ORDER BY id",
             &[&u.id],
         )
-        .await?;
-    let ssh = rows.iter().find(|r| r.get(8)).map(|r| r.get(1));
-    let devices = rows
+        .await?
         .iter()
         .map(|r| {
             let age: Option<f64> = r.get(7);
@@ -468,7 +464,6 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
         tokens: token_view,
         labels: label_view,
         devices,
-        ssh,
         connected: match (q.connected.is_some(), q.hackatime.is_some()) {
             (true, true) => Some("This computer is connected, and Hackatime is set up on it too. Kairos runs in the background from now on, so you can close the terminal."),
             (true, false) => Some("This computer is connected. Kairos runs in the background from now on, so you can close the terminal."),

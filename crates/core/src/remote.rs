@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct Remotes {
-    /// `kairos remote on`: a machine is added once a window here that is signed in to it shows an agent.
+    /// On in settings: a machine is added once a window here that is signed in to it shows an agent.
     pub on: bool,
     pub machines: Vec<Remote>,
 }
@@ -39,7 +39,16 @@ pub struct Remote {
     pub skip: bool,
 }
 
-/// None until the first `kairos remote` command.
+impl Remotes {
+    /// Turned on or off in settings. Off, only the machines to leave alone are kept, for when it's on again.
+    pub fn turned(mut self, on: bool) -> Remotes {
+        self.on = on;
+        self.machines.retain(|r| on || r.skip);
+        self
+    }
+}
+
+/// None until it was on once, or the first `kairos remote` command.
 pub fn load() -> Option<Remotes> {
     load_from(&crate::paths::data_dir().join("remotes.json"))
 }
@@ -168,14 +177,18 @@ impl Look {
     }
 }
 
+pub fn copies() -> PathBuf {
+    crate::paths::data_dir().join("remotes")
+}
+
 /// Where the copy of the home of the machine called `name` is kept.
 pub fn mount(name: &str) -> PathBuf {
-    crate::paths::data_dir().join("remotes").join(name)
+    copies().join(name)
 }
 
 /// The copied home that `path` is in, if it's in one.
 pub fn home_of(path: &Path) -> Option<PathBuf> {
-    let all = crate::paths::data_dir().join("remotes");
+    let all = copies();
     match path.strip_prefix(&all).ok()?.components().next()? {
         Component::Normal(name) => Some(all.join(name)),
         _ => None,
@@ -236,6 +249,16 @@ mod tests {
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert!(args.ends_with(&["-p", "2222", "-oCompression=no", "--", "ada@box", "exec sh"]), "{args:?}");
         assert!(args.starts_with(&["-T"]));
+    }
+
+    #[test]
+    fn turned_off_only_the_machines_to_leave_alone_are_kept() {
+        let m = |name: &str, skip| Remote { name: name.into(), skip, ..Remote::default() };
+        let all = Remotes { on: true, machines: vec![m("box", false), m("work", true)] };
+        let off = all.clone().turned(false);
+        assert_eq!(off, Remotes { on: false, machines: vec![m("work", true)] });
+        assert_eq!(off.turned(true), Remotes { on: true, machines: vec![m("work", true)] });
+        assert_eq!(all.clone().turned(true), all);
     }
 
     #[test]
