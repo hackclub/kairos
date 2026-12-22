@@ -135,13 +135,16 @@ jobs:
         if: runner.os == 'macOS' && contains(env.VERSIONS, 'ssh')
         run: |
           mkdir -p /tmp/lima
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install -q lima mosh
+          # Homebrew has no builds for Intel Macs any more.
+          curl -fsSL https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz | sudo tar -xz -C /usr/local
+          curl -fsSL -o "$RUNNER_TEMP/mosh.pkg" https://github.com/mobile-shell/mosh/releases/download/mosh-1.4.0/mosh-1.4.0.pkg
+          sudo installer -pkg "$RUNNER_TEMP/mosh.pkg" -target /
           limactl start --tty=false --name box --vm-type vz --network vzNAT --mount /tmp/lima:w template://ubuntu-24.04
           limactl shell --workdir / box sudo sh -c 'apt-get update -q && apt-get install -y -q --no-install-recommends git mosh tmux screen'
       - name: every version (macOS)
         if: runner.os == 'macOS'
         run: |
-          if grep -q tmux "$VERSIONS"; then HOMEBREW_NO_AUTO_UPDATE=1 brew install -q tmux; fi
+          if grep -q ' tmux' "$VERSIONS"; then HOMEBREW_NO_AUTO_UPDATE=1 brew install -q tmux; fi
           swiftc -O ci/windows.swift -o "$RUNNER_TEMP/windows" || true
           printf '#!/bin/bash\nexport PATH=%q CI=true GITHUB_TOKEN=%q ONLY=%q CANDIDATE=%q VSCODE=%q VERSIONS=%q SHARD=%q SHARDS=%q RUNNER_TEMP=%q WINDOWS=%q\ncd %q\nci/all.sh %s --window\n' "$PATH" "$GITHUB_TOKEN" "$ONLY" "$CANDIDATE" "$VSCODE" "$VERSIONS" "$SHARD" "$SHARDS" "$RUNNER_TEMP" "$RUNNER_TEMP/windows" "$PWD" "${{ matrix.target }}" > "$RUNNER_TEMP/run.command"
           chmod +x "$RUNNER_TEMP/run.command"

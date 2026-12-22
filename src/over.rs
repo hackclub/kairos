@@ -71,6 +71,8 @@ impl Server {
         fs::write(server.files.join("sshd_config"), conf)?;
         // What many a login prints before anything else.
         fs::write(home.join(".bashrc"), "echo Welcome to box\n")?;
+        // Without this screen waits after Esc for more of a longer key.
+        fs::write(home.join(".screenrc"), "startup_message off\nmaptimeout 0\n")?;
         // An account with no password set can't sign in without PAM.
         let user = if distro.is_some() { "root".into() } else { output(Command::new("id").arg("-un"))? };
         server.root(&format!(
@@ -190,6 +192,8 @@ impl Drop for Server {
         if cfg!(unix) {
             let _ = Command::new("ssh").args(["-S", &self.shared(), "-O", "exit", "box"]).output();
         }
-        let _ = self.root(&format!("kill $(cat {}/pid)", self.there));
+        // CI keeps the run's folder and can't read root's files.
+        let _ = self.root(&format!("cd {} && kill $(cat pid); rm -f host; chmod a+r *", self.there));
+        let _ = fs::remove_file(self.dir.join("key"));
     }
 }
