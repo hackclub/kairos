@@ -612,7 +612,7 @@ async fn me_tells_who_uses_ssh_about_remote_until_they_set_it_up() {
     let token = b.pair("ada-laptop").await;
     let mut chain = Chain::default();
     let ts = chrono::Utc::now().timestamp() as f64 - 60.0;
-    let line = "kairos remote on</code> once on ada-laptop";
+    let line = "/settings#servers\">Turn it on";
     for (says, shown) in [(Kind::Idle {}, false), (Kind::Ssh { set_up: false }, true), (Kind::Idle {}, true), (Kind::Ssh { set_up: true }, false)] {
         let why = format!("{says:?}");
         chain.push(ts, None, says);
@@ -620,6 +620,11 @@ async fn me_tells_who_uses_ssh_about_remote_until_they_set_it_up() {
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         assert_eq!(b.get("/me").await.body.contains(line), shown, "{why}");
     }
+    app.exec("UPDATE devices SET ssh_at = now()").await;
+    app.exec("UPDATE users SET remote_on = TRUE").await;
+    assert!(!b.get("/me").await.body.contains(line), "it's on");
+    app.exec("UPDATE users SET remote_on = FALSE").await;
+    assert!(b.get("/me").await.body.contains(line));
     app.exec("UPDATE devices SET ssh_at = now() - interval '8 days'").await;
     assert!(!b.get("/me").await.body.contains(line), "they stopped using it");
     app.finish().await;

@@ -1,15 +1,14 @@
 //! `kairos remote`: the machines in remotes.json (see `kairos_core::remote`) and whether kairosd adds more by itself.
 
-use std::fs;
 use std::io::{BufRead, Write};
 use std::process::Stdio;
 
 use anyhow::{bail, Result};
-use kairos_core::remote::{endpoint, load, login, look, look_script, mount, save, Remote, Remotes};
+use kairos_core::remote::{endpoint, load, login, look, look_script, mount, save, Remote};
 
 use crate::install;
 
-const USAGE: &str = "usage: kairos remote on | off | add HOST... | remove HOST...";
+const USAGE: &str = "usage: kairos remote add HOST... | remove HOST...";
 // What it prints before this is the login's own.
 const START: &str = "kairos-start";
 
@@ -28,32 +27,10 @@ fn yes(question: &str) -> bool {
 
 pub fn command(args: &[String]) -> Result<()> {
     match args.split_first() {
-        Some((verb, [])) if verb == "on" => on(),
-        Some((verb, [])) if verb == "off" => off(),
         Some((verb, hosts)) if verb == "add" && !hosts.is_empty() => add(hosts),
         Some((verb, names)) if verb == "remove" && !names.is_empty() => remove(names),
         _ => bail!(USAGE),
     }
-}
-
-fn on() -> Result<()> {
-    let all = load().unwrap_or_default();
-    if !all.on {
-        save(&Remotes { on: true, ..all })?;
-        restart_daemon();
-    }
-    println!("On. When you ssh or mosh into a server, Kairos signs in there too, and tracks it if you run an agent there.");
-    println!("It uses your ssh key, so the key has to work without asking you anything.");
-    Ok(())
-}
-
-fn off() -> Result<()> {
-    let (skipped, gone): (Vec<_>, Vec<_>) = load().unwrap_or_default().machines.into_iter().partition(|r| r.skip);
-    save(&Remotes { on: false, machines: skipped })?;
-    restart_daemon();
-    delete_copies(&gone)?;
-    println!("Off. Kairos signs in to none of your servers, and its copies of their logs are deleted.");
-    Ok(())
 }
 
 /// Runs `script` on the machine and gives what it printed, or what ssh said about why it couldn't.
@@ -140,17 +117,11 @@ fn find(machines: &[Remote], host: &str) -> Option<usize> {
 
 fn remove(hosts: &[String]) -> Result<()> {
     let mut all = load().unwrap_or_default();
-    let mut gone = Vec::new();
     let mut changed = false;
     for host in hosts {
         match find(&all.machines, host) {
-            Some(i) if all.on => {
-                if !all.machines[i].skip {
-                    gone.push(all.machines[i].clone());
-                }
-                all.machines[i].skip = true;
-            }
-            Some(i) => gone.push(all.machines.remove(i)),
+            Some(i) if all.on => all.machines[i].skip = true,
+            Some(i) => _ = all.machines.remove(i),
             None if all.on && plain_host(host) => {
                 all.machines.push(Remote { name: host.clone(), ssh: vec![host.clone()], mount: mount(host), skip: true, ..Remote::default() });
             }
@@ -166,15 +137,8 @@ fn remove(hosts: &[String]) -> Result<()> {
         return Ok(());
     }
     save(&all)?;
-    // Until then it still writes to the copies.
+    // It deletes the copies as it starts.
     restart_daemon();
-    delete_copies(&gone)
-}
-
-fn delete_copies(of: &[Remote]) -> Result<()> {
-    for r in of.iter().filter(|r| r.mount.exists()) {
-        fs::remove_dir_all(&r.mount)?;
-    }
     Ok(())
 }
 

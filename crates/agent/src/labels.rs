@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::diag::diag;
 use crate::godot;
 use crate::http::{self, Fresh};
-use crate::now;
+use crate::{now, remote};
 
 const FIRST: Duration = Duration::from_secs(20);
 const EVERY: Duration = Duration::from_secs(5 * 60);
@@ -99,6 +99,8 @@ fn store(dir: &Path, on: bool) {
 struct Flags {
     labels: bool,
     godot_addon: bool,
+    /// None from a server that doesn't know the setting yet.
+    remote: Option<bool>,
 }
 
 fn answer(req: RequestBuilder) -> Result<Flags, Fail> {
@@ -108,21 +110,21 @@ fn answer(req: RequestBuilder) -> Result<Flags, Fail> {
             let v: Value = res.json().map_err(|e| Fail::Retry(format!("unreadable answer: {e}")))?;
             let labels = v["on"].as_bool().ok_or_else(|| Fail::Retry("the answer has no \"on\"".into()))?;
             let godot_addon = v["godot_addon_on"].as_bool().unwrap_or(true);
-            Ok(Flags { labels, godot_addon })
+            Ok(Flags { labels, godot_addon, remote: v["remote_on"].as_bool() })
         }
         StatusCode::UNAUTHORIZED => Err(Fail::Rejected),
         s => Err(Fail::Retry(format!("server answered {s}"))),
     }
 }
 
-/// Sends the flags of the prompts not sent yet, or just asks when there are none. The answer says whether labels and the Godot addon are on.
+/// Sends the flags of the prompts not sent yet, or just asks when there are none. The answer says what is on in settings.
 fn sync(dir: &Path, acct: &Account, client: &Client, now: f64) -> Result<Flags, Fail> {
     let url = format!("{}/api/v1/labels", acct.server.trim_end_matches('/'));
     let rows: Vec<Row> = read_rows(dir).into_iter().filter(|r| !r.sent).collect();
     if rows.is_empty() {
         return answer(client.get(&url).bearer_auth(&acct.token));
     }
-    let mut flags = Flags { labels: true, godot_addon: true };
+    let mut flags = Flags { labels: true, godot_addon: true, remote: None };
     for batch in rows.chunks(BATCH) {
         let out: Vec<Value> = batch
             .iter()
@@ -181,6 +183,9 @@ fn round(dir: &Path, acct: &Account, client: &mut Fresh, told: &mut Option<Strin
             set(dir, flags.labels);
             godot.set_enabled(flags.godot_addon);
             *told = None;
+            if let Some(on) = flags.remote {
+                remote::follow(dir, on);
+            }
         }
         Err(Fail::Retry(e) | Fail::Down(e)) => {
             if told.as_ref() != Some(&e) {
@@ -192,6 +197,7 @@ fn round(dir: &Path, acct: &Account, client: &mut Fresh, told: &mut Option<Strin
             diag!("kairosd: prompt labels stopped: the server rejected the token");
             // Nothing labeled from here on could ever be sent.
             set(dir, false);
+            remote::follow(dir, false);
             return false;
         }
     }
@@ -284,8 +290,8 @@ mod tests {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let client = Client::new();
         let on = acct(stub(true, bodies.clone()));
-        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(Flags { labels: true, godot_addon: true })));
-        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(Flags { labels: true, godot_addon: true })));
+        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(Flags { labels: true, godot_addon: true, remote: None })));
+        assert!(matches!(sync(&dir, &on, &client, 200.0), Ok(Flags { labels: true, godot_addon: true, remote: None })));
         let sent = bodies.lock().unwrap().clone();
         assert_eq!(sent.len(), 2);
         let first: Value = serde_json::from_str(&sent[0]).unwrap();
@@ -296,7 +302,7 @@ mod tests {
         assert!(read_rows(&dir).iter().all(|r| r.sent));
 
         let off = acct(stub(false, Arc::new(Mutex::new(Vec::new()))));
-        assert!(matches!(sync(&dir, &off, &client, 200.0), Ok(Flags { labels: false, godot_addon: true })));
+        assert!(matches!(sync(&dir, &off, &client, 200.0), Ok(Flags { labels: false, godot_addon: true, remote: None })));
         store(&dir, false);
         assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
     }
@@ -313,6 +319,18 @@ mod tests {
         godot.flush();
         assert!(!labels::on_file(&dir).exists() && !dir.join(ROWS_FILE).exists());
         assert!(kairos_core::godot::enabled(&dir), "rejected token does not force godot addon off");
+    }
+
+    #[test]
+    fn a_server_that_doesnt_know_a_setting_leaves_it_alone() {
+        let dir = tmp("remote");
+        let says = |reply: &str| {
+            let a = acct(stub_reply(200, reply.into(), Arc::new(Mutex::new(Vec::new()))));
+            sync(&dir, &a, &Client::new(), 200.0).ok().map(|f| f.remote)
+        };
+        assert_eq!(says("{\"on\":false}"), Some(None));
+        assert_eq!(says("{\"on\":false,\"remote_on\":true}"), Some(Some(true)));
+        assert_eq!(says("{\"on\":false,\"remote_on\":false}"), Some(Some(false)));
     }
 
     #[test]

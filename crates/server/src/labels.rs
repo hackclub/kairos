@@ -45,21 +45,26 @@ pub async fn godot_addon_on(c: &impl GenericClient, user_id: i64) -> Result<bool
     Ok(c.query_one("SELECT godot_addon_on FROM users WHERE id = $1", &[&user_id]).await?.get(0))
 }
 
-async fn flags(c: &impl GenericClient, user_id: i64) -> Result<(bool, bool)> {
-    let r = c.query_one("SELECT labels_on, godot_addon_on FROM users WHERE id = $1", &[&user_id]).await?;
-    Ok((r.get(0), r.get(1)))
+pub async fn remote_on(c: &impl GenericClient, user_id: i64) -> Result<bool> {
+    Ok(c.query_one("SELECT remote_on FROM users WHERE id = $1", &[&user_id]).await?.get(0))
+}
+
+/// What a device is told about the settings it follows, and whether prompt labels are on.
+async fn flags(c: &impl GenericClient, user_id: i64) -> Result<(Value, bool)> {
+    let r = c.query_one("SELECT labels_on, godot_addon_on, remote_on FROM users WHERE id = $1", &[&user_id]).await?;
+    let (labels, godot, remote): (bool, bool, bool) = (r.get(0), r.get(1), r.get(2));
+    Ok((json!({ "on": labels, "godot_addon_on": godot, "remote_on": remote }), labels))
 }
 
 pub async fn any(c: &impl GenericClient, user_id: i64) -> Result<bool> {
     Ok(c.query_opt("SELECT 1 FROM prompt_labels WHERE user_id = $1 LIMIT 1", &[&user_id]).await?.is_some())
 }
 
-/// Whether the person wants their devices to label prompts and add the Godot addon.
+/// What the person's devices follow from settings.
 pub async fn state(State(st): State<St>, h: HeaderMap) -> Res<Json<Value>> {
     let dev = device::auth(&st, &h).await?;
     let c = st.pool.get().await?;
-    let (labels_on, godot_on) = flags(&c, dev.user_id).await?;
-    Ok(Json(json!({ "on": labels_on, "godot_addon_on": godot_on })))
+    Ok(Json(flags(&c, dev.user_id).await?.0))
 }
 
 struct Row {
@@ -116,9 +121,9 @@ pub async fn upload(State(st): State<St>, Uploader(dev): Uploader, Json(up): Jso
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "at most 1000 labels per request"));
     }
     let c = st.pool.get().await?;
-    let (labels_on, godot_on) = flags(&c, dev.user_id).await?;
+    let (flags, labels_on) = flags(&c, dev.user_id).await?;
     if !labels_on {
-        return Ok(Json(json!({ "on": false, "godot_addon_on": godot_on })));
+        return Ok(Json(flags));
     }
     let rows = accepted(up.labels, now());
     let hash: Vec<&str> = rows.iter().map(|r| r.hash.as_str()).collect();
@@ -136,7 +141,7 @@ pub async fn upload(State(st): State<St>, Uploader(dev): Uploader, Json(up): Jso
         &[&dev.user_id, &dev.id, &hash, &ts, &harness, &project, &v, &go, &question],
     )
     .await?;
-    Ok(Json(json!({ "on": true, "godot_addon_on": godot_on })))
+    Ok(Json(flags))
 }
 
 pub struct Stat {

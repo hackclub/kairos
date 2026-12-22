@@ -1,4 +1,4 @@
-//! With `kairos remote on`: while a window here works on a machine that isn't in remotes.json, Kairos signs in to it the
+//! When it's on in settings: while a window here works on a machine that isn't in remotes.json, Kairos signs in to it the
 //! way the person did and waits for the window to show an agent. Then the machine is added. One it can't sign in to or
 //! can't read is left alone.
 

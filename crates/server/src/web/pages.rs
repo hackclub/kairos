@@ -395,7 +395,7 @@ struct Me {
     labels: Option<labels::View>,
     devices: Vec<DeviceCard>,
     /// The device whose person uses ssh and hasn't run `kairos remote`.
-    ssh: Option<String>,
+    ssh: bool,
     connected: Option<&'static str>,
 }
 
@@ -435,7 +435,7 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
             &[&u.id],
         )
         .await?;
-    let ssh = rows.iter().find(|r| r.get(8)).map(|r| r.get(1));
+    let ssh = rows.iter().any(|r| r.get(8)) && !labels::remote_on(&c, u.id).await?;
     let devices = rows
         .iter()
         .map(|r| {
