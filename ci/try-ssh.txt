@@ -1,7 +1,0 @@
-codex latest ssh
-codex latest mosh
-codex latest ssh
-codex latest mosh
-codex latest ssh
-codex latest mosh
-codex latest wsl-ssh
