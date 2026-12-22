@@ -1349,6 +1349,10 @@ fn run() -> Result<bool> {
             }
         }
     }
+    // Codex takes a while to start there, and loses a prompt sent before it has.
+    if args.scenario == "wsl-ssh" {
+        sleep(Duration::from_secs(45));
+    }
     let mut reopen = || {
         if launch.archive && !vm {
             match &wsl {
