@@ -32,6 +32,7 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[
     (25, "frame_share", include_str!("../migrations/0025_frame_share.sql")),
     (26, "recount_later", include_str!("../migrations/0026_recount_later.sql")),
     (27, "godot_addon", include_str!("../migrations/0027_godot_addon.sql")),
+    (28, "ssh", include_str!("../migrations/0028_ssh.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x6b61_6972_6f73;
 

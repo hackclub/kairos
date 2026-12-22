@@ -603,3 +603,24 @@ async fn signing_in_twice_before_any_upload_leaves_one_device_connected() {
     let _ = std::fs::remove_dir_all(&dir);
     app.finish().await;
 }
+
+#[tokio::test]
+async fn me_tells_who_uses_ssh_about_remote_until_they_set_it_up() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let token = b.pair("ada-laptop").await;
+    let mut chain = Chain::default();
+    let ts = chrono::Utc::now().timestamp() as f64 - 60.0;
+    let line = "kairos remote on</code> once on ada-laptop";
+    for (says, shown) in [(Kind::Idle {}, false), (Kind::Ssh { set_up: false }, true), (Kind::Idle {}, true), (Kind::Ssh { set_up: true }, false)] {
+        let why = format!("{says:?}");
+        chain.push(ts, None, says);
+        let r = upload(&app, &token, chain.take()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(b.get("/me").await.body.contains(line), shown, "{why}");
+    }
+    app.exec("UPDATE devices SET ssh_at = now() - interval '8 days'").await;
+    assert!(!b.get("/me").await.body.contains(line), "they stopped using it");
+    app.finish().await;
+}

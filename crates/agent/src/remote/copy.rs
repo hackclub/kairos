@@ -7,11 +7,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kairos_core::project::MARKERS;
-use kairos_core::remote::Remote;
+use kairos_core::remote::{Remote, KILO, OPENCODE};
 use kairos_core::sources::wsl::{Gate, Wsl};
 use kairos_core::sources::{antigravity, claude, codex, opencode, Source};
 
@@ -37,8 +38,6 @@ const WAL_BLOCK: u64 = 64 << 10;
 // A database nobody used lately isn't fetched until it's used.
 const DB_USED: f64 = 2.0 * 86400.0;
 
-const OPENCODE: &str = ".local/share/opencode/opencode.db";
-const KILO: &str = ".local/share/kilo/kilo.db";
 const HISTORIES: [&str; 2] = [".claude/history.jsonl", ".gemini/antigravity-cli/history.jsonl"];
 
 // Runs on the machine after `N=` (what find needs to skip files the last pass saw) and `FIND=` (whether to look for repos
@@ -460,8 +459,7 @@ impl Copy {
         // Before the logs, which are filed under the projects these name.
         self.fetch_small(link, small)?;
         self.fetch_logs(link, logs)?;
-        fs::write(self.root.join(SINCE), (now as u64).to_string())?;
-        self.since = Some(now as u64);
+        self.copied_at(now)?;
 
         let mut more = false;
         for db in &mut self.dbs {
@@ -491,15 +489,7 @@ impl Copy {
 
     fn fetch_logs(&mut self, link: &mut Link, logs: Vec<(&str, u64)>) -> io::Result<()> {
         if self.since.is_none() {
-            for (rel, size) in logs {
-                self.skipped.insert(rel.to_string(), size);
-                // Antigravity's prompts are looked up in its history once there is one.
-                if let Some(p) = inside(&self.root, rel).filter(|_| HISTORIES.contains(&rel)) {
-                    fs::create_dir_all(p.parent().ok_or_else(bad)?)?;
-                    File::create(p)?;
-                }
-            }
-            return self.save_skipped();
+            return self.skip(logs);
         }
         let (mut ranges, mut paths) = (Vec::new(), Vec::new());
         for (rel, size_there) in logs {
@@ -527,6 +517,25 @@ impl Copy {
             }
             io::copy(bytes, &mut File::options().create(true).append(true).open(&paths[i])?).map(|_| ())
         })?;
+        Ok(())
+    }
+
+    /// What the logs hold when the machine is added was written before this device counted it.
+    fn skip(&mut self, logs: Vec<(&str, u64)>) -> io::Result<()> {
+        for (rel, size) in logs {
+            self.skipped.insert(rel.to_string(), size);
+            // Antigravity's prompts are looked up in its history once there is one.
+            if let Some(p) = inside(&self.root, rel).filter(|_| HISTORIES.contains(&rel)) {
+                fs::create_dir_all(p.parent().ok_or_else(bad)?)?;
+                File::create(p)?;
+            }
+        }
+        self.save_skipped()
+    }
+
+    fn copied_at(&mut self, now: f64) -> io::Result<()> {
+        fs::write(self.root.join(SINCE), (now as u64).to_string())?;
+        self.since = Some(now as u64);
         Ok(())
     }
 
@@ -559,6 +568,36 @@ impl Copy {
 const SINCE: &str = ".kairos-copied";
 const SKIPPED: &str = ".kairos-skipped";
 
+/// The logs on a machine that may be added later, as they were when it was first signed in to.
+pub struct Before {
+    now: f64,
+    logs: Vec<(String, u64)>,
+}
+
+impl Before {
+    pub fn read(link: &mut Link) -> io::Result<Before> {
+        let script = format!("N= FIND= DBS= MARKERS={LIST}KAIROS_FOLDERS\n");
+        let mut list = link.run(script.as_bytes(), QUIET, lines)?;
+        let now = clock_of(&mut list)?;
+        let logs = list.iter().filter_map(|l| {
+            let (size, rel) = l.strip_prefix("L\t")?.split_once('\t')?;
+            Some((rel.to_string(), size.parse().ok()?))
+        });
+        Ok(Before { now, logs: logs.collect() })
+    }
+
+    /// Starts the machine's copy, which then gets what was written since.
+    pub fn begin(&self, r: &Remote) -> io::Result<()> {
+        if r.mount.exists() {
+            fs::remove_dir_all(&r.mount)?;
+        }
+        fs::create_dir_all(&r.mount)?;
+        let mut copy = Copy::new(r);
+        copy.skip(self.logs.iter().map(|(rel, size)| (rel.as_str(), *size)).collect())?;
+        copy.copied_at(self.now)
+    }
+}
+
 fn keep(m: &Machine, mut copy: Copy) {
     let mut login = Login::default();
     let mut last: Option<Instant> = None;
@@ -587,33 +626,56 @@ fn keep(m: &Machine, mut copy: Copy) {
     }
 }
 
+fn read(m: &Machine, copy: &Copy) -> Vec<Box<dyn Source>> {
+    let mut out: Vec<Box<dyn Source>> = Vec::new();
+    let _ = fs::create_dir_all(&m.r.mount);
+    let at = |rel: &str| m.r.mount.join(rel);
+    let mut add = |gate: Option<&Gate>, inner: Box<dyn Source>| {
+        let mut s = Wsl::remote(&m.r, m.ahead.clone(), gate.cloned(), inner);
+        // A database that comes later has what was written since then in it.
+        if gate.is_some() {
+            s.start_at(m.from);
+        }
+        out.push(Box::new(s));
+    };
+    add(None, Box::new(claude::Claude::on_remote(vec![at(".claude/projects")], m.r.clone())));
+    add(None, Box::new(codex::Codex::without_t3(vec![at(".codex/sessions")])));
+    let agy = ["antigravity", "antigravity-cli", "antigravity-ide"].iter().map(|d| at(".gemini").join(d)).collect();
+    add(None, Box::new(antigravity::Antigravity::new(agy)));
+    add(Some(&copy.dbs[0].gate), Box::new(opencode::OpenCode::new(at(OPENCODE))));
+    add(Some(&copy.dbs[1].gate), Box::new(opencode::OpenCode::named("kilo_cli", "kilo", at(KILO))));
+    out
+}
+
+fn start(m: &'static Machine, copy: Copy) {
+    if let Err(e) = thread::Builder::new().name(format!("copy-{}", m.r.name)).spawn(move || keep(m, copy)) {
+        crate::diag::diag!("kairosd: remote {}: {e}", m.r.name);
+    }
+}
+
 /// Reads each machine's agent logs from its copy, which a thread keeps up to date.
 pub fn readers() -> Vec<Box<dyn Source>> {
-    let mut out: Vec<Box<dyn Source>> = Vec::new();
-    for m in machines() {
+    machines().into_iter().filter(|m| !m.r.skip).flat_map(|m| {
         let copy = Copy::new(&m.r);
-        let _ = fs::create_dir_all(&m.r.mount);
-        let at = |rel: &str| m.r.mount.join(rel);
-        let mut add = |gate: Option<&Gate>, inner: Box<dyn Source>| {
-            let mut s = Wsl::remote(&m.r, m.ahead.clone(), gate.cloned(), inner);
-            // A database that comes later has what was written since now in it.
-            if gate.is_some() {
-                s.start_at(crate::now());
-            }
-            out.push(Box::new(s));
-        };
-        add(None, Box::new(claude::Claude::on_remote(vec![at(".claude/projects")], m.r.clone())));
-        add(None, Box::new(codex::Codex::without_t3(vec![at(".codex/sessions")])));
-        let agy = ["antigravity", "antigravity-cli", "antigravity-ide"].iter().map(|d| at(".gemini").join(d)).collect();
-        add(None, Box::new(antigravity::Antigravity::new(agy)));
-        add(Some(&copy.dbs[0].gate), Box::new(opencode::OpenCode::new(at(OPENCODE))));
-        add(Some(&copy.dbs[1].gate), Box::new(opencode::OpenCode::named("kilo_cli", "kilo", at(KILO))));
-        let name = format!("copy-{}", m.r.name);
-        if let Err(e) = thread::Builder::new().name(name).spawn(move || keep(m, copy)) {
-            crate::diag::diag!("kairosd: remote {}: {e}", m.r.name);
-        }
-    }
-    out
+        let sources = read(m, &copy);
+        start(m, copy);
+        sources
+    }).collect()
+}
+
+/// Machines added since kairosd started that nothing reads yet.
+pub(super) static FOUND: Mutex<Vec<&'static Machine>> = Mutex::new(Vec::new());
+
+/// `readers` for the ones in `FOUND`.
+pub fn found() -> Vec<Box<dyn Source>> {
+    std::mem::take(&mut *lock(&FOUND)).into_iter().flat_map(|m| {
+        let copy = Copy::new(&m.r);
+        let mut sources = read(m, &copy);
+        // A reader takes what its first poll finds for old, so that comes before the copy gets anything.
+        sources.iter_mut().for_each(|s| drop(s.poll()));
+        start(m, copy);
+        sources
+    }).collect()
 }
 
 #[cfg(test)]
@@ -666,7 +728,7 @@ mod tests {
                 fs::create_dir_all(&home).unwrap();
                 fs::create_dir_all(base.join("bin")).unwrap();
                 let home = home.canonicalize().unwrap();
-                let r = Remote { name: "box".into(), ssh: "box".into(), home: home.display().to_string(), mount: base.join("copy") };
+                let r = Remote { home: home.display().to_string(), mount: base.join("copy"), ..Remote::default() };
                 Pair { copy: Copy::new(&r), home, base }
             }
 
@@ -744,13 +806,32 @@ mod tests {
             assert_eq!(p.got(".claude/history.jsonl").as_deref(), Some("typed\n"));
 
             // kairosd started again.
-            p.copy = Copy::new(&Remote { name: "box".into(), ssh: "box".into(), home: String::new(), mount: p.copy.root.clone() });
+            p.copy = Copy::new(&Remote { mount: p.copy.root.clone(), ..Remote::default() });
             p.put(LOG, "old\nnew\nnewer\n");
             p.pass();
             assert_eq!(p.got(LOG).as_deref(), Some("new\nnewer\n"));
             p.put(LOG, "anew\n");
             p.pass();
             assert_eq!(p.got(LOG).as_deref(), Some("anew\n"), "written over, it comes whole");
+        }
+
+        #[test]
+        fn a_machine_added_later_gives_what_was_written_since_it_was_signed_in_to() {
+            let mut p = Pair::new("later");
+            p.put(LOG, "old\n");
+            p.put(HISTORIES[1], "old\n");
+            let before = Before::read(&mut p.link()).unwrap();
+            assert!(!p.copy.root.exists(), "nothing is kept here yet");
+            p.put(LOG, "old\nfirst prompt\n");
+            p.put(".codex/sessions/2026/new.jsonl", "typed\n");
+            let r = Remote { mount: p.copy.root.clone(), ..Remote::default() };
+            p.put("../copy/.claude/projects/p/s.jsonl", "of a server removed before");
+            before.begin(&r).unwrap();
+            assert_eq!(p.got(HISTORIES[1]).as_deref(), Some(""));
+            p.copy = Copy::new(&r);
+            p.pass();
+            assert_eq!(p.got(LOG).as_deref(), Some("first prompt\n"));
+            assert_eq!(p.got(".codex/sessions/2026/new.jsonl").as_deref(), Some("typed\n"));
         }
 
         #[test]
@@ -871,7 +952,7 @@ mod tests {
         #[test]
         fn a_database_and_its_log_always_fit_together() {
             let mut p = Pair::new("sqlite");
-            let r = Remote { name: "box".into(), ssh: "box".into(), home: p.home.display().to_string(), mount: p.copy.root.clone() };
+            let r = Remote { home: p.home.display().to_string(), mount: p.copy.root.clone(), ..Remote::default() };
             fs::create_dir_all(&r.mount).unwrap();
             let mut reader = Wsl::remote(&r, Arc::new(AtomicI64::new(0)), Some(p.copy.dbs[0].gate.clone()), Box::new(Rows(p.copy.root.join(OPENCODE))));
             let mut rows = || reader.poll().first().map(|f| f.ts as i64);

@@ -344,7 +344,7 @@ mod tests {
             ]
         };
         let mount = std::env::temp_dir().join(format!("kairos-remote-mount-{}", std::process::id()));
-        let r = Remote { name: "box".into(), ssh: "box".into(), home: "/home/ada".into(), mount: mount.clone() };
+        let r = Remote { name: "box".into(), home: "/home/ada".into(), mount: mount.clone(), ..Remote::default() };
         fs::create_dir_all(&mount).unwrap();
         let gate = Gate::new(&mount.join("x.db"));
         let mut w = Wsl::remote(&r, Arc::new(AtomicI64::new(100_000)), Some(gate.clone()), Box::new(One(found())));

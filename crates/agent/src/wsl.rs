@@ -150,6 +150,14 @@ fn homes(distro: &str) -> Vec<String> {
     homes
 }
 
+/// The Linux home `home` as Windows reaches it in each distro, when it's one whose logs are read here.
+pub fn homes_at(home: &str) -> Vec<PathBuf> {
+    if home != "/root" && !home.starts_with("/home/") {
+        return Vec::new();
+    }
+    installed().all.iter().filter_map(|(_, distro)| windows_path(&distro_root(distro), home)).collect()
+}
+
 /// Whether `host`, as a prompt shows it (up to the first dot), is the distro itself and not a machine reached over ssh.
 pub fn own_host(root: &Path, host: &str) -> bool {
     let name = fs::read_to_string(root.join("etc").join("hostname")).ok().or_else(|| std::env::var("COMPUTERNAME").ok());

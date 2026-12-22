@@ -33,6 +33,8 @@ pub struct Status {
     pub upload_failing_since: Option<f64>,
     /// What each harness reader went through since kairosd started.
     pub readers: BTreeMap<&'static str, Health>,
+    /// Servers `kairos remote on` leaves alone, and why.
+    pub left_alone: BTreeMap<String, String>,
     pub token_rejected: bool,
     pub update: Option<String>,
     pub signin: Signin,

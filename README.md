@@ -56,7 +56,7 @@ Running a Hack Club program (e.g a YSWS) or building an app that reads coding ti
 
 ## Privacy
 
-Kairos is built by privacy nerds, so we care a lot about keeping your stuff on your machine. The only things sent to the server are the bare minimum to add up your hours: timestamps, counts, project names, in-project file paths, and the names of supported AI apps you use, + country/ISP on uploads and optional token/model counts if you enable token stats. Your code, prompts, AI replies, window titles, URLs, and keystrokes never leave your computer, and Kairos never takes screenshots. If you haven't had a coding app open for a few minutes, it stops checking whether you're at your computer until you open one again.
+Kairos is built by privacy nerds, so we care a lot about keeping your stuff on your machine. The only things sent to the server are the bare minimum to add up your hours: timestamps, counts, project names, in-project file paths, the names of supported AI apps you use, and whether you use ssh, + country/ISP on uploads and optional token/model counts if you enable token stats. Your code, prompts, AI replies, window titles, URLs, and keystrokes never leave your computer, and Kairos never takes screenshots. If you haven't had a coding app open for a few minutes, it stops checking whether you're at your computer until you open one again.
 
 - `kairos exclude <folder>` ignores a folder completely.
 - `kairos pause [30m|1h|2h|tomorrow]` / `kairos resume` pauses and resumes tracking anytime.
@@ -64,13 +64,16 @@ Kairos is built by privacy nerds, so we care a lot about keeping your stuff on y
 
 ## Agents on a server
 
-Run Claude Code, Codex, Antigravity, OpenCode or Kilo on a Linux server over `ssh` or `mosh`? Add the server once, from the device you sit at:
+Run Claude Code, Codex, Antigravity, OpenCode or Kilo on a Linux server over `ssh` or `mosh`? Run this once, on the device you sit at:
 
 ```sh
-kairos remote add HOST
+kairos remote on
 ```
 
-You need an ssh key that signs in without asking for a password. Kairos copies the agents' logs over ssh to your device, and what's sent to Kairos stays the same as for agents you run locally. `kairos remote remove HOST` undoes it and deletes the copy.
+From then on, when you ssh into a server, Kairos signs in there too, and tracks it if you run an agent there. You need an ssh key that signs in without asking for a password. Kairos copies the agents' logs over ssh to your device, and what's sent to Kairos stays the same as for agents you run locally.
+
+- `kairos remote remove HOST` leaves a server alone.
+- `kairos remote off` turns it off and deletes the copies.
 
 ## Self-hosting
 

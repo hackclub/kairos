@@ -297,6 +297,9 @@ impl Logs {
                 wsl.refresh(&saved);
                 slow::note("source_refresh", "wsl", started);
             }
+            if wsl.is_none() {
+                srcs.extend(crate::remote::found());
+            }
             self.poll(&mut srcs, wsl.as_mut(), &mut projects, &mut saved_at);
             if wsl.is_none() {
                 if health_at.elapsed() >= HEALTH_EVERY {

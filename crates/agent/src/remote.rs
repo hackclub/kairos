@@ -2,26 +2,30 @@
 //! (see `kairos_core::remote`). Its local process tree ends at ssh or mosh-client, so while it is in front the machine is
 //! asked, over a login of Kairos's own and away from the focus thread, which programs the session runs: the login's own,
 //! or the tmux pane its tmux client shows. The answer is classed like a local terminal's processes, with folders in the
-//! copy of the home kept here (see `copy`).
+//! copy of the home kept here (see `copy`). With `kairos remote on` kairosd adds machines to remotes.json (see `search`).
 
 mod copy;
 mod link;
+mod search;
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kairos_core::event::{Event, Kind};
 use kairos_core::remote::{self, Endpoint, Remote};
 
 use crate::classify::{normalize, Procs, Tree};
 use crate::diag::diag;
+use crate::{now, status, Msg};
 use link::Link;
 
-pub use copy::readers;
+pub use copy::{found, readers};
 
 /// The window the session's processes hang under.
 pub const ROOT: u32 = 0;
@@ -37,13 +41,17 @@ const QUIET: Duration = Duration::from_secs(8);
 // ssh's config can change while kairosd runs.
 const CONFIG_FOR: Duration = Duration::from_secs(600);
 const MAX_FOLDERS: usize = 64;
+// How often a window has to show a session before Kairos says the person uses ssh: a minute in all.
+const LOOKS: u32 = 20;
 
 /// What the ssh or mosh in a window here is connected to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
-    /// ssh's arguments, which say where it goes.
+    /// The ssh arguments that say where it goes, the host last.
     dest: Vec<String>,
     select: Select,
+    /// The person is in a shell or a program there. Otherwise it's `git push`, a tunnel or some other command.
+    works_there: bool,
     /// The ssh-agent it was started with.
     agent: Option<String>,
 }
@@ -80,9 +88,18 @@ pub enum Answer {
     Shows(Shown),
 }
 
-/// A machine in remotes.json. `kairos remote` starts kairosd again after it changes the file.
+/// remotes.json as it was when kairosd started, and what kairosd added since. `kairos remote` starts kairosd again after
+/// it changes the file.
+struct Setup {
+    /// None until the first `kairos remote` command.
+    on: Option<bool>,
+    machines: Mutex<Vec<&'static Machine>>,
+}
+
 struct Machine {
     r: Remote,
+    /// When it was added, or kairosd started.
+    from: f64,
     used: Mutex<Used>,
     tries: Mutex<Tries>,
     look: Mutex<Login>,
@@ -120,17 +137,50 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn machines() -> &'static [Machine] {
-    static MACHINES: OnceLock<Vec<Machine>> = OnceLock::new();
-    MACHINES.get_or_init(|| {
-        remote::load()
-            .into_iter()
-            .map(|r| Machine { r, used: Mutex::default(), tries: Mutex::default(), look: Mutex::default(), ahead: Arc::default() })
-            .collect()
+fn setup() -> &'static Setup {
+    static SETUP: OnceLock<Setup> = OnceLock::new();
+    SETUP.get_or_init(|| {
+        let all = remote::load();
+        let on = all.as_ref().map(|a| a.on);
+        let machines = all.into_iter().flat_map(|a| a.machines).map(|r| Machine::new(r, now(), Login::default()));
+        Setup { on, machines: Mutex::new(machines.collect()) }
     })
 }
 
+fn machines() -> Vec<&'static Machine> {
+    lock(&setup().machines).clone()
+}
+
+struct Tell {
+    tx: Sender<Msg>,
+    status: status::Shared,
+}
+
+static TELL: OnceLock<Tell> = OnceLock::new();
+
+/// /me tells people who use ssh about `kairos remote`, until they set it up.
+pub fn init(tx: Sender<Msg>, status: status::Shared) {
+    if setup().on.is_some() {
+        let _ = tx.send(Msg::Event(Event::new(now(), None, Kind::Ssh { set_up: true })));
+    }
+    let _ = TELL.set(Tell { tx, status });
+}
+
+fn uses_ssh() {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if SEEN.fetch_add(1, Ordering::Relaxed) + 1 == LOOKS {
+        if let Some(t) = TELL.get() {
+            let _ = t.tx.send(Msg::Event(Event::new(now(), None, Kind::Ssh { set_up: false })));
+        }
+    }
+}
+
 impl Machine {
+    fn new(r: Remote, from: f64, look: Login) -> &'static Machine {
+        let m = Machine { r, from, used: Mutex::default(), tries: Mutex::default(), look: Mutex::new(look), ahead: Arc::default() };
+        Box::leak(Box::new(m))
+    }
+
     /// A new login, unless the last one failed too recently. Both threads that use the machine wait for one try.
     fn open(&self) -> Option<Link> {
         let agent = lock(&self.used).agent.clone();
@@ -188,7 +238,7 @@ impl Machine {
     fn clock(&self, theirs: f64, asked: Instant) {
         let took = asked.elapsed();
         if took < Duration::from_secs(1) {
-            let ahead = theirs - (crate::now() - took.as_secs_f64() / 2.0);
+            let ahead = theirs - (now() - took.as_secs_f64() / 2.0);
             self.ahead.store(if ahead.abs() < 2.0 { 0 } else { (ahead * 1000.0) as i64 }, Ordering::Relaxed);
         }
     }
@@ -199,10 +249,9 @@ impl Machine {
             let mut u = lock(&self.used);
             (u.at, u.agent) = (Some(Instant::now()), s.agent.clone());
         }
-        let script = format!("set -- {}\n{PROBE}", s.select.arg());
         let lines = self.with(&mut lock(&self.look), |l| {
             let asked = Instant::now();
-            let mut lines = l.run(script.as_bytes(), QUIET, link::lines)?;
+            let mut lines = l.run(s.probe().as_bytes(), QUIET, link::lines)?;
             self.clock(clock_of(&mut lines)?, asked);
             Ok(lines)
         })?;
@@ -221,30 +270,90 @@ fn clock_of(lines: &mut Vec<String>) -> io::Result<f64> {
     first.and_then(|l| l.strip_prefix("T\t")?.parse().ok()).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-/// What the process is connected to, when it's ssh or mosh-client. None when no machine was added.
+impl Session {
+    fn probe(&self) -> String {
+        format!("set -- {}\n{PROBE}", self.select.arg())
+    }
+}
+
+/// What the process is connected to, when it's ssh or mosh-client. None while nothing is set up.
 pub fn session<P: Procs + ?Sized>(p: &P, pid: u32) -> Option<Session> {
-    if machines().is_empty() {
+    let on = setup().on;
+    let watched = on == Some(true) || machines().iter().any(|m| !m.r.skip);
+    if on.is_some() && !watched {
         return None;
     }
     let name = p.name(pid);
     if name != "ssh" && name != "mosh-client" {
         return None;
     }
-    let (dest, select) = connected_to(&name, &p.cmdline(pid), || p.local_port(pid))?;
-    Some(Session { dest, select, agent: p.agent_socket(pid) })
+    let mut s = connected_to(&name, &p.cmdline(pid), || p.cwd(pid), || p.local_port(pid))?;
+    if !watched {
+        if s.works_there {
+            uses_ssh();
+        }
+        return None;
+    }
+    s.agent = p.agent_socket(pid);
+    Some(s)
 }
 
-fn connected_to(name: &str, args: &[String], port: impl FnOnce() -> Option<u16>) -> Option<(Vec<String>, Select)> {
+fn connected_to(name: &str, args: &[String], cwd: impl Fn() -> Option<PathBuf>, port: impl FnOnce() -> Option<u16>) -> Option<Session> {
     match name {
-        // -W only passes a connection on, for a ProxyJump.
-        "ssh" if !args.iter().any(|a| a.starts_with("-W")) => Some((args.get(1..)?.to_vec(), port().map_or(Select::Typed, Select::Tcp))),
+        "ssh" => {
+            let (dest, works_there) = ssh_dest(args.get(1..)?, cwd)?;
+            Some(Session { dest, select: port().map_or(Select::Typed, Select::Tcp), works_there, agent: None })
+        }
         // mosh starts mosh-client as `mosh-client "-# <mosh's arguments> |" IP PORT`.
         "mosh-client" => match args {
-            [_, hash, _, udp] => Some((mosh_host(hash)?, Select::Udp(udp.parse().ok()?))),
+            [_, hash, _, udp] => Some(Session { dest: mosh_host(hash)?, select: Select::Udp(udp.parse().ok()?), works_there: true, agent: None }),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// Which of ssh's arguments say where it goes and how to sign in there, the host last, and whether the person works in
+/// it. None for one that only passes a connection on (-W, for a ProxyJump).
+fn ssh_dest(args: &[String], cwd: impl Fn() -> Option<PathBuf>) -> Option<(Vec<String>, bool)> {
+    const TAKE_VALUE: &str = "BDEFIJLOPQRSWbceilmopw";
+    const KEEP: &str = "BFIJPbcilmop46Kk";
+    let (mut dest, mut host, mut command, mut tty, mut none) = (Vec::new(), None, false, false, false);
+    let mut args = args.iter();
+    'args: while let Some(a) = args.next() {
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            if host.is_some() {
+                command = true;
+                break;
+            }
+            host = Some(a.clone());
+            continue;
+        };
+        for (i, c) in flags.char_indices() {
+            if TAKE_VALUE.contains(c) {
+                let rest = &flags[i + c.len_utf8()..];
+                let value = if rest.is_empty() { args.next()?.as_str() } else { rest };
+                if c == 'W' {
+                    return None;
+                }
+                if KEEP.contains(c) {
+                    // Kairos's own login runs in another folder.
+                    let file = matches!(c, 'F' | 'i') && !value.starts_with('~') && Path::new(value).is_relative() && value != "none";
+                    let value = if file { cwd().map(|d| d.join(value).to_string_lossy().into_owned()) } else { None }.unwrap_or(value.into());
+                    dest.extend([format!("-{c}"), value]);
+                }
+                continue 'args;
+            }
+            match c {
+                't' => tty = true,
+                'T' | 'N' | 'f' | 's' | 'G' | 'V' => none = true,
+                _ if KEEP.contains(c) => dest.push(format!("-{c}")),
+                _ => {}
+            }
+        }
+    }
+    dest.push(host?);
+    Some((dest, !none && (tty || !command)))
 }
 
 /// The host mosh was given, from the arguments it passes mosh-client.
@@ -285,12 +394,13 @@ fn endpoint(args: &[String]) -> Option<Endpoint> {
 /// The machine ssh goes to with `dest`. ssh's config says where a host name goes, so both are asked for theirs.
 fn find(dest: &[String]) -> Option<&'static Machine> {
     let to = endpoint(dest)?;
-    machines().iter().find(|m| endpoint(std::slice::from_ref(&m.r.ssh)).as_ref() == Some(&to))
+    machines().into_iter().find(|m| endpoint(&m.r.ssh).as_ref() == Some(&to))
 }
 
 /// Whether it's known without asking ssh that `dest` is no machine here, like every `git push` after the first.
 fn elsewhere(dest: &[String]) -> bool {
-    known(dest).is_some_and(|to| machines().iter().all(|m| known(std::slice::from_ref(&m.r.ssh)).is_some_and(|e| e != to)))
+    let all = machines();
+    all.is_empty() || known(dest).is_some_and(|to| all.iter().all(|m| m.r.skip || known(&m.r.ssh).is_some_and(|e| e != to)))
 }
 
 // Runs on the machine with $1: tcp:PORT, udp:PORT or typed. Finds the login: a process that an sshd or mosh-server (which
@@ -439,12 +549,16 @@ pub fn shown(s: &Session) -> Answer {
     });
     let a = &mut asked[i].1;
     a.looked = Instant::now();
+    if s.works_there && setup().on == Some(true) && matches!(a.got, Answer::Elsewhere) {
+        search::start(s);
+    }
     let wait = if matches!(a.got, Answer::Elsewhere) { ELSEWHERE } else { FRESH };
     if !a.asking && a.at.is_none_or(|t| t.elapsed() >= wait) {
         a.asking = true;
         let s = s.clone();
         thread::spawn(move || {
-            let got = find(&s.dest).map_or(Answer::Elsewhere, |m| m.ask(&s).map_or(Answer::Waiting, Answer::Shows));
+            let machine = find(&s.dest).filter(|m| !m.r.skip);
+            let got = machine.map_or(Answer::Elsewhere, |m| m.ask(&s).map_or(Answer::Waiting, Answer::Shows));
             if let Some((_, a)) = lock(&ASKED).iter_mut().find(|(k, _)| *k == s) {
                 (a.at, a.asking) = (Some(Instant::now()), false);
                 if !matches!(got, Answer::Waiting) {
@@ -471,7 +585,7 @@ mod tests {
     }
 
     fn oracle() -> Remote {
-        Remote { name: "box".into(), ssh: "box".into(), home: "/home/opc".into(), mount: PathBuf::from("/m/box") }
+        Remote { home: "/home/opc".into(), mount: PathBuf::from("/m/box"), ..Remote::default() }
     }
 
     // What PROBE prints for a tmux pane running Claude Code in a repo under home.
@@ -496,6 +610,16 @@ mod tests {
         assert_eq!(classify_terminal_for_test(&s, ROOT).0, Class::AgentTerminal);
         let shell = Shown::parse(&oracle(), &lines("5\t4\tbash\t/usr/bin/bash\t/srv\tbash\n"));
         assert_eq!(classify_terminal_for_test(&shell, ROOT).0, Class::Other);
+    }
+
+    #[test]
+    fn a_server_is_added_for_an_agent_whose_logs_are_copied() {
+        let runs = |text: &str| crate::classify::runs_copied_agent(&Shown::parse(&oracle(), &lines(text)));
+        assert!(runs(PANE));
+        assert!(runs("5\t4\tbash\t/usr/bin/bash\t/srv\tbash\n6\t5\tMainThread\t/usr/bin/node\t/srv\tnode\x1f/usr/lib/node_modules/@openai/codex/bin/codex.js\n"));
+        assert!(!runs("5\t4\tbash\t/usr/bin/bash\t/home/opc/claude\tbash\n"), "a folder's name says nothing");
+        assert!(!runs("5\t4\tpi\t/usr/bin/pi\t/srv\tpi\n"));
+        assert!(!runs(""));
     }
 
     /// A terminal window (1) running an ssh for each answer.
@@ -530,7 +654,7 @@ mod tests {
             Vec::new()
         }
         fn session(&self, pid: u32) -> Option<Session> {
-            Some(Session { dest: vec![pid.to_string()], select: Select::Typed, agent: None })
+            Some(Session { dest: vec![pid.to_string()], select: Select::Typed, works_there: true, agent: None })
         }
         fn remote(&self, s: &Session) -> Answer {
             self.1[s.dest[0].parse::<usize>().unwrap() - 2].clone()
@@ -558,13 +682,40 @@ mod tests {
 
     #[test]
     fn only_ssh_and_mosh_client_show_a_session() {
-        let to = |name: &str, args: &[&str], port| connected_to(name, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), || port);
+        let to = |name: &str, args: &[&str], port| {
+            let s = connected_to(name, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), || None, || port)?;
+            Some((s.dest.join(" "), s.select))
+        };
         assert_eq!(to("bash", &["bash"], Some(22)), None);
         assert_eq!(to("mosh-client", &["mosh-client", "x"], None), None);
-        assert_eq!(to("ssh", &["ssh", "-t", "box"], Some(50122)), Some((vec!["-t".into(), "box".into()], Select::Tcp(50122))));
-        assert_eq!(to("ssh", &["ssh", "box"], None), Some((vec!["box".into()], Select::Typed)), "through a shared connection");
+        assert_eq!(to("ssh", &["ssh", "-t", "box"], Some(50122)), Some(("box".into(), Select::Tcp(50122))));
+        assert_eq!(to("ssh", &["ssh", "box"], None), Some(("box".into(), Select::Typed)), "through a shared connection");
         assert_eq!(to("ssh", &["ssh", "-W", "[box]:22", "jump"], Some(50122)), None);
-        assert_eq!(to("mosh-client", &["mosh-client", "-# box |", "10.0.0.2", "60001"], None), Some((vec!["box".into()], Select::Udp(60001))));
+        assert_eq!(to("mosh-client", &["mosh-client", "-# box |", "10.0.0.2", "60001"], None), Some(("box".into(), Select::Udp(60001))));
+    }
+
+    #[test]
+    fn a_login_of_kairos_goes_the_way_the_persons_own_does() {
+        let at = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            ssh_dest(&args, || Some(PathBuf::from(if cfg!(windows) { r"C:\keys" } else { "/keys" }))).map(|(d, works)| (d.join(" "), works))
+        };
+        let works = |line: &str, dest: &str| assert_eq!(at(line), Some((dest.into(), true)), "{line}");
+        let runs = |line: &str, dest: &str| assert_eq!(at(line), Some((dest.into(), false)), "{line}");
+        let key = Path::new(if cfg!(windows) { r"C:\keys" } else { "/keys" }).join("aws.pem").display().to_string();
+        works("box", "box");
+        works("-i aws.pem ubuntu@1.2.3.4", &format!("-i {key} ubuntu@1.2.3.4"));
+        works("-iaws.pem ubuntu@1.2.3.4", &format!("-i {key} ubuntu@1.2.3.4"));
+        works("-i ~/k box", "-i ~/k box");
+        works("box -p 2222 -l ada", "-p 2222 -l ada box");
+        works("-AXC4tp2222 -L 8080:localhost:80 -o ServerAliveInterval=5 -J jump box tmux a", "-4 -p 2222 -o ServerAliveInterval=5 -J jump box");
+        works("-S /tmp/ctl -- ssh://ada@box:22", "ssh://ada@box:22");
+        runs("-o SendEnv=GIT_PROTOCOL git@github.com git-receive-pack 'o/app.git'", "-o SendEnv=GIT_PROTOCOL git@github.com");
+        runs("box uptime -t", "box");
+        runs("-NL 8080:localhost:80 box", "box");
+        runs("-T git@github.com", "git@github.com");
+        assert_eq!(at("-V"), None);
+        assert_eq!(at("-p"), None);
     }
 
     #[cfg(target_os = "linux")]

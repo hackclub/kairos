@@ -468,8 +468,9 @@ fn status(ctx: &Ctx, from_extension: bool) -> Resp {
         return Resp::error(500, "status unavailable");
     };
     // Any installed extension can call us, and whoever approves a pairing code owns the device's
-    // uploads, so the code is only shown to the CLI and the tray.
+    // uploads, so the code is only shown to the CLI and the tray. Nor do they need the names of servers.
     if from_extension {
+        status.left_alone.clear();
         if let Signin::Waiting { code } = &mut status.signin {
             code.clear();
         }
@@ -748,13 +749,16 @@ mod tests {
     }
 
     #[test]
-    fn pairing_code_is_hidden_from_extensions() {
+    fn pairing_code_and_servers_are_hidden_from_extensions() {
         let (ctx, _rx) = ctx();
-        status::set(&ctx.status, |s| s.signin = Signin::Waiting { code: "ABCD-1234".into() });
+        status::set(&ctx.status, |s| {
+            s.signin = Signin::Waiting { code: "ABCD-1234".into() };
+            s.left_alone.insert("box".into(), "it runs Darwin".into());
+        });
         let ext = json_of(&handle(&ctx, &Req { origin: Some(EXT), ..req("GET", "/v1/status") }, b""));
-        assert_eq!(ext["signin"]["waiting"]["code"], "");
+        assert_eq!((&ext["signin"]["waiting"]["code"], &ext["left_alone"]), (&json!(""), &json!({})));
         let cli = json_of(&handle(&ctx, &req("GET", "/v1/status"), b""));
-        assert_eq!(cli["signin"]["waiting"]["code"], "ABCD-1234");
+        assert_eq!((&cli["signin"]["waiting"]["code"], &cli["left_alone"]["box"]), (&json!("ABCD-1234"), &json!("it runs Darwin")));
     }
 
     #[test]

@@ -210,8 +210,8 @@ pub fn doctor() -> Result<()> {
             Err(e) => format!("unreadable ({e:#})"),
         },
     );
-    for server in crate::remote::describe() {
-        row("server", server);
+    for line in crate::remote::describe() {
+        row("remote", line);
     }
     let api = Client::builder()
         .no_proxy()
@@ -222,6 +222,9 @@ pub fn doctor() -> Result<()> {
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json::<Value>());
     let readers = api.as_ref().ok().and_then(readers_line);
+    for (host, why) in api.as_ref().ok().and_then(|s| s["left_alone"].as_object()).into_iter().flatten() {
+        row("remote", format!("{host} (left alone: {})", why.as_str().unwrap_or_default()));
+    }
     row(
         "background app",
         match (api, install::daemon_pid(), install::daemon_running()) {

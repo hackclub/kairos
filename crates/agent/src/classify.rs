@@ -473,6 +473,14 @@ fn is_agent_cli<P: Procs>(p: &P, pid: u32) -> bool {
         })
 }
 
+/// Whether an agent runs in a session on another machine whose logs `remote` copies from there.
+pub fn runs_copied_agent<P: Procs>(p: &P) -> bool {
+    p.tree().descendants(remote::ROOT).iter().filter(|&&(c, _)| is_agent_cli(p, c)).any(|&(c, _)| {
+        let words = [p.name(c), p.comm(c)].into_iter().chain(p.cmdline(c).into_iter().take(3)).collect::<Vec<_>>();
+        ["claude", "codex", "opencode", "agy", "kilo"].iter().any(|a| words.iter().any(|w| w.contains(a)))
+    })
+}
+
 /// Looks projects up for one classification. Meeting an excluded folder leaves no project behind
 /// and makes the whole window `other`, the way a private browser window is recorded.
 struct Guard<'a> {

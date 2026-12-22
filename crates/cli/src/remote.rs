@@ -1,15 +1,15 @@
-//! `kairos remote add HOST` and `kairos remote remove NAME`: the machines in remotes.json (see `kairos_core::remote`).
+//! `kairos remote`: the machines in remotes.json (see `kairos_core::remote`) and whether kairosd adds more by itself.
 
 use std::fs;
 use std::io::{BufRead, Write};
 use std::process::Stdio;
 
 use anyhow::{bail, Result};
-use kairos_core::remote::{endpoint, load, login, mount, save, Remote};
+use kairos_core::remote::{endpoint, load, login, look, look_script, mount, save, Remote, Remotes};
 
 use crate::install;
 
-const USAGE: &str = "usage: kairos remote add HOST... | kairos remote remove NAME...";
+const USAGE: &str = "usage: kairos remote on | off | add HOST... | remove HOST...";
 // What it prints before this is the login's own.
 const START: &str = "kairos-start";
 
@@ -28,15 +28,37 @@ fn yes(question: &str) -> bool {
 
 pub fn command(args: &[String]) -> Result<()> {
     match args.split_first() {
+        Some((verb, [])) if verb == "on" => on(),
+        Some((verb, [])) if verb == "off" => off(),
         Some((verb, hosts)) if verb == "add" && !hosts.is_empty() => add(hosts),
         Some((verb, names)) if verb == "remove" && !names.is_empty() => remove(names),
         _ => bail!(USAGE),
     }
 }
 
+fn on() -> Result<()> {
+    let all = load().unwrap_or_default();
+    if !all.on {
+        save(&Remotes { on: true, ..all })?;
+        restart_daemon();
+    }
+    println!("On. When you ssh or mosh into a server, Kairos signs in there too, and tracks it if you run an agent there.");
+    println!("It uses your ssh key, so the key has to work without asking you anything.");
+    Ok(())
+}
+
+fn off() -> Result<()> {
+    let (skipped, gone): (Vec<_>, Vec<_>) = load().unwrap_or_default().machines.into_iter().partition(|r| r.skip);
+    save(&Remotes { on: false, machines: skipped })?;
+    restart_daemon();
+    delete_copies(&gone)?;
+    println!("Off. Kairos signs in to none of your servers, and its copies of their logs are deleted.");
+    Ok(())
+}
+
 /// Runs `script` on the machine and gives what it printed, or what ssh said about why it couldn't.
-fn run(host: &str, script: &str) -> std::result::Result<Vec<String>, String> {
-    let mut child = login(host, None).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+fn run(ssh: &[String], script: &str) -> std::result::Result<Vec<String>, String> {
+    let mut child = login(ssh, None).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     if let Some(mut to) = child.stdin.take() {
         let _ = to.write_all(format!("echo; echo {START}\n{script}").as_bytes());
     }
@@ -49,44 +71,44 @@ fn run(host: &str, script: &str) -> std::result::Result<Vec<String>, String> {
 }
 
 fn add(hosts: &[String]) -> Result<()> {
-    let mut all = load();
+    let mut all = load().unwrap_or_default();
     let mut added = false;
     for host in hosts {
         if !plain_host(host) {
             println!("{host:?} isn't a host name. Use one from your ssh config, or user@host.");
             continue;
         }
-        let to = endpoint(std::slice::from_ref(host));
-        if let Some(r) = all.iter().find(|r| r.name != *host && to.is_some() && endpoint(std::slice::from_ref(&r.ssh)) == to) {
+        let known = find(&all.machines, host);
+        let ssh = known.map(|i| &all.machines[i]).filter(|r| r.name == *host).map_or_else(|| vec![host.clone()], |r| r.ssh.clone());
+        if let Some(r) = known.map(|i| &all.machines[i]).filter(|r| !r.skip && r.name != *host) {
             println!("{host} is already added, as {}.", r.name);
             continue;
         }
         println!("Signing in to {host}...");
-        let look = "uname -s\ncd && pwd -P\nfind / -maxdepth 0 -printf 'find\\n' 2>/dev/null || echo\npgrep -u \"$(id -u)\" -x kairosd >/dev/null && echo kairosd\n";
-        let said = match run(host, look) {
+        let said = match run(&ssh, &look_script()) {
             Ok(said) => said,
             Err(why) => {
                 println!("{why}\nKairos needs an ssh key that signs in to {host} without asking you anything.");
                 continue;
             }
         };
-        let [os, home, find, running @ ..] = &said[..] else { bail!("{host} gave no answer") };
-        if os != "Linux" {
-            println!("Kairos works with Linux servers for now, and {host} runs {os}.");
-            continue;
-        }
-        if find != "find" {
-            println!("Kairos needs GNU find on {host}. Install the findutils package there, then run this again.");
-            continue;
-        }
-        if running.first().is_some_and(|l| l == "kairosd")
+        let there = match look(&said) {
+            Ok(there) => there,
+            Err(why) => {
+                println!("Kairos can't track {host}: {why}.");
+                continue;
+            }
+        };
+        if there.kairosd
             && yes(&format!("Kairos also runs on {host}. This device tracks your work there from now on, so stop the one on {host}?"))
-            && run(host, "systemctl --user disable --now kairosd && echo stopped\n").ok().is_none_or(|said| said.is_empty())
+            && run(&ssh, "systemctl --user disable --now kairosd && echo stopped\n").ok().is_none_or(|said| said.is_empty())
         {
             println!("Couldn't stop it. Run this on {host}: systemctl --user disable --now kairosd");
         }
-        all.retain(|r| r.name != *host);
-        all.push(Remote { name: host.clone(), ssh: host.clone(), home: home.clone(), mount: mount(host) });
+        if let Some(i) = known {
+            all.machines.remove(i);
+        }
+        all.machines.push(Remote { name: host.clone(), ssh, home: there.home, mount: mount(host), skip: false });
         added = true;
         println!("Done. Kairos now tracks your ssh and mosh sessions on {host}.");
     }
@@ -97,22 +119,50 @@ fn add(hosts: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn remove(names: &[String]) -> Result<()> {
-    let (gone, left): (Vec<_>, Vec<_>) = load().into_iter().partition(|r| names.contains(&r.name));
-    for n in names.iter().filter(|n| !gone.iter().any(|r| r.name == **n)) {
-        println!("{n} isn't one of your servers.");
+/// The machine called `host`, or the one ssh goes to with it.
+fn find(machines: &[Remote], host: &str) -> Option<usize> {
+    machines.iter().position(|r| r.name == host).or_else(|| {
+        let to = endpoint(&[host.to_string()]).filter(|_| plain_host(host))?;
+        machines.iter().position(|r| endpoint(&r.ssh).as_ref() == Some(&to))
+    })
+}
+
+fn remove(hosts: &[String]) -> Result<()> {
+    let mut all = load().unwrap_or_default();
+    let mut gone = Vec::new();
+    let mut changed = false;
+    for host in hosts {
+        match find(&all.machines, host) {
+            Some(i) if all.on => {
+                if !all.machines[i].skip {
+                    gone.push(all.machines[i].clone());
+                }
+                all.machines[i].skip = true;
+            }
+            Some(i) => gone.push(all.machines.remove(i)),
+            None if all.on && plain_host(host) => {
+                all.machines.push(Remote { name: host.clone(), ssh: vec![host.clone()], mount: mount(host), skip: true, ..Remote::default() });
+            }
+            None => {
+                println!("{host} isn't one of your servers.");
+                continue;
+            }
+        }
+        changed = true;
+        println!("{}", if all.on { format!("Done. Kairos leaves {host} alone. To undo it: kairos remote add {host}") } else { format!("Removed {host}.") });
     }
-    if gone.is_empty() {
+    if !changed {
         return Ok(());
     }
-    save(&left)?;
-    // Until then it still writes to the copy.
+    save(&all)?;
+    // Until then it still writes to the copies.
     restart_daemon();
-    for r in gone {
-        if r.mount.exists() {
-            fs::remove_dir_all(&r.mount)?;
-        }
-        println!("Removed {} and the copy of its logs.", r.name);
+    delete_copies(&gone)
+}
+
+fn delete_copies(of: &[Remote]) -> Result<()> {
+    for r in of.iter().filter(|r| r.mount.exists()) {
+        fs::remove_dir_all(&r.mount)?;
     }
     Ok(())
 }
@@ -123,15 +173,21 @@ fn restart_daemon() {
     }
 }
 
-/// For `kairos doctor`: whether each machine lets Kairos in.
+/// For `kairos doctor`: whether it's on, and whether each machine lets Kairos in.
 pub fn describe() -> Vec<String> {
-    load()
-        .iter()
-        .map(|r| match run(&r.ssh, "") {
-            Ok(_) => format!("{} (signs in)", r.name),
-            Err(why) => format!("{} (can't sign in: {why})", r.name),
-        })
-        .collect()
+    let Some(all) = load() else { return Vec::new() };
+    let state = |r: &Remote| {
+        if r.skip {
+            return "left alone, you removed it".to_string();
+        }
+        run(&r.ssh, "").map_or_else(|why| format!("can't sign in: {why}"), |_| "signs in".into())
+    };
+    let on = match all.on {
+        true => "on",
+        false if all.machines.iter().any(|r| !r.skip) => "only the servers you added",
+        false => "off",
+    };
+    std::iter::once(on.to_string()).chain(all.machines.iter().map(|r| format!("{} ({})", r.name, state(r)))).collect()
 }
 
 #[cfg(test)]

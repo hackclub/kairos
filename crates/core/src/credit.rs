@@ -1548,6 +1548,7 @@ pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
                 | Kind::Reader { .. }
                 | Kind::Blocked { .. }
                 | Kind::Exclusions { .. }
+                | Kind::Ssh { .. }
                 | Kind::Frame { .. }
                 | Kind::FrameDeleted { .. }
                 | Kind::FrameProject { .. }
