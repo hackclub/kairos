@@ -1387,6 +1387,10 @@ fn run() -> Result<bool> {
     if args.scenario == "wsl-ssh" {
         sleep(Duration::from_secs(45));
     }
+    // Trial: main's build, typing as late as with the fixed one.
+    if h.id == "codex" && cfg!(target_os = "macos") {
+        sleep(Duration::from_secs(6));
+    }
     let mut reopen = || {
         if launch.archive && !vm {
             match &wsl {
