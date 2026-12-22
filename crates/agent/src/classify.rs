@@ -867,6 +867,13 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
             if let Some(folder) = t3code::titled_folder(title, &t3_projects()) {
                 return (Class::AgentApp, g.project(folder));
             }
+            // The processes it started are every thread's agents, so they don't say which project is open. They can still rule
+            // out an excluded window.
+            let named = titled_project(p, pid, title, g);
+            if named.is_none() && !g.ex.roots.is_empty() {
+                let _ = editor_project(p, pid, g);
+            }
+            return (Class::AgentApp, named);
         }
         if is_opencode_desktop(name, &wclass) {
             return (Class::AgentApp, opencode::desktop_folder(&opencode::desktop_dirs()).and_then(|f| g.project(&f)));
@@ -1479,6 +1486,19 @@ mod tests {
         let Classified { class, project, .. } = classify_with(&f, 1, "", "");
         assert_eq!(class, Class::Editor);
         assert_eq!(project.unwrap().root, dir);
+    }
+
+    #[test]
+    fn t3_code_with_no_project_in_its_title_takes_none_from_the_agents_it_runs() {
+        let (one, two) = (repo("t3-one"), scratch().join(format!("kairos-t3-two-{}", std::process::id())));
+        std::fs::create_dir_all(two.join(".git")).unwrap();
+        let f = Fake::new(&[(1, 0, "t3code"), (2, 1, "node"), (3, 2, "claude"), (4, 2, "opencode")]).cwd(3, &one).cwd(4, &two);
+        for title in ["", "on-a-server / fix the login"] {
+            let Classified { class, project, .. } = classify_with(&f, 1, "", title);
+            assert_eq!((class, project), (Class::AgentApp, None), "{title:?}");
+        }
+        let name = two.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(classify_with(&f, 1, "", &format!("fix the login - {name}")).project.unwrap().root, two);
     }
 
     #[test]
