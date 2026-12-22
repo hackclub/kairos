@@ -2,6 +2,7 @@ mod app;
 mod credit;
 mod harness;
 mod model;
+mod over;
 mod pane;
 mod person;
 mod scenario;
@@ -28,7 +29,7 @@ use scenario::{Act, Scenario, Turn, Want};
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen|wsl] [--work DIR] [--save DIR] [--real-home] [--window]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen|wsl|ssh|mosh|ssh-tmux|ssh-screen|ssh-shared|wsl-ssh] [--work DIR] [--save DIR] [--real-home] [--window]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -607,7 +608,14 @@ fn place(args: &Args, name: &str, version: &str, state: &[&str]) -> Result<Place
         run.join("home")
     };
     let plain = args.scenario.ends_with("plain");
-    let (project, kd) = (if plain { home.join("Documents").join("proj") } else { run.join("proj") }, run.join("kd"));
+    let project = if plain {
+        home.join("Documents").join("proj")
+    } else if over::SCENARIOS.contains(&args.scenario.as_str()) {
+        home.join("code").join("proj")
+    } else {
+        run.join("proj")
+    };
+    let kd = run.join("kd");
     for d in [&home, &kd] {
         fs::create_dir_all(d)?;
     }
@@ -973,10 +981,23 @@ fn tools_dir(root: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Codex's Linux build, with its version.
+fn linux_codex(h: &Harness, args: &Args, root: &Path) -> Result<(PathBuf, String)> {
+    let version = if args.version == "latest" || args.version.ends_with(".x") { h.newest(&args.version)? } else { args.version.clone() };
+    let dir = tools_dir(root)?.join(format!("{}-linux-{version}", h.id));
+    fs::create_dir_all(&dir)?;
+    let archive = dir.join("codex-package.tar.gz");
+    let url = format!("https://github.com/openai/codex/releases/download/rust-v{version}/codex-package-x86_64-unknown-linux-musl.tar.gz");
+    if !archive.exists() {
+        harness::output(harness::github(&url).args(["-o"]).arg(&archive)).with_context(|| url.clone())?;
+    }
+    Ok((archive, version))
+}
+
 fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, String)> {
     let distro = wsl_distro()?;
-    let version = if args.version == "latest" || args.version.ends_with(".x") { h.newest(&args.version)? } else { args.version.clone() };
-    let linux_home = wsl_sh(&distro, "printf '%s' \"$HOME\"", &[])?;
+    let (archive, version) = linux_codex(h, args, root)?;
+    let linux_home = if args.scenario == "wsl-ssh" { over::WSL_HOME.into() } else { wsl_sh(&distro, "printf '%s' \"$HOME\"", &[])? };
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let run = root.join(format!("{}-{version}-{stamp}-wsl", h.id));
     let kd = run.join("kd");
@@ -984,13 +1005,6 @@ fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, Strin
     let linux_project = format!("{linux_home}/kairos-lab/{}-{version}-{stamp}/proj", h.id);
     let win_home = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_home.replace('/', r"\")));
     let win_project = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_project.replace('/', r"\")));
-    let tools_dir = tools_dir(root)?.join(format!("{}-linux-{version}", h.id));
-    fs::create_dir_all(&tools_dir)?;
-    let archive = tools_dir.join("codex-package.tar.gz");
-    let url = format!("https://github.com/openai/codex/releases/download/rust-v{version}/codex-package-x86_64-unknown-linux-musl.tar.gz");
-    if !archive.exists() {
-        harness::output(harness::github(&url).args(["-o"]).arg(&archive)).with_context(|| url.clone())?;
-    }
     let archive_win = archive.to_string_lossy().replace('\\', "/");
     let archive_linux = wsl_run(&distro, &["wslpath", "-u", &archive_win])?;
     let linux_bin_dir = format!("{linux_home}/.kairos-lab/codex-{version}");
@@ -1003,8 +1017,8 @@ chmod +x "$1/bin/"*
 "$1/bin/codex" --version"#;
     let reported = wsl_sh(&distro, install, &[&linux_bin_dir, &archive_linux])?;
     let init = r#"set -eu
-rm -rf "$HOME/.codex"
-mkdir -p "$HOME/.codex" "$1"
+rm -rf "$2/.codex"
+mkdir -p "$2/.codex" "$1"
 cd "$1"
 git init -q -b main
 git config user.name lab
@@ -1012,7 +1026,7 @@ git config user.email lab@example.invalid
 printf '# demo\n' > README.md
 git add -A
 git commit -q -m init"#;
-    wsl_sh(&distro, init, &[&linux_project])?;
+    wsl_sh(&distro, init, &[&linux_project, &linux_home])?;
     let wslpath = wsl_run(&distro, &["wslpath", "-w", &linux_home]).unwrap_or_default();
     eprintln!(
         "lab: wsl distro={distro} linux_home={linux_home} win_home={} win_home_exists={} wslpath={wslpath}",
@@ -1026,8 +1040,8 @@ git commit -q -m init"#;
 }
 
 fn wsl_archive_and_back(w: &Wsl) -> Result<()> {
-    let find = r#"find "$HOME/.codex/sessions" -name '*.jsonl' -printf '%T@ %f\n' | sort -n | tail -n 1 | cut -d' ' -f2-"#;
-    let file = wsl_sh(&w.distro, find, &[]).context("finding Codex session in WSL")?;
+    let find = r#"find "$1/.codex/sessions" -name '*.jsonl' -printf '%T@ %f\n' | sort -n | tail -n 1 | cut -d' ' -f2-"#;
+    let file = wsl_sh(&w.distro, find, &[&w.linux_home]).context("finding Codex session in WSL")?;
     let stem = file.strip_suffix(".jsonl").unwrap_or(&file);
     let id = stem.get(stem.len().saturating_sub(36)..).unwrap_or_default();
     if id.is_empty() {
@@ -1066,8 +1080,8 @@ fn wsl_keep(w: &Wsl, run: &Path, stores: &[&str]) -> Result<()> {
     fs::create_dir_all(&to_win)?;
     let to_linux = wsl_run(&w.distro, &["wslpath", "-u", &to_win.to_string_lossy().replace('\\', "/")])?;
     for store in stores {
-        let script = r#"if [ -e "$HOME/$1" ]; then mkdir -p "$2/$(dirname "$1")" && cp -r "$HOME/$1" "$2/$(dirname "$1")/"; fi"#;
-        wsl_sh(&w.distro, script, &[store, &to_linux])?;
+        let script = r#"if [ -e "$3/$1" ]; then mkdir -p "$2/$(dirname "$1")" && cp -r "$3/$1" "$2/$(dirname "$1")/"; fi"#;
+        wsl_sh(&w.distro, script, &[store, &to_linux, &w.linux_home])?;
     }
     Ok(())
 }
@@ -1150,10 +1164,10 @@ fn run() -> Result<bool> {
     if args.scenario == "two" {
         return two::run(h, &args);
     }
-    let in_wsl = args.scenario == "wsl";
+    let in_wsl = ["wsl", "wsl-ssh"].contains(&args.scenario.as_str());
     if in_wsl {
         if !cfg!(windows) {
-            println!("SKIP {} {} wsl: WSL only runs on Windows", h.id, args.version);
+            println!("SKIP {} {} {}: WSL only runs on Windows", h.id, args.version, args.scenario);
             return Ok(true);
         }
         if h.id != "codex" {
@@ -1164,7 +1178,14 @@ fn run() -> Result<bool> {
     let mux = ["tmux", "screen"].into_iter().find(|m| args.scenario == *m);
     // Runs it in VS Code's own terminal, in VS Code's window.
     let in_editor = ["vscode", "vscode-plain"].contains(&args.scenario.as_str());
-    if !["basic", "plain", "sdk", "queued", "subagent", "wsl"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor {
+    // The agent runs on a server.
+    let over = over::SCENARIOS.into_iter().find(|s| args.scenario == *s);
+    let vm = over.is_some() && cfg!(target_os = "macos");
+    if over.is_some() && (cfg!(windows) != in_wsl || vm && h.id != "codex") {
+        println!("SKIP {} {} {}: no such server for it here", h.id, args.version, args.scenario);
+        return Ok(true);
+    }
+    if !["basic", "plain", "sdk", "queued", "subagent", "wsl"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor && over.is_none() {
         bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, subagent, two, tmux, screen, vscode, vscode-plain and wsl", args.scenario);
     }
     if in_editor && !args.window {
@@ -1183,7 +1204,15 @@ fn run() -> Result<bool> {
         let bin = PathBuf::from(&w.linux_bin);
         (Some(w), bin, version, p)
     } else {
-        let (bin, version) = h.install(&args.version, &tools)?;
+        let (bin, version) = if vm {
+            let (archive, version) = linux_codex(h, &args, &root)?;
+            let dir = archive.with_file_name("package");
+            fs::create_dir_all(&dir)?;
+            harness::output(Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&dir))?;
+            (dir.join("bin").join("codex"), version)
+        } else {
+            h.install(&args.version, &tools)?
+        };
         let p = place(&args, h.id, &version, h.state)?;
         (None, bin, version, p)
     };
@@ -1210,16 +1239,27 @@ fn run() -> Result<bool> {
     if in_wsl {
         scenario.name = "wsl";
     }
+    if let Some(name) = over {
+        scenario.name = name;
+    }
     let scenario = Arc::new(scenario);
     let model_project = wsl.as_ref().map_or_else(|| project.clone(), |w| PathBuf::from(&w.linux_project));
     let model = Model::start(scenario.clone(), model_project)?.reads_first(h.reads_first).renames_calls(h.renames_calls);
-    let url = format!("http://127.0.0.1:{}", model.port);
+    // The VM's name for this side.
+    let url = format!("http://{}:{}", if vm { "192.168.5.2" } else { "127.0.0.1" }, model.port);
     eprintln!("lab: {} {version}, scenario {}, run folder {}", h.id, scenario.name, run.display());
 
     let code = if in_editor { Some(app::Editor::install(&tools)?) } else { None };
     let person = Person::new(args.window)?;
+    let server = over.map(|_| over::Server::start(run, home, wsl.as_ref().map(|w| w.distro.as_str()))).transpose()?;
+    if let Some(s) = &server {
+        s.add(&args.kairosd, kd)?;
+    }
     let daemon_home = if in_wsl {
         std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| run.join("win-home"))
+    } else if server.is_some() {
+        fs::create_dir_all(run.join("laptop"))?;
+        run.join("laptop")
     } else {
         home.clone()
     };
@@ -1257,13 +1297,23 @@ fn run() -> Result<bool> {
     }
     let mut open = |args: &[String], raw: &str| -> Result<Term> {
         if let Some(w) = &wsl {
-            let cmd = wsl_command(w, args, run, &launch.env);
+            let cmd = match (&server, over) {
+                (Some(server), Some(over)) => {
+                    let mut cmd = server.command(over, &w.linux_bin, args, &w.linux_project, &launch.env)?;
+                    cmd.cwd(run);
+                    cmd
+                }
+                _ => wsl_command(w, args, run, &launch.env),
+            };
             if own_window {
                 let mut pane = pane::Pane::open(run, &away)?;
                 pane::raise(&pane.window)?;
                 return pane.start_titled(&cmd, &run.join(raw));
             }
             return Term::spawn_titled(cmd, &run.join(raw));
+        }
+        if let (Some(server), Some(over)) = (&server, over) {
+            return Term::spawn(server.command(over, &bin.to_string_lossy(), args, &project.to_string_lossy(), &launch.env)?, &run.join(raw));
         }
         if let Some(editor) = editor.as_mut() {
             // A new terminal in the editor, and the agent typed into it.
@@ -1299,7 +1349,7 @@ fn run() -> Result<bool> {
         }
     }
     let mut reopen = || {
-        if launch.archive {
+        if launch.archive && !vm {
             match &wsl {
                 Some(w) => wsl_archive_and_back(w)?,
                 None => archive_and_back(&bin, project, home)?,
@@ -1342,6 +1392,11 @@ fn run() -> Result<bool> {
             stop.env_remove(k);
         }
         let _ = stop.output();
+    }
+    if server.is_some() {
+        if let Ok(err) = fs::read_to_string(run.join("kairosd.err")) {
+            err.lines().filter(|l| l.contains("remote")).for_each(|l| eprintln!("lab: {l}"));
+        }
     }
     daemon.stop();
     // Once kairosd is gone: with VS Code closed the lab's own window is in front, in the lab's checkout.

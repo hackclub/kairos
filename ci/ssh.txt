@@ -1,0 +1,13 @@
+claude-code latest ssh
+codex latest ssh
+opencode 1.x ssh
+opencode 2.x ssh
+antigravity latest ssh
+claude-code latest mosh
+opencode 2.x mosh
+claude-code latest ssh-tmux
+codex latest ssh-tmux
+claude-code latest ssh-screen
+claude-code latest ssh-shared
+codex latest mosh
+codex latest ssh-shared

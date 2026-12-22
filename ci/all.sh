@@ -15,6 +15,8 @@ if [ -n "${RUNNER_TEMP:-}" ]; then
   # Downloads stay for the next line and out of the uploaded work folder.
   export LAB_TOOLS=$temp/tools
 fi
+# What the Linux VM sees on a Mac.
+case "$target ${VERSIONS:-}" in macos-*ssh*) work=/tmp/lima/work LAB_TOOLS=/tmp/lima/tools ;; esac
 export npm_config_cache="${LAB_TOOLS:-$work/tools}/.npm"
 : > result.txt
 # On macOS, which windows are on screen between runs (lab.yml sets WINDOWS).

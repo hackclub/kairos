@@ -14,15 +14,15 @@ env:
   # Empty means the version kairos.hackclub.com serves, the one people run.
   KAIROS: ""
   # A ci run on main, to try its kairosd before it becomes a release.
-  CANDIDATE: ""
+  CANDIDATE: "50932135378"
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
-  # macos). Empty means all.
+  # macos). Empty means all. intel is an Intel Mac, only for ci/ssh.txt: a Linux VM can't run on the others.
   ONLY: ''
-  SYSTEMS: ''
+  SYSTEMS: 'linux'
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39), or ci/wsl.txt for Codex in WSL on Windows
-  # (fails until BUGS #172 and #173 are fixed).
-  VERSIONS: versions.txt
+  # (fails until BUGS #172 and #173 are fixed), or ci/ssh.txt for agents on a server reached over ssh or mosh.
+  VERSIONS: ci/ssh.txt
   # Non-empty: on Windows the lab's window shows the title the agent sets, as a person's terminal would (WSL runs always do).
   TITLES: ''
   # A VS Code version for the editor runs, empty for the newest.
@@ -54,8 +54,9 @@ jobs:
           matrix=$(jq -cn --argjson shards "$shards" --arg systems "$SYSTEMS" '[
             {os: "ubuntu-latest", target: "linux-x86_64", system: "linux"},
             {os: "windows-latest", target: "windows-x86_64", system: "windows"},
-            {os: "macos-latest", target: "macos-aarch64", system: "macos"}]
-            | map(. as $o | select($systems == "" or ($systems | contains($o.system))))
+            {os: "macos-latest", target: "macos-aarch64", system: "macos"},
+            {os: "macos-15-intel", target: "macos-x86_64", system: "intel"}]
+            | map(. as $o | select(if $systems == "" then $o.system != "intel" else ($systems | contains($o.system)) end))
             | {include: [.[] as $s | range($shards) | $s + {shard: ., shards: $shards}]}')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
   run:
@@ -105,19 +106,22 @@ jobs:
         with:
           distribution: Ubuntu-24.04
           wsl-version: 1
-          additional-packages: git
+          additional-packages: git openssh-server
       # Each run happens in a terminal window in front, where Kairos has to find the agent.
       - name: every version (Windows)
         if: runner.os == 'Windows'
         shell: bash
         # Sourced: a script started from Git Bash gets a parent Windows no longer knows, and Kairos walks the console's
         # processes from parent to child.
-        run: . ci/all.sh ${{ matrix.target }} --real-home --window
+        run: |
+          # The ssh a plain Windows terminal finds, before the one Git Bash brings.
+          export PATH="/c/Windows/System32/OpenSSH:$PATH"
+          . ci/all.sh ${{ matrix.target }} --real-home --window
       - name: every version (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends xvfb openbox x11-utils xdotool xprintidle gnome-terminal dbus-x11 tmux screen imagemagick libpipewire-0.3-0t64
+          sudo apt-get install -y -q --no-install-recommends xvfb openbox x11-utils xdotool xprintidle gnome-terminal dbus-x11 tmux screen imagemagick libpipewire-0.3-0t64 openssh-server mosh
           export DISPLAY=:99
           Xvfb :99 -screen 0 1280x800x24 > /dev/null 2>&1 &
           for i in $(seq 50); do xdpyinfo > /dev/null 2>&1 && break; sleep 0.2; done
@@ -127,6 +131,13 @@ jobs:
           dbus-run-session -- gnome-terminal --wait -- ci/all.sh ${{ matrix.target }} --window || true
           cat result.txt
           exit "$(cat failed.txt)"
+      - name: a Linux server (macOS)
+        if: runner.os == 'macOS' && contains(env.VERSIONS, 'ssh')
+        run: |
+          mkdir -p /tmp/lima
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install -q lima mosh
+          limactl start --tty=false --name box --vm-type vz --network vzNAT --mount /tmp/lima:w template://ubuntu-24.04
+          limactl shell --workdir / box sudo sh -c 'apt-get update -q && apt-get install -y -q --no-install-recommends git mosh tmux screen'
       - name: every version (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -169,6 +180,8 @@ jobs:
           name: lab-${{ matrix.target }}-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/work
+            /tmp/lima/work
+            !/tmp/lima/work/*/home
             !${{ runner.temp }}/work/*/home
           include-hidden-files: true
           retention-days: 7
