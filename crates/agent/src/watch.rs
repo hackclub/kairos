@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use kairos_core::event::{Event, Kind, MAX_PATHS, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{project_of, Project};
+use kairos_core::remote::home_of;
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
@@ -409,6 +410,25 @@ mod tests {
     }
 
     #[test]
+    fn a_repo_on_a_server_isnt_taken_for_its_folder_name_before_its_config_is_here() {
+        let base = std::env::temp_dir().join(format!("kairos-watch-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let root = kairos_core::remote::mount("no-such-box").join("projects/bot");
+        let (wtx, wrx) = mpsc::channel();
+        let (otx, orx) = mpsc::channel();
+        let (gtx, grx) = mpsc::channel();
+        spawn(wrx, wtx.clone(), otx, base.clone(), gtx, Arc::new(Excluded::new(base.clone())));
+        for id in ["bot", "ada/bot"] {
+            wtx.send(Watch::Root(root.clone(), id.into())).unwrap();
+            wtx.send(Watch::Seen(root.clone(), id.into())).unwrap();
+        }
+        assert!(orx.recv_timeout(Duration::from_secs(1)).is_err(), "every other project called bot would become ada/bot");
+        assert!(!grx.try_iter().any(|c| matches!(c, git::Cmd::Root(..))), "git has nothing to read there");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_project_only_agent_edits_named_is_reported_when_its_id_changes_but_not_watched() {
         let base = std::env::temp_dir().join(format!("kairos-watch-seen-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -510,6 +530,12 @@ pub fn spawn(
                 ids.forget(&ex);
             }
             match msg {
+                // The copy of a home on another machine has no files to watch, only the names of its repos.
+                Ok(Watch::Root(root, id) | Watch::Seen(root, id)) if home_of(&root).is_some() => {
+                    if !ex.covers(&root) && crate::remote::named(&root) {
+                        observe(&root, &id, &mut ids, &out);
+                    }
+                }
                 Ok(Watch::Root(root, id)) => {
                     let root = root.canonicalize().unwrap_or(root);
                     if !ex.covers(&root) {

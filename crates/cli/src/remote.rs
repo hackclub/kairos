@@ -99,16 +99,27 @@ fn add(hosts: &[String]) -> Result<()> {
                 continue;
             }
         };
+        if dirs::home_dir().is_some_and(|h| there.same_logs(&h)) {
+            println!("Kairos can't track {host}: its agents' logs are this device's own.");
+            continue;
+        }
+        let same = all.machines.iter().position(|r| !there.id.is_empty() && r.id == there.id);
+        if let Some(r) = same.filter(|_| known.is_none()).map(|i| &mut all.machines[i]).filter(|r| !r.skip) {
+            println!("{host} is already added, as {}.", r.name);
+            r.also.push(ssh);
+            added = true;
+            continue;
+        }
+        let known = known.or(same);
         if there.kairosd
             && yes(&format!("Kairos also runs on {host}. This device tracks your work there from now on, so stop the one on {host}?"))
             && run(&ssh, "systemctl --user disable --now kairosd && echo stopped\n").ok().is_none_or(|said| said.is_empty())
         {
             println!("Couldn't stop it. Run this on {host}: systemctl --user disable --now kairosd");
         }
-        if let Some(i) = known {
-            all.machines.remove(i);
-        }
-        all.machines.push(Remote { name: host.clone(), ssh, home: there.home, mount: mount(host), skip: false });
+        let old = known.map(|i| all.machines.remove(i)).unwrap_or_default();
+        let also = old.ways().filter(|w| !w.is_empty() && **w != ssh).cloned().collect();
+        all.machines.push(Remote { name: host.clone(), ssh, also, id: there.id, home: there.home, mount: mount(host), skip: false });
         added = true;
         println!("Done. Kairos now tracks your ssh and mosh sessions on {host}.");
     }
@@ -123,7 +134,7 @@ fn add(hosts: &[String]) -> Result<()> {
 fn find(machines: &[Remote], host: &str) -> Option<usize> {
     machines.iter().position(|r| r.name == host).or_else(|| {
         let to = endpoint(&[host.to_string()]).filter(|_| plain_host(host))?;
-        machines.iter().position(|r| endpoint(&r.ssh).as_ref() == Some(&to))
+        machines.iter().position(|r| r.ways().any(|w| endpoint(w).as_ref() == Some(&to)))
     })
 }
 
@@ -180,7 +191,14 @@ pub fn describe() -> Vec<String> {
         if r.skip {
             return "left alone, you removed it".to_string();
         }
-        run(&r.ssh, "").map_or_else(|why| format!("can't sign in: {why}"), |_| "signs in".into())
+        let mut why = String::new();
+        for way in r.ways() {
+            match run(way, "") {
+                Ok(_) => return "signs in".into(),
+                Err(e) => why = e,
+            }
+        }
+        format!("can't sign in: {why}")
     };
     let on = match all.on {
         true => "on",

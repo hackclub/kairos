@@ -2,6 +2,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
@@ -651,17 +653,23 @@ pub struct Antigravity {
     models: HashMap<PathBuf, String>,
     watching: bool,
     t3: Option<T3Code>,
+    /// How many milliseconds the clock the transcripts go by is ahead of this device's.
+    ahead: Arc<AtomicI64>,
 }
 
 impl Antigravity {
     pub fn new(roots: Vec<PathBuf>) -> Antigravity {
-        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false, t3: None }
+        Antigravity::on_remote(roots, Arc::default())
+    }
+
+    pub fn on_remote(roots: Vec<PathBuf>, ahead: Arc<AtomicI64>) -> Antigravity {
+        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false, t3: None, ahead }
     }
 
     /// Antigravity run by T3 Code, whose store says which prompts a person typed.
     pub fn t3code(roots: Vec<PathBuf>, dbs: Vec<PathBuf>) -> Antigravity {
         let tail = Tail::with(roots, t3code::list_antigravity, t3code::wants_antigravity);
-        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)) }
+        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)), ahead: Arc::default() }
     }
 
     fn poll_at(&mut self, now: f64) -> Vec<Found> {
@@ -732,7 +740,7 @@ impl Source for Antigravity {
 
     fn poll(&mut self) -> Vec<Found> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        self.poll_at(now)
+        self.poll_at(now + self.ahead.load(Ordering::Relaxed) as f64 / 1000.0)
     }
 
     fn state(&self) -> Value {
@@ -1223,6 +1231,27 @@ mod tests {
         let out = fresh.poll();
         assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
         assert_eq!(out[2].ts, now - 100.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_on_a_machine_with_another_clock_is_done_by_that_clock() {
+        let dir = std::env::temp_dir().join(format!("kairos-agy-clock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("antigravity-cli");
+        let main = root.join("brain/c1").join(TRANSCRIPT);
+        for ahead in [600.0, -600.0] {
+            write(&main, "");
+            write(&root.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+            let mut src = Antigravity::on_remote(vec![root.clone()], Arc::new(AtomicI64::new(ahead as i64 * 1000)));
+            assert!(src.poll().is_empty());
+            let there = chrono::Utc::now().timestamp() as f64 + ahead;
+            let at = |ago: f64| chrono::DateTime::from_timestamp((there - ago) as i64, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            write(&main, &format!("{}\n{}\n", USER.replace("2026-11-19T10:00:00Z", &at(120.0)), DONE.replace("2026-11-19T10:01:00Z", &at(100.0))));
+            let out = src.poll();
+            assert_eq!(names(&out).last(), Some(&"reply_done"));
+            assert!((out.last().unwrap().ts - there).abs() < 3.0, "{ahead}: done at {}, read at {there}", out.last().unwrap().ts);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

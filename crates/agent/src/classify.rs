@@ -418,6 +418,10 @@ pub trait Procs {
     fn remote(&self, s: &remote::Session) -> Answer {
         remote::shown(s)
     }
+    /// The folder the OpenCode terminal app was moved to since it started.
+    fn tui_folder(&self, tui: u32) -> Option<PathBuf> {
+        opencode_tui_folder(tui)
+    }
     /// The ssh-agent in the process's environment, where the system can tell.
     fn agent_socket(&self, _pid: u32) -> Option<String> {
         None
@@ -697,7 +701,7 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
         let a = started_agent(p, &desc, a);
-        let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
+        let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, |tui| p.tui_folder(tui)).and_then(|f| g.project(&f)));
         return (Class::AgentTerminal, project);
     }
     // ssh or mosh-client connected to a machine in remotes.json shows a session there: classed by what it runs there, and
