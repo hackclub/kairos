@@ -88,6 +88,17 @@ impl Procs for ProcFs {
         fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
+    fn local_port(&self, pid: u32) -> Option<u16> {
+        crate::ports::connected_port(pid)
+    }
+
+    // kairosd starts with the desktop, before a shell's startup files start or find an ssh-agent.
+    fn agent_socket(&self, pid: u32) -> Option<String> {
+        let env = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let value = env.split(|&c| c == 0).find_map(|v| v.strip_prefix(b"SSH_AUTH_SOCK="))?;
+        Some(String::from_utf8_lossy(value).into_owned())
+    }
+
     fn cmdline(&self, pid: u32) -> Vec<String> {
         fs::read(format!("/proc/{pid}/cmdline"))
             .map(|b| {

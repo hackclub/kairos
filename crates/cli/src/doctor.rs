@@ -210,6 +210,9 @@ pub fn doctor() -> Result<()> {
             Err(e) => format!("unreadable ({e:#})"),
         },
     );
+    for server in crate::remote::describe() {
+        row("server", server);
+    }
     let api = Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))

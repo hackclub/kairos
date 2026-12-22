@@ -375,6 +375,10 @@ impl Procs for Snapshot {
     fn cmdline(&self, pid: u32) -> Vec<String> {
         process_string(pid, COMMAND_LINE).map(|l| split_command_line(&l)).unwrap_or_default()
     }
+
+    fn local_port(&self, pid: u32) -> Option<u16> {
+        crate::ports::connected_port(pid)
+    }
 }
 
 // The family name of a packaged (Store or MSIX) app, like `OpenAI.Codex_2p2nqsd0c76g0`.

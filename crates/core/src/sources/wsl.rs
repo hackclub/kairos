@@ -4,12 +4,15 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use serde_json::Value;
 
 use super::{Found, Health, Source};
 use crate::event::Kind;
+use crate::remote::Remote;
 
 /// `\\wsl$` and not `\\wsl.localhost`: a path under it only works while the distro runs, the other can start the distro.
 pub fn distro_root(distro: &str) -> PathBuf {
@@ -29,23 +32,74 @@ pub fn windows_path(root: &Path, linux: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::iter::once(root.trim_end_matches('\\')).chain(parts).collect::<Vec<_>>().join(r"\")))
 }
 
-/// A reader of one home inside one distro. Its findings carry Windows paths, so they file under the same projects as
-/// the agent's own work on Windows would.
+/// A reader of one home inside one distro, or of the copy of a machine's home kept here (see `remote`). Its findings
+/// carry paths here, so they file under the same projects as the agent's own work here would.
 pub struct Wsl {
     name: &'static str,
     root: PathBuf,
+    copy: Option<Copy>,
     inner: Box<dyn Source>,
+}
+
+struct Copy {
+    of: Remote,
+    /// How many milliseconds the machine's clock is ahead of this one.
+    ahead: Arc<AtomicI64>,
+    gate: Option<Gate>,
+}
+
+/// Keeps a database in the copy from being read while it is written.
+#[derive(Clone)]
+pub struct Gate {
+    reading: Arc<Mutex<()>>,
+    // On disk, as kairosd can stop halfway through writing the database.
+    shut: PathBuf,
+}
+
+impl Gate {
+    pub fn new(db: &Path) -> Gate {
+        Gate { reading: Arc::default(), shut: with_suffix(db, ".partial") }
+    }
+
+    pub fn shut(&self) -> std::io::Result<()> {
+        let _read = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        fs::File::create(&self.shut).map(|_| ())
+    }
+
+    pub fn open(&self) -> std::io::Result<()> {
+        if self.shut.exists() { fs::remove_file(&self.shut) } else { Ok(()) }
+    }
+
+    fn enter(&self) -> Option<MutexGuard<'_, ()>> {
+        let reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        (!self.shut.exists()).then_some(reading)
+    }
 }
 
 impl Wsl {
     /// `home` is the Linux home the reader's folders are in, for the name its progress is saved under.
     pub fn new(distro: &str, home: &str, inner: Box<dyn Source>) -> Wsl {
         let name: &'static str = Box::leak(format!("{}@wsl:{distro}:{home}", inner.name()).into_boxed_str());
-        Wsl { name, root: distro_root(distro), inner }
+        Wsl { name, root: distro_root(distro), copy: None, inner }
+    }
+
+    /// `gate` is for a reader of a database.
+    pub fn remote(r: &Remote, ahead: Arc<AtomicI64>, gate: Option<Gate>, inner: Box<dyn Source>) -> Wsl {
+        let name: &'static str = Box::leak(format!("{}@ssh:{}", inner.name(), r.name).into_boxed_str());
+        Wsl { name, root: r.mount.clone(), copy: Some(Copy { of: r.clone(), ahead, gate }), inner }
     }
 
     fn map(&self, mut f: Found) -> Found {
-        let linux = |p: &str| p.starts_with('/').then(|| windows_path(&self.root, p)).flatten();
+        let linux = |p: &str| match &self.copy {
+            Some(c) => c.of.local(p),
+            None => p.starts_with('/').then(|| windows_path(&self.root, p)).flatten(),
+        };
+        // What was focused when a prompt was sent is noted by this device's clock.
+        let ahead = self.copy.as_ref().map_or(0.0, |c| c.ahead.load(Ordering::Relaxed) as f64 / 1000.0);
+        f.ts -= ahead;
+        if let Kind::Prompt { sent: Some(t), .. } | Kind::Answered { asked: t, .. } = &mut f.kind {
+            *t -= ahead;
+        }
         if let Some(cwd) = f.cwd.as_ref().and_then(|c| c.to_str()).and_then(linux) {
             f.cwd = Some(cwd);
         }
@@ -75,6 +129,11 @@ impl Source for Wsl {
         // A distro that stopped since kairosd last checked shows no files, which a reader takes as every file deleted and
         // then reads a resumed session again from its start.
         if !self.root.is_dir() {
+            return Vec::new();
+        }
+        let gate = self.copy.as_ref().and_then(|c| c.gate.clone());
+        let reading = gate.as_ref().map(Gate::enter);
+        if matches!(reading, Some(None)) {
             return Vec::new();
         }
         let found = self.inner.poll();
@@ -271,6 +330,34 @@ mod tests {
         assert_eq!(got[0].cwd, Some(win("/home/ada/app")));
         assert_eq!(got[0].kind, edit(&win("/home/ada/app/src/a.rs").to_string_lossy()));
         assert_eq!(got[1].kind, edit("src/b.rs"), "a path from the session's folder is joined to its Windows path later");
+    }
+
+    #[test]
+    fn a_copied_homes_findings_carry_paths_in_the_copy_and_this_devices_time() {
+        let edit = |path: &str| Kind::AgentEdit { session: "s".into(), path: path.into(), added: 1, removed: 0 };
+        let asked = |t: f64| Kind::Answered { session: "s".into(), asked: t, why: crate::event::Ask::Question, shown_words: 1, answer_words: 0 };
+        let found = || {
+            vec![
+                Found { ts: 101.0, cwd: Some(PathBuf::from("/home/ada/app")), kind: edit("/home/ada/app/src/a.rs") },
+                Found { ts: 102.0, cwd: Some(PathBuf::from("/srv/x")), kind: edit("src/b.rs") },
+                Found { ts: 103.0, cwd: None, kind: asked(102.5) },
+            ]
+        };
+        let mount = std::env::temp_dir().join(format!("kairos-remote-mount-{}", std::process::id()));
+        let r = Remote { name: "box".into(), ssh: "box".into(), home: "/home/ada".into(), mount: mount.clone() };
+        fs::create_dir_all(&mount).unwrap();
+        let gate = Gate::new(&mount.join("x.db"));
+        let mut w = Wsl::remote(&r, Arc::new(AtomicI64::new(100_000)), Some(gate.clone()), Box::new(One(found())));
+        assert_eq!(w.name(), "claude_code@ssh:box");
+        gate.shut().unwrap();
+        assert!(w.poll().is_empty(), "nothing is read while the database is written");
+        gate.open().unwrap();
+        let got = w.poll();
+        assert_eq!((got[0].ts, got[2].ts, &got[2].kind), (1.0, 3.0, &asked(2.5)), "the machine's clock is 100 s ahead");
+        assert_eq!(got[0].cwd, Some(mount.join("app")));
+        assert_eq!(got[0].kind, edit(&mount.join("app").join("src").join("a.rs").to_string_lossy()));
+        assert_eq!(got[1].cwd, Some(PathBuf::from("/srv/x")), "outside the home stays as it is, so it finds no project");
+        let _ = fs::remove_dir_all(&mount);
     }
 
     struct Rows(PathBuf);

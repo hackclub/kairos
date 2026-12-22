@@ -16,6 +16,16 @@ use macos::listener_pid as scan;
 #[cfg(windows)]
 use windows::listener_pid as scan;
 
+/// The local port of the process's established TCP connection, like ssh's to its server.
+pub fn connected_port(pid: u32) -> Option<u16> {
+    #[cfg(target_os = "linux")]
+    return linux::connected_port(pid);
+    #[cfg(target_os = "macos")]
+    return macos::connected_port(pid);
+    #[cfg(windows)]
+    return windows::connected_port(pid);
+}
+
 const TTL: Duration = Duration::from_secs(5);
 const MAX_CACHED: usize = 32;
 

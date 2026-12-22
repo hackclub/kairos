@@ -76,6 +76,10 @@ impl Procs for LibProc {
         procargs(pid).map(|b| parse_procargs(&b)).unwrap_or_default()
     }
 
+    fn local_port(&self, pid: u32) -> Option<u16> {
+        crate::ports::connected_port(pid)
+    }
+
     // Only the user's own processes say: Terminal's `login` is root's, the shell under it is the first that does.
     fn tty(&self, pid: u32) -> Option<u64> {
         let size = size_of::<libc::proc_bsdinfo>() as c_int;

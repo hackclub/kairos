@@ -343,6 +343,7 @@ pub fn spawn(
 ) {
     reader("logs", move || {
         let mut srcs = sources::all();
+        srcs.extend(crate::remote::readers());
         let mut state: Map<String, Value> = fs::read_to_string(&state_path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())

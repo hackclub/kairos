@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::remote::home_of;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
     pub id: String,
     pub root: PathBuf,
 }
 
-const MARKERS: &[&str] = &[
+pub const MARKERS: &[&str] = &[
     "Cargo.toml", "package.json", "pyproject.toml", "go.mod", "deno.json", "build.gradle", "build.gradle.kts",
     "pom.xml", "Gemfile", "composer.json", "project.godot", "CMakeLists.txt", "Makefile", ".magicbox",
 ];
@@ -25,13 +27,16 @@ const DAY: f64 = 86400.0;
 const FORGET_EDITOR_FOLDER_SECS: f64 = 30.0 * DAY;
 
 pub fn project_of(path: &Path) -> Option<Project> {
+    if let Some(home) = home_of(path) {
+        return project_in(path, Some(&home), |_| None);
+    }
     let open = |start: &Path| EDITOR.lock().ok().and_then(|e| opened_in_editor(start, e.open(unix_now())));
     project_in(path, dirs::home_dir().as_deref(), open)
 }
 
 /// `project_of` from git and project files alone, leaving out the folders editors have open.
 pub fn project_from_files(path: &Path) -> Option<Project> {
-    project_in(path, dirs::home_dir().as_deref(), |_| None)
+    project_in(path, home_of(path).or_else(dirs::home_dir).as_deref(), |_| None)
 }
 
 // Git first, then a project marker file, then the deeper of a folder an editor has open and a folder right inside a code
@@ -39,7 +44,8 @@ pub fn project_from_files(path: &Path) -> Option<Project> {
 fn project_in(path: &Path, home: Option<&Path>, open: impl Fn(&Path) -> Option<Project>) -> Option<Project> {
     let start = if path.is_file() { path.parent()? } else { path };
     // A home folder kept in git (dotfiles) is no project, and the folders in it are as if it weren't.
-    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()).filter(|&r| !home.is_some_and(|h| same_path(r, h))) else {
+    let root = start.ancestors().take_while(|a| !home.is_some_and(|h| same_path(a, h))).find(|a| a.join(".git").exists());
+    let Some(root) = root else {
         let plain = home.and_then(|h| folder_project(start, h));
         if let Some((p, true)) = plain {
             return Some(p);
@@ -61,6 +67,9 @@ fn project_in(path: &Path, home: Option<&Path>, open: impl Fn(&Path) -> Option<P
 /// Tools that install as a git clone (nvm in ~/.nvm, Homebrew in /opt/homebrew, pyenv, asdf) are projects to git, and
 /// every program they install sits inside one. A project the person works on is under home with no hidden folder on the way.
 pub fn own_folder(root: &Path) -> bool {
+    if let Some(home) = home_of(root) {
+        return in_home(root, &home);
+    }
     dirs::home_dir().is_some_and(|home| in_home(root, &home) || home.canonicalize().is_ok_and(|real| in_home(root, &real)))
 }
 
@@ -72,6 +81,9 @@ fn in_home(root: &Path, home: &Path) -> bool {
 /// downloads into, the OS's install folders. A program that runs from there sits in a git checkout it never asked to be a project.
 /// Real projects also live outside home (D:\code, /Volumes/USB, /mnt/data), so being outside home is not enough to call it a tool folder.
 pub fn tool_folder(root: &Path) -> bool {
+    if let Some(home) = home_of(root) {
+        return !in_home(root, &home);
+    }
     let mut homes = Vec::new();
     let temp = std::env::temp_dir();
     let mut roots: Vec<PathBuf> = temp.canonicalize().into_iter().collect();
@@ -307,7 +319,8 @@ fn one_project(folder: &Path, holders: &[PathBuf]) -> bool {
 /// a synced folder that holds it, the way a folder right inside ~/Projects is one. None for a file directly in one of them or in a hidden
 /// or tool folder.
 pub fn loose_project(dir: &Path) -> Option<Project> {
-    let root = loose_root(dir, &holders())?;
+    let holders = home_of(dir).map_or_else(holders, |home| HOLDER_NAMES.iter().map(|d| home.join(d)).chain([home.clone()]).collect());
+    let root = loose_root(dir, &holders)?;
     if tool_folder(&root) || (cfg!(target_os = "macos") && root.file_name()? == "Library") {
         return None;
     }
@@ -389,6 +402,18 @@ mod tests {
         assert_eq!(at("notes"), None);
         assert_eq!(at(""), None);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_copied_home_is_a_home_of_its_own() {
+        let home = crate::remote::mount("no-such-box");
+        let id = |p: Option<Project>| p.map(|p| p.id);
+        assert_eq!(id(project_of(&home.join("projects/game/src"))).as_deref(), Some("game"));
+        assert_eq!(id(project_from_files(&home.join("projects/game/src"))).as_deref(), Some("game"));
+        assert_eq!(project_of(&home.join("notes")), None);
+        assert_eq!(id(loose_project(&home.join("notes/a"))).as_deref(), Some("notes"));
+        assert!(own_folder(&home.join("projects/game")) && !tool_folder(&home.join("projects/game")), "though the copy is in a tool's folder here");
+        assert!(tool_folder(&home.join(".cargo/registry")));
     }
 
     #[test]

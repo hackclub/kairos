@@ -62,6 +62,16 @@ Kairos is built by privacy nerds, so we care a lot about keeping your stuff on y
 - `kairos pause [30m|1h|2h|tomorrow]` / `kairos resume` pauses and resumes tracking anytime.
 - `kairos uninstall` removes Kairos (and only the plugins it installed) while keeping your local data.
 
+## Agents on a server
+
+Run Claude Code, Codex, Antigravity, OpenCode or Kilo on a Linux server over `ssh` or `mosh`? Add the server once, from the device you sit at:
+
+```sh
+kairos remote add HOST
+```
+
+You need an ssh key that signs in without asking for a password. Kairos copies the agents' logs over ssh to your device, and what's sent to Kairos stays the same as for agents you run locally. `kairos remote remove HOST` undoes it and deletes the copy.
+
 ## Self-hosting
 
 Copy `deploy/.env.example` to `deploy/.env`, fill it in, and run `deploy/deploy.sh`. It builds the server and starts it with Postgres via Docker Compose. Sign-in uses Hack Club Auth.

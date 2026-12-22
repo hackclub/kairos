@@ -73,6 +73,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 
 [dev-dependencies]
 chrono-tz = "=0.10.4"
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_UI_Accessibility"] }

@@ -10,6 +10,7 @@ use kairos_core::project::{own_folder, project_from_files, project_of, tool_fold
 use kairos_core::sources::wsl::{distro_root, windows_path};
 use kairos_core::sources::{antigravity, opencode, t3code};
 
+use crate::remote::{self, Answer};
 use crate::wsl::{self, Distros};
 
 const TERMINALS: &[&str] = &[
@@ -337,7 +338,7 @@ pub fn runs_children(name: &str, wclass: &str) -> bool {
         || lower.starts_with("jetbrains-")
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Tree {
     ppid: HashMap<u32, u32>,
     children: HashMap<u32, Vec<u32>>,
@@ -403,6 +404,22 @@ pub trait Procs {
     /// The terminal device the process runs on, where the system can tell.
     #[cfg(unix)]
     fn tty(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+    /// The local port of the process's TCP connection, where the system can tell.
+    fn local_port(&self, _pid: u32) -> Option<u16> {
+        None
+    }
+    /// The session on a machine in remotes.json that the process (ssh or mosh-client) shows.
+    fn session(&self, pid: u32) -> Option<remote::Session> {
+        remote::session(self, pid)
+    }
+    /// What the session shows, as its machine last answered.
+    fn remote(&self, s: &remote::Session) -> Answer {
+        remote::shown(s)
+    }
+    /// The ssh-agent in the process's environment, where the system can tell.
+    fn agent_socket(&self, _pid: u32) -> Option<String> {
         None
     }
     /// Whether the last keystroke went to the terminal device, where the system can tell.
@@ -675,6 +692,17 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         let project = p.cwd(a).and_then(|c| g.project(&c)).or_else(|| moved_tui_folder(p, a, opencode_tui_folder).and_then(|f| g.project(&f)));
         return (Class::AgentTerminal, project);
     }
+    // ssh or mosh-client connected to a machine in remotes.json shows a session there: classed by what it runs there, and
+    // Other while the machine hasn't answered, never by the local folder ssh was started in. Of several (tabs) it's an
+    // agent's, as with several here.
+    let sessions = desc.iter().filter_map(|&(c, _)| match p.remote(&p.session(c)?) {
+        Answer::Elsewhere => None,
+        Answer::Waiting => Some((Class::Other, None)),
+        Answer::Shows(there) => Some(classify_terminal(&there, remote::ROOT, false, "", g)),
+    });
+    if let Some(got) = sessions.max_by_key(|(class, project)| (*class == Class::AgentTerminal, project.is_some())) {
+        return got;
+    }
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
         return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.project(&c)));
@@ -701,6 +729,12 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         Some(proj) => (Class::Testing, Some(proj)),
         None => (Class::Other, None),
     }
+}
+
+#[cfg(test)]
+pub fn classify_terminal_for_test<P: Procs>(p: &P, pid: u32) -> (Class, Option<Project>) {
+    let ex = Exclusions::default();
+    classify_terminal(p, pid, false, "", &Guard { ex: &ex, hit: Cell::new(false), tested: Cell::new(None) })
 }
 
 struct GodotRun {

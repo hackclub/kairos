@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use super::reachable_locally;
 
 const LISTEN: &str = "0A";
+const ESTABLISHED: &str = "01";
 
 pub fn listener_pid(port: u16) -> Option<u32> {
     let mut inodes = HashSet::new();
@@ -25,6 +26,23 @@ pub fn listener_pid(port: u16) -> Option<u32> {
         .collect();
     pids.sort_unstable();
     pids.into_iter().find(|pid| owned_by(*pid, me) && holds_socket(*pid, &inodes))
+}
+
+pub fn connected_port(pid: u32) -> Option<u16> {
+    let inodes: HashSet<u64> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .flatten()
+        .filter_map(|fd| fs::read_link(fd.path()).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok())
+        .collect();
+    ["tcp", "tcp6"].iter().find_map(|t| established_port(&fs::read_to_string(format!("/proc/{pid}/net/{t}")).ok()?, &inodes))
+}
+
+fn established_port(table: &str, inodes: &HashSet<u64>) -> Option<u16> {
+    table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (_, hex_port) = f.get(1)?.split_once(':')?;
+        (*f.get(3)? == ESTABLISHED && inodes.contains(&f.get(9)?.parse().ok()?)).then(|| u16::from_str_radix(hex_port, 16).ok())?
+    })
 }
 
 fn owned_by(pid: u32, uid: u32) -> bool {
@@ -107,5 +125,16 @@ mod tests {
     #[test]
     fn garbage_lines_are_ignored() {
         assert!(listening_inodes("header\nnot a table row\n   0: zz:zz\n", 80).is_empty());
+    }
+
+    #[test]
+    fn finds_its_own_connection() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut child = std::process::Command::new("bash").args(["-c", &format!("exec 3<>/dev/tcp/127.0.0.1/{port}; sleep 5")]).spawn().unwrap();
+        let (_conn, peer) = server.accept().unwrap();
+        assert_eq!(connected_port(child.id()), Some(peer.port()));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

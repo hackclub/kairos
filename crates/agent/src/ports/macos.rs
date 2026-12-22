@@ -15,6 +15,7 @@ const PROC_PIDFDSOCKETINFO: c_int = 3;
 const SOCKET_FDINFO_SIZE: usize = 792;
 const SOCKINFO_TCP: i32 = 2;
 const TSI_S_LISTEN: i32 = 1;
+const TSI_S_ESTABLISHED: i32 = 4;
 const INI_IPV4: u8 = 0x1;
 const INI_IPV6: u8 = 0x2;
 const KIND: usize = 24 + 232;
@@ -58,23 +59,30 @@ fn owned_by(pid: c_int, uid: libc::uid_t) -> bool {
 }
 
 fn listens_on(pid: c_int, port: u16) -> bool {
+    sockets(pid).iter().any(|&fd| socket_info(pid, fd).and_then(|raw| listening_port(&raw)) == Some(port))
+}
+
+pub fn connected_port(pid: u32) -> Option<u16> {
+    let pid = c_int::try_from(pid).ok()?;
+    sockets(pid).iter().find_map(|&fd| socket_info(pid, fd).and_then(|raw| established_port(&raw)))
+}
+
+fn sockets(pid: c_int) -> Vec<c_int> {
     let entry = size_of::<proc_fdinfo>();
     // SAFETY: a null buffer asks libproc for the size of the descriptor table.
     let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, null_mut(), 0) };
     if needed <= 0 {
-        return false;
+        return Vec::new();
     }
     let mut fds = vec![proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; needed as usize / entry + 16];
     let bytes = (fds.len() * entry) as c_int;
     // SAFETY: the buffer is `bytes` long and exclusively ours.
     let got = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
     fds.truncate(got.max(0) as usize / entry);
-    fds.iter()
-        .filter(|fd| fd.proc_fdtype == PROX_FDTYPE_SOCKET as u32)
-        .any(|fd| tcp_listener_port(pid, fd.proc_fd) == Some(port))
+    fds.iter().filter(|fd| fd.proc_fdtype == PROX_FDTYPE_SOCKET as u32).map(|fd| fd.proc_fd).collect()
 }
 
-fn tcp_listener_port(pid: c_int, fd: c_int) -> Option<u16> {
+fn socket_info(pid: c_int, fd: c_int) -> Option<Vec<u8>> {
     // u64 words keep the buffer aligned for the kernel's 8-byte fields.
     let mut buf = [0u64; SOCKET_FDINFO_SIZE / 8];
     let bytes = (buf.len() * 8) as c_int;
@@ -84,8 +92,15 @@ fn tcp_listener_port(pid: c_int, fd: c_int) -> Option<u16> {
         return None;
     }
     // SAFETY: reinterpreting initialized u64s as bytes of the same length.
-    let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
-    listening_port(raw)
+    Some(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) }.to_vec())
+}
+
+fn established_port(raw: &[u8]) -> Option<u16> {
+    let int = |at: usize| raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(i32::from_ne_bytes);
+    if int(KIND)? != SOCKINFO_TCP || int(TCP_STATE)? != TSI_S_ESTABLISHED {
+        return None;
+    }
+    Some(u16::from_be_bytes([*raw.get(LPORT)?, *raw.get(LPORT + 1)?]))
 }
 
 fn listening_port(raw: &[u8]) -> Option<u16> {
@@ -132,6 +147,19 @@ mod tests {
         assert_eq!(listening_port(&reply(INI_IPV4, &[192, 168, 1, 5], 3000, TSI_S_LISTEN)), None);
         assert_eq!(listening_port(&reply(INI_IPV4, &[127, 0, 0, 1], 3000, 4)), None);
         assert_eq!(listening_port(&[0u8; 10]), None);
+        assert_eq!(established_port(&reply(INI_IPV4, &[127, 0, 0, 1], 52000, TSI_S_ESTABLISHED)), Some(52000));
+        assert_eq!(established_port(&reply(INI_IPV4, &[127, 0, 0, 1], 3000, TSI_S_LISTEN)), None);
+    }
+
+    #[test]
+    fn finds_its_own_connection_through_the_kernel() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut child = std::process::Command::new("bash").args(["-c", &format!("exec 3<>/dev/tcp/127.0.0.1/{port}; sleep 5")]).spawn().unwrap();
+        let (_conn, peer) = server.accept().unwrap();
+        assert_eq!(connected_port(child.id()), Some(peer.port()));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

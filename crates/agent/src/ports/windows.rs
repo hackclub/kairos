@@ -5,7 +5,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -25,8 +25,31 @@ pub fn listener_pid(port: u16) -> Option<u32> {
     owners.into_iter().find(|pid| same_user(*pid, &mine))
 }
 
+// MIB_TCP_STATE_ESTAB
+const ESTABLISHED: u32 = 5;
+
+pub fn connected_port(pid: u32) -> Option<u16> {
+    let v4 = tcp_table(AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS).and_then(|buf| {
+        // SAFETY: the buffer holds a MIB_TCPTABLE_OWNER_PID filled in by GetExtendedTcpTable.
+        let rows: &[MIB_TCPROW_OWNER_PID] = unsafe {
+            let table = &*buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+            rows(&buf, table.table.as_ptr(), table.dwNumEntries)
+        };
+        rows.iter().find(|r| r.dwOwningPid == pid && r.dwState == ESTABLISHED).map(|r| u16::from_be(r.dwLocalPort as u16))
+    });
+    v4.or_else(|| {
+        let buf = tcp_table(AF_INET6 as u32, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+        // SAFETY: the buffer holds a MIB_TCP6TABLE_OWNER_PID filled in by GetExtendedTcpTable.
+        let rows: &[MIB_TCP6ROW_OWNER_PID] = unsafe {
+            let table = &*buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+            rows(&buf, table.table.as_ptr(), table.dwNumEntries)
+        };
+        rows.iter().find(|r| r.dwOwningPid == pid && r.dwState == ESTABLISHED).map(|r| u16::from_be(r.dwLocalPort as u16))
+    })
+}
+
 fn listeners_v4(port: u16) -> Vec<u32> {
-    let Some(buf) = tcp_table(AF_INET as u32) else { return Vec::new() };
+    let Some(buf) = tcp_table(AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER) else { return Vec::new() };
     // SAFETY: the buffer holds a MIB_TCPTABLE_OWNER_PID filled in by GetExtendedTcpTable.
     let rows: &[MIB_TCPROW_OWNER_PID] = unsafe {
         let table = &*buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
@@ -40,7 +63,7 @@ fn listeners_v4(port: u16) -> Vec<u32> {
 }
 
 fn listeners_v6(port: u16) -> Vec<u32> {
-    let Some(buf) = tcp_table(AF_INET6 as u32) else { return Vec::new() };
+    let Some(buf) = tcp_table(AF_INET6 as u32, TCP_TABLE_OWNER_PID_LISTENER) else { return Vec::new() };
     // SAFETY: the buffer holds a MIB_TCP6TABLE_OWNER_PID filled in by GetExtendedTcpTable.
     let rows: &[MIB_TCP6ROW_OWNER_PID] = unsafe {
         let table = &*buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
@@ -61,13 +84,13 @@ unsafe fn rows<'a, T>(buf: &'a [u64], first: *const T, count: u32) -> &'a [T] {
 }
 
 // u64 words keep the buffer aligned for the table structs.
-fn tcp_table(family: u32) -> Option<Vec<u64>> {
+fn tcp_table(family: u32, class: TCP_TABLE_CLASS) -> Option<Vec<u64>> {
     let mut size = 0u32;
     for _ in 0..4 {
         let mut buf = vec![0u64; (size as usize).div_ceil(8).max(8)];
         // SAFETY: `buf` is at least `size` bytes; a too-small buffer is reported through `size`.
         let status = unsafe {
-            GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
+            GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, family, class, 0)
         };
         match status {
             NO_ERROR => return Some(buf),

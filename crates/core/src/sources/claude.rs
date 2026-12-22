@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
@@ -10,6 +11,7 @@ use super::{string_words, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind, Permissions};
 use crate::parse::{timestamp, unwrap_pastes, user_line, UserLine};
 use crate::project::project_of;
+use crate::remote::Remote;
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
@@ -94,6 +96,10 @@ fn cowork_folder(p: &Path) -> Option<PathBuf> {
     meta.get("userSelectedFolders")?.as_array()?.iter().find_map(|f| f.as_str()).map(PathBuf::from)
 }
 
+/// Where a folder that a log from another system names is on this device: one in a WSL distro, or on a machine reached
+/// over ssh.
+pub(crate) type Here = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 pub(crate) fn started_name(log: &Path) -> Option<String> {
     log.parent()?.file_name()?.to_str().map(str::to_string)
 }
@@ -101,11 +107,11 @@ pub(crate) fn started_name(log: &Path) -> Option<String> {
 /// The folder a turn is filed under. A log's cwd follows the agent's `cd`, while the window it was typed in stays where
 /// the session started, and Claude Code names the log's folder after that start folder: turns are filed there while the
 /// cwd is inside it. Not when the start folder has no project (a home, ~/Projects, the Desktop): a terminal there shows
-/// none and fits any turn, so the folder the agent moved to names it. `distro` is the WSL distro a log's Linux folders are in.
-pub(crate) fn filed_under(started: Option<&str>, cwd: &Path, distro: Option<&Path>) -> PathBuf {
+/// none and fits any turn, so the folder the agent moved to names it. `here` says where a folder in the log is on this device.
+pub(crate) fn filed_under(started: Option<&str>, cwd: &Path, here: Option<&Here>) -> PathBuf {
     let start = cwd.ancestors().find(|a| started.is_some_and(|s| log_folder_name(a) == s));
-    let has_project = |folder: &Path| match distro {
-        Some(root) => windows_path(root, &folder.to_string_lossy()).is_some_and(|f| project_of(&f).is_some()),
+    let has_project = |folder: &Path| match here {
+        Some(here) => here(&folder.to_string_lossy()).is_some_and(|f| project_of(&f).is_some()),
         None => project_of(folder).is_some(),
     };
     start.filter(|s| has_project(s)).unwrap_or(cwd).to_path_buf()
@@ -122,7 +128,7 @@ struct Turn {
     cwd: Option<PathBuf>,
     folder: Option<PathBuf>,
     started: Option<String>,
-    distro: Option<PathBuf>,
+    here: Option<Here>,
     armed: bool,
     open: bool,
     last_ts: f64,
@@ -178,7 +184,7 @@ impl Turn {
     }
 
     fn start(&self) -> Option<PathBuf> {
-        Some(filed_under(self.started.as_deref(), self.cwd.as_ref()?, self.distro.as_deref()))
+        Some(filed_under(self.started.as_deref(), self.cwd.as_ref()?, self.here.as_ref()))
     }
 
     // An open turn that keeps what belongs to the log rather than the turn.
@@ -188,7 +194,7 @@ impl Turn {
             cwd: self.cwd.take(),
             folder: self.folder.take(),
             started: self.started.take(),
-            distro: self.distro.take(),
+            here: self.here.take(),
             commands: std::mem::take(&mut self.commands),
             restoring: std::mem::take(&mut self.restoring),
             asks: std::mem::take(&mut self.asks),
@@ -251,7 +257,7 @@ pub struct Claude {
     history: History,
     t3: T3Code,
     seen: Seen,
-    distro: Option<PathBuf>,
+    here: Option<Here>,
     // Set by `start_at`: the first poll reads whole files, of which only what's newer is reported.
     cut: Option<f64>,
 }
@@ -263,7 +269,12 @@ impl Claude {
 
     /// Claude Code inside the WSL distro at `distro`: T3 Code on Windows starts its sessions on Windows.
     pub fn in_wsl(roots: Vec<PathBuf>, distro: PathBuf) -> Claude {
-        Claude { distro: Some(distro), ..Claude::without_t3(roots) }
+        Claude { here: Some(Arc::new(move |p| windows_path(&distro, p))), ..Claude::without_t3(roots) }
+    }
+
+    /// Claude Code on the machine `r`, read from the copy of its logs kept here.
+    pub fn on_remote(roots: Vec<PathBuf>, r: Remote) -> Claude {
+        Claude { here: Some(Arc::new(move |p| r.local(p))), ..Claude::without_t3(roots) }
     }
 
     pub fn without_t3(roots: Vec<PathBuf>) -> Claude {
@@ -278,14 +289,14 @@ impl Claude {
             held: HashMap::new(),
             t3,
             seen: Seen::default(),
-            distro: None,
+            here: None,
             cut: None,
         }
     }
 
     fn poll_at(&mut self, now: f64) -> Vec<Found> {
         let mut out = Vec::new();
-        let (turns, held, t3, seen, distro) = (&mut self.turns, &mut self.held, &mut self.t3, &mut self.seen, &self.distro);
+        let (turns, held, t3, seen, here) = (&mut self.turns, &mut self.held, &mut self.t3, &mut self.seen, &self.here);
         self.tail.poll(|path, line| {
             let Ok(e) = serde_json::from_str::<Value>(line) else { return };
             // `/branch` copies a session's lines into a new one, each saying what it was forked from. Skipping them
@@ -293,7 +304,7 @@ impl Claude {
             if e.get("forkedFrom").is_some() {
                 return;
             }
-            let turn = turns.entry(path.to_path_buf()).or_insert_with(|| Turn { distro: distro.clone(), ..Turn::new(path) });
+            let turn = turns.entry(path.to_path_buf()).or_insert_with(|| Turn { here: here.clone(), ..Turn::new(path) });
             if let Some(lines) = held.get_mut(path) {
                 lines.push_back(e);
             } else if sdk_prompt(turn, &e).is_some() {
@@ -306,9 +317,9 @@ impl Claude {
         self.held.retain(|p, _| p.exists());
         // After the transcripts, so a prompt just read finds its history line.
         self.history.refresh();
-        let (turns, history, t3, seen, distro) = (&mut self.turns, &self.history, &mut self.t3, &mut self.seen, &self.distro);
+        let (turns, history, t3, seen, here) = (&mut self.turns, &self.history, &mut self.t3, &mut self.seen, &self.here);
         for (path, lines) in &mut self.held {
-            let turn = turns.entry(path.clone()).or_insert_with(|| Turn { distro: distro.clone(), ..Turn::new(path) });
+            let turn = turns.entry(path.clone()).or_insert_with(|| Turn { here: here.clone(), ..Turn::new(path) });
             while let Some(e) = lines.pop_front() {
                 let typed = match sdk_prompt(turn, &e) {
                     Some((session, ts)) => match history.typed(session, ts) {
@@ -767,7 +778,7 @@ impl Source for Claude {
         }
         for (p, t) in state.get("turns").and_then(Value::as_object).into_iter().flatten() {
             let path = PathBuf::from(p);
-            let turn = Turn { distro: self.distro.clone(), ..Turn::load(&path, t) };
+            let turn = Turn { here: self.here.clone(), ..Turn::load(&path, t) };
             self.turns.insert(path, turn);
         }
     }
