@@ -142,8 +142,12 @@ impl Server {
 
     /// What a person does once.
     pub fn set_up(&self, scenario: &str, kairosd: &Path, kd: &Path) -> Result<()> {
-        let words: &[&str] = if scenario == "ssh-add" { &["remote", "add", "box"] } else { &["remote", "on"] };
-        self.kairos(words, kairosd, kd, |_| true)
+        if scenario == "ssh-add" {
+            return self.kairos(&["remote", "add", "box"], kairosd, kd, |_| true);
+        }
+        // What kairosd writes once it's on in settings. The run's kairosd has no account to follow.
+        fs::create_dir_all(kd)?;
+        fs::write(kd.join("remotes.json"), r#"{"on":true,"machines":[]}"#).context("remotes.json")
     }
 
     pub fn doctor(&self, kairosd: &Path, kd: &Path) -> Result<()> {
