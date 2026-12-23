@@ -86,8 +86,10 @@ pub enum Titled<'a> {
     Unknown,
 }
 
-/// What a thread with nothing sent yet is called. It is in no store.
-const DRAFT: &str = "New thread";
+/// What a thread with nothing sent yet is called, in each language T3 Code has. It is in no store.
+const DRAFTS: [&str; 11] = [
+    "New thread", "Neuer Thread", "Nouveau fil", "Nova thread", "Nowy wątek", "Nuevo hilo", "Ny tråd", "Новый тред", "新しいスレッド", "新建会话", "새 스레드",
+];
 
 /// The project a T3 Code window title names: `project / thread`, or `thread - project` (after a status and a colon)
 /// with the screen reader title on. `Unknown` unless exactly one folder fits.
@@ -102,7 +104,7 @@ pub fn titled<'a>(title: &str, projects: &'a [Listed]) -> Titled<'a> {
             continue;
         }
         let known = |t: &str| after == Some(t) || before.is_some_and(|b| b == t || b.strip_suffix(t).is_some_and(|status| status.ends_with(": ")));
-        fits.push((&p.folder, known(DRAFT) || p.threads.as_ref().is_none_or(|all| all.iter().any(|t| known(t)))));
+        fits.push((&p.folder, DRAFTS.iter().any(|t| known(t)) || p.threads.as_ref().is_none_or(|all| all.iter().any(|t| known(t)))));
     }
     let one = |here: bool| {
         let mut folders = fits.iter().filter(|f| f.1 == here).map(|f| f.0);
@@ -472,6 +474,7 @@ pub(crate) mod tests {
         assert_eq!(titled("web / Fix the login", &all), here("/w/web"));
         assert_eq!(titled("Working: Fix the login - web", &all), here("/w/web"));
         assert_eq!(titled("web / New thread", &all), here("/w/web"));
+        assert_eq!(titled("web / Neuer Thread", &all), here("/w/web"));
         assert_eq!(titled("web / Fix the logout", &all), there("/w/web"));
         assert_eq!(titled("Working: Fix the logout - web", &all), there("/w/web"));
         assert_eq!(titled("empty / Fix the login", &all), there("/w/empty"));
