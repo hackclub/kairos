@@ -1854,7 +1854,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
                 screenshot(&p.run.join("opencode-before.png"));
                 person.tab()?;
                 sleep(Duration::from_millis(300));
-                if !crate::older(&version, "2.6.6") {
+                // On a Mac one more, two land on Cancel.
+                let more = if crate::older(&version, "2.6.6") { 0 } else if OS == "macos" { 2 } else { 1 };
+                for _ in 0..more {
                     person.tab()?;
                     sleep(Duration::from_millis(300));
                 }
