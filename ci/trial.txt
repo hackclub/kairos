@@ -1,9 +1,0 @@
-opencode-desktop latest
-codex-app latest
-claude-desktop latest
-opencode-desktop latest
-codex-app latest
-claude-desktop latest
-opencode-desktop latest
-codex-app latest
-claude-desktop latest
