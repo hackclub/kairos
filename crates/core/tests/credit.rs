@@ -1130,7 +1130,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V17);
+    assert_eq!(Rule::CURRENT, Rule::V16);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));
