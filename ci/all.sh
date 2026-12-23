@@ -33,7 +33,15 @@ while read -r harness version scenario <&3; do
   line=$((line + 1))
   [ $((line % ${SHARDS:-1})) -eq "${SHARD:-0}" ] || continue
   windows "before $harness $version $scenario"
-  "./target/release/lab$exe" run "$harness" "$version" --kairosd "dist/$target/kairosd$exe" --scenario "${scenario:-basic}" --work "$work" --save saved "$@" > out.txt 2>&1 || failed=1
+  # A run the lab itself couldn't finish (an app that never opened, a window that got no keys) says nothing about Kairos,
+  # so it gets a second go. A run that finished and FAILs a check never does.
+  for try in 1 2; do
+    ok=1
+    "./target/release/lab$exe" run "$harness" "$version" --kairosd "dist/$target/kairosd$exe" --scenario "${scenario:-basic}" --work "$work" --save saved "$@" > out.txt 2>&1 || ok=0
+    if [ "$ok" = 1 ] || [ "$try" = 2 ] || grep -q '^FAIL' out.txt; then break; fi
+    echo "RETRY $harness $version ${scenario:-basic}: $(grep '^lab: ' out.txt | grep -v 'run folder\|: a system dialog\|: confirming\|: in VS Code\|pressed Enter again' | tail -1 | cut -c 1-200)" | tee -a result.txt
+  done
+  [ "$ok" = 1 ] || failed=1
   # The screen or page a run gave up on is kept, indented, under its line.
   awk '/^(PASS|FAIL|SKIP|lab:|  )/ { print; s = /^lab: .*(Screen|Page):/; next } s { print "  | " $0 }' out.txt > part.txt
   if [ -s part.txt ]; then cat part.txt; else tail -20 out.txt | tee part.txt; fi

@@ -998,6 +998,7 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
         screenshot(&run.join("picker1.png"));
         person.go_to_folder()?;
         sleep(Duration::from_secs(2));
+        screenshot(&run.join("picker-goto.png"));
         person.type_text(&folder.to_string_lossy())?;
         sleep(Duration::from_secs(1));
         screenshot(&run.join("picker2.png"));
@@ -1845,6 +1846,11 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
                 // button focused, so the first Tab lands on Cancel.
                 eprintln!("lab: confirming opencode-desktop link {}", link(&p.project));
                 mac_allow(&p.run);
+                if OS == "macos" {
+                    // Rune takes no link from its arguments there.
+                    open_link(&exe, &link(&p.project), &p.home, &p.run)?;
+                    sleep(Duration::from_secs(3));
+                }
                 screenshot(&p.run.join("opencode-before.png"));
                 person.tab()?;
                 sleep(Duration::from_millis(300));

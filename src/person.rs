@@ -215,6 +215,7 @@ fn keys(k: Key) -> Result<()> {
     extern "C" {
         fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
         fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, text: *const u16);
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
     }
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -232,6 +233,8 @@ fn keys(k: Key) -> Result<()> {
         unsafe {
             let e = CGEventCreateKeyboardEvent(null(), code, down);
             anyhow::ensure!(!e.is_null(), "CGEventCreateKeyboardEvent failed");
+            // Command and Shift from go_to_folder stay on for new events, and every letter has the A key's code.
+            CGEventSetFlags(e, 0);
             if !text.is_empty() {
                 CGEventKeyboardSetUnicodeString(e, text.len(), text.as_ptr());
             }
