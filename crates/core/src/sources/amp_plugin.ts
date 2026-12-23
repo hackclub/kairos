@@ -16,10 +16,12 @@ function send(event: object) {
 }
 
 export default function (amp: PluginAPI) {
-	const typed = new Set<string>()
+	const typed = new Map<string, Promise<boolean>>()
 	const working = new Set<string>()
+	const seen = new Set<string>()
+	let runner: Promise<boolean> | undefined
 	let version: string | undefined
-	if (/^amp(\.exe)?$/i.test(basename(process.execPath))) {
+	if (/^amp(-executor)?(\.exe)?$/i.test(basename(process.execPath))) {
 		amp.$`${process.execPath} --version`.then(
 			r => (version = r.stdout.trim().split(/\s+/)[0] || undefined),
 			() => {},
@@ -30,23 +32,59 @@ export default function (amp: PluginAPI) {
 		return { ts: Date.now() / 1000, thread, root: root ? amp.helpers.filePathFromURI(root) : null }
 	}
 
-	amp.on('agent.start', async event => {
+	// Amp's desktop app runs its threads in an `amp --no-tui` of its own. `amp -x` has no screen either, but is a script's.
+	const isRunner = () =>
+		(runner ??= (async () => {
+			if (process.env.AMP_RUNNER_SUPERVISOR_PID || /^amp-executor/i.test(basename(process.execPath))) return true
+			if (process.platform === 'win32') return false
+			const args = (await amp.$`ps -ww -o args= -p ${process.ppid}`).stdout
+			return /\s--no-tui(\s|$)/.test(args) && !/\s(-x|--execute)(\s|$)/.test(args)
+		})().catch(() => false))
+
+	// A prompt reaches a runner seconds after it was sent, a thread's first one the latest. A thread's id starts with the
+	// time it was made.
+	const sentAt = (id: string, first: boolean, created: string | undefined, now: number) => {
+		const at = created ? Date.parse(created) : first ? parseInt(id.slice(2, 10) + id.slice(11, 15), 16) : NaN
+		return at <= now && now - at < 60_000 ? at / 1000 : undefined
+	}
+
+	const within = <T>(ms: number, work: Promise<T>, late: T) =>
+		Promise.race([work, new Promise<T>(done => setTimeout(() => done(late), ms))])
+
+	amp.on('agent.start', async (event, ctx) => {
 		const id = event.thread.id
+		const first = !seen.has(id)
+		seen.add(id)
 		working.delete(id)
-		// A prompt counts when its thread is the one on screen: `amp -x` and subagent threads have none.
-		if (event.changesWorkflow || amp.activeThread.current?.id !== id) {
-			typed.delete(id)
+		typed.delete(id)
+		if (event.changesWorkflow) return {}
+		const prompt = { ev: 'prompt', ...base(id), text: event.message, version }
+		const active = amp.activeThread.current
+		if (active) {
+			// The thread on screen is the person's, any other one in a terminal is a subagent's.
+			if (active.id === id) {
+				typed.set(id, Promise.resolve(true))
+				send(prompt)
+			}
 			return {}
 		}
-		typed.add(id)
-		send({ ev: 'prompt', ...base(id), text: event.message, version })
+		// Not awaited, so the agent never waits for Kairos.
+		const now = Date.now()
+		const remote = async () => {
+			if (!(await isRunner()) || (await ctx.thread.parentThreadID())) return false
+			const said = await ctx.thread.messages({ limit: 5 }).catch(() => [])
+			const created = said.find(m => m.id === event.id)?.createdAt
+			send({ ...prompt, via: 'app', sent: sentAt(id, first, created, now) })
+			return true
+		}
+		typed.set(id, within(5000, remote().catch(() => false), false))
 		return {}
 	})
 
 	amp.on('tool.result', async event => {
 		const id = event.thread.id
 		// Like the other harnesses, the agent counts as working from its first tool.
-		if (typed.has(id) && !working.has(id)) {
+		if (!working.has(id) && (await typed.get(id))) {
 			working.add(id)
 			send({ ev: 'start', ...base(id) })
 		}
@@ -60,7 +98,9 @@ export default function (amp: PluginAPI) {
 	amp.on('agent.end', async event => {
 		const id = event.thread.id
 		working.delete(id)
-		if (!typed.delete(id)) return
+		const mine = typed.get(id)
+		typed.delete(id)
+		if (!(await mine)) return
 		const reply: string[] = []
 		let tools = 0
 		let model: string | undefined

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{snapshot, uri_path, work, words, Found, Source, Tail};
-use crate::event::Kind;
+use crate::event::{App, Kind};
 use crate::secret::prompt_hash;
 use crate::{exclude, paths, prompt_shape, prompt_stats};
 
@@ -121,10 +121,10 @@ fn facts(v: &Value) -> Vec<Found> {
                     session: session.to_string(),
                     shape: Some(prompt_shape(prompt)),
                     version: text("version").map(str::to_string),
-                    via: None,
+                    via: (text("via") == Some("app")).then_some(App::AmpApp),
                     permissions: None,
                     text_hash: prompt_hash(session, prompt),
-                    sent: None,
+                    sent: v.get("sent").and_then(Value::as_f64),
                 },
             });
         }
@@ -292,6 +292,17 @@ mod tests {
         let written = fs::read_to_string(dir.join("2026-11-24.jsonl")).unwrap();
         assert!(written.contains(r#""kind":"prompt""#) && !written.contains("parser"), "{written}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prompt_from_the_desktop_app_says_so_and_when_it_was_sent() {
+        let via = |body: &str| match &of(body)[0].kind {
+            Kind::Prompt { via, sent, .. } => (*via, *sent),
+            k => panic!("{k:?}"),
+        };
+        assert_eq!(via(r#""ev":"prompt","text":"hi","via":"app","sent":1795554330.5"#), (Some(App::AmpApp), Some(1795554330.5)));
+        assert_eq!(via(r#""ev":"prompt","text":"hi","via":"app""#), (Some(App::AmpApp), None));
+        assert_eq!(via(r#""ev":"prompt","text":"hi""#), (None, None));
     }
 
     #[test]
