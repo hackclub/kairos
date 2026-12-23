@@ -250,10 +250,14 @@ fn toplevel_terminal_is_learned_by_typing() {
 #[test]
 #[ignore = "needs labwc, Wayfire or COSMIC with Xwayland, see tests/linux-desktops"]
 fn toplevel_xwayland_windows() {
-    let _a = xterm("kairos-a");
+    let a = xterm("kairos-a");
     std::thread::sleep(Duration::from_secs(3));
     let b = xterm("kairos-b");
     std::thread::sleep(Duration::from_secs(3));
+    // A sandboxed program gives the number it has inside, which is some other process outside.
+    let window = tool("xdotool", &["search", "--name", "kairos-b"]);
+    let window = window.lines().next().expect("the second window");
+    tool("xprop", &["-id", window, "-f", "_NET_WM_PID", "32c", "-set", "_NET_WM_PID", &a.pid().to_string()]);
     let (tx, rx) = mpsc::channel();
     let _run = toplevel_backend(tx);
     assert_eq!(foreground_with_pid(&rx, b.pid()).title, "kairos-b");

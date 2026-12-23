@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use crate::platform::Foreground;
 const BLINK: Duration = Duration::from_millis(60);
 const POLL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(15);
+const X_ANSWERS_IN: Duration = Duration::from_secs(2);
 const QUICK_TRIES: u32 = 5;
 // Seconds between looks at which shells the terminals run, while it isn't known whose window is in front.
 const RESCAN: Duration = Duration::from_secs(5);
@@ -59,7 +60,9 @@ struct Proc {
     started: f64,
     names: Vec<String>,
     exe: Option<PathBuf>,
-    /// The systemd unit a desktop or Flatpak started it in.
+    /// The Flatpak app it runs in.
+    flatpak: Option<String>,
+    /// The systemd unit a desktop started it in.
     unit: String,
 }
 
@@ -69,6 +72,7 @@ struct Launcher {
     name: Option<String>,
     /// The folder the app is installed in, when it has one of its own.
     folder: Option<PathBuf>,
+    flatpak: Option<String>,
 }
 
 fn base(path: &str) -> String {
@@ -125,19 +129,20 @@ fn squash(name: &str) -> String {
     name.chars().filter(|c| !matches!(c, '-' | '_' | ' ')).collect()
 }
 
+/// The names to look for, the surest first.
 fn wanted(app_id: &str, launcher: &Launcher) -> Vec<String> {
     if let Some(name) = known_as(app_id) {
         return vec![name.to_string()];
     }
     let id = normalize(app_id);
     let last = id.rsplit('.').next().filter(|l| id.matches('.').count() >= 2 && !VAGUE.contains(l)).map(str::to_string);
-    let mut out: Vec<String> = [Some(id), last, launcher.name.clone()].into_iter().flatten().filter(|n| !n.is_empty()).collect();
+    let mut out: Vec<String> = [Some(id), launcher.name.clone(), last].into_iter().flatten().filter(|n| !n.is_empty()).collect();
     out.dedup();
     out
 }
 
-/// `app-flatpak-org.mozilla.firefox-4242.scope`, `app-cosmic-foot-4242.scope`, `app-foot@6b2f.service`.
-fn unit_is(unit: &str, app_id: &str, by: &str) -> bool {
+/// `app-org.gnome.Calculator-4242.scope`, `app-cosmic-foot-4242.scope`, `app-foot@6b2f.service`.
+fn unit_is(unit: &str, app_id: &str) -> bool {
     let Some(rest) = unit.strip_prefix("app-") else { return false };
     let id = match (rest.strip_suffix(".scope"), rest.strip_suffix(".service")) {
         (Some(s), _) => s.rsplit_once('-').map(|(id, _)| id),
@@ -145,8 +150,7 @@ fn unit_is(unit: &str, app_id: &str, by: &str) -> bool {
         _ => None,
     };
     let Some(id) = id.map(|i| i.replace("\\x2d", "-")) else { return false };
-    let Some(id) = id.strip_prefix(by) else { return false };
-    id.eq_ignore_ascii_case(app_id) || (by.is_empty() && id.split_once('-').is_some_and(|(_, i)| i.eq_ignore_ascii_case(app_id)))
+    id.eq_ignore_ascii_case(app_id) || id.split_once('-').is_some_and(|(_, i)| i.eq_ignore_ascii_case(app_id))
 }
 
 /// The ones connected to the desktop: of the processes found, or of those they started when they're only wrappers.
@@ -172,17 +176,20 @@ fn find<'a>(app_id: &str, launcher: &Launcher, procs: &'a [Proc], clients: Optio
         return Vec::new();
     }
     let want = wanted(app_id, launcher);
-    let squashed: Vec<String> = want.iter().map(|w| squash(w)).collect();
     let want_refs: Vec<&str> = want.iter().map(String::as_str).collect();
     let id = normalize(app_id);
-    let ways: [&dyn Fn(&Proc) -> bool; 6] = [
-        &|p| unit_is(&p.unit, app_id, "flatpak-") && !p.names.first().is_some_and(|n| SANDBOX.contains(&n.as_str())),
-        &|p| p.names.iter().any(|n| squashed.contains(&squash(n))),
-        &|p| launcher.folder.as_ref().is_some_and(|f| p.exe.as_ref().is_some_and(|e| e.starts_with(f))),
-        &|p| p.names.iter().any(|n| is_one_of(&want_refs, n)),
-        &|p| p.names.iter().any(|n| n.len() > 2 && !is_interpreter(n) && is_one_of(&[n.as_str()], &id)),
-        &|p| unit_is(&p.unit, app_id, ""),
-    ];
+    let mut ways: Vec<Box<dyn Fn(&Proc) -> bool + '_>> = vec![Box::new(|p| {
+        let ours = p.flatpak.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(app_id) || launcher.flatpak.as_ref() == Some(f));
+        ours && !p.names.first().is_some_and(|n| SANDBOX.contains(&n.as_str()))
+    })];
+    for w in &want {
+        let w = squash(w);
+        ways.push(Box::new(move |p| p.names.iter().any(|n| squash(n) == w)));
+    }
+    ways.push(Box::new(|p| launcher.folder.as_ref().is_some_and(|f| p.exe.as_ref().is_some_and(|e| e.starts_with(f)))));
+    ways.push(Box::new(|p| p.names.iter().any(|n| is_one_of(&want_refs, n))));
+    ways.push(Box::new(|p| p.names.iter().any(|n| n.len() > 2 && !is_interpreter(n) && is_one_of(&[n.as_str()], &id))));
+    ways.push(Box::new(|p| unit_is(&p.unit, app_id)));
     for way in ways {
         let mut found: Vec<&Proc> = procs.iter().filter(|p| way(p)).collect();
         if let Some(c) = clients {
@@ -300,11 +307,14 @@ fn launched(exec: &str, resolve: impl Fn(&str) -> Option<PathBuf>) -> Launcher {
     let mut words = exec_words(exec).into_iter().skip_while(|w| base(w) == "env" || (w.contains('=') && !w.starts_with('/')));
     let Some(first) = words.next() else { return Launcher::default() };
     let name = base(&first);
+    if name == "flatpak" {
+        return Launcher { flatpak: words.find(|w| w != "run" && !w.starts_with('-')), ..Launcher::default() };
+    }
     if SANDBOX.contains(&name.as_str()) || is_interpreter(&name) {
         let script = words.find(|w| !w.starts_with('-') && !w.starts_with('%')).map(|w| stem(&base(&w)).to_string());
-        return Launcher { name: script.filter(|_| name != "flatpak"), folder: None };
+        return Launcher { name: script, ..Launcher::default() };
     }
-    Launcher { name: Some(stem(&name).to_string()), folder: resolve(&first).and_then(|p| own_folder(&p)) }
+    Launcher { name: Some(stem(&name).to_string()), folder: resolve(&first).and_then(|p| own_folder(&p)), flatpak: None }
 }
 
 fn launcher_folders() -> Vec<PathBuf> {
@@ -350,6 +360,13 @@ fn started(pid: u32) -> Option<f64> {
     Some(ticks as f64 / if per_sec > 0 { per_sec as f64 } else { 100.0 })
 }
 
+/// The app id in the file Flatpak puts at the root of every sandbox.
+fn flatpak(pid: u32) -> Option<String> {
+    let info = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    let app = info.split("[Application]").nth(1)?.lines().skip(1).take_while(|l| !l.starts_with('[')).find_map(|l| l.strip_prefix("name="))?;
+    Some(app.trim().to_string())
+}
+
 /// Every process of this user but kairosd.
 fn processes(procs: &ProcFs) -> Vec<Proc> {
     use crate::classify::Procs;
@@ -369,6 +386,7 @@ fn processes(procs: &ProcFs) -> Vec<Proc> {
                 started: started(pid)?,
                 names: named(exe.as_deref().and_then(Path::to_str), comm.trim(), &procs.cmdline(pid)),
                 exe,
+                flatpak: flatpak(pid),
                 unit: cgroup.lines().last().and_then(|l| l.rsplit('/').next()).unwrap_or_default().to_string(),
             })
         })
@@ -394,6 +412,27 @@ struct Shells {
     devices: Vec<(u32, u64, Vec<u32>)>,
 }
 
+/// Which terminal each window was typed in. An app's windows are only told apart from its own terminals, so a look at
+/// one app says nothing about what was learned for another.
+#[derive(Default)]
+struct Typed {
+    learner: Learner,
+    apps: Vec<String>,
+}
+
+impl Typed {
+    fn terminal(&mut self, window: u64, app_id: &str, devices: &[(u32, u64, Vec<u32>)], read_at: impl Fn(u64) -> Option<f64>) -> Option<u32> {
+        let app = self.apps.iter().position(|a| a == app_id).unwrap_or_else(|| {
+            self.apps.push(app_id.to_string());
+            self.apps.len() - 1
+        }) as u32;
+        let times: Vec<(u64, &[u32], Option<f64>)> = devices.iter().map(|(_, tty, tops)| (*tty, tops.as_slice(), read_at(*tty))).collect();
+        self.learner.poll(app, window, true, &times);
+        let shown = self.learner.shown(app, window)?;
+        devices.iter().find(|(_, tty, _)| *tty == shown).map(|(pid, ..)| *pid)
+    }
+}
+
 struct Owners {
     env: SessionEnv,
     socket: PathBuf,
@@ -401,10 +440,12 @@ struct Owners {
     windows: Windows,
     last_front: u64,
     known: HashMap<u64, Known>,
-    learner: Learner,
+    typed: Typed,
     shells: Option<Shells>,
     polled: Instant,
     told: HashSet<String>,
+    /// A question to Xwayland it hasn't answered in time.
+    asked: Option<Receiver<Option<u32>>>,
 }
 
 impl Owners {
@@ -412,7 +453,7 @@ impl Owners {
         // Some desktops leave no window in front for a moment and come back to the same one.
         if let Some(id) = windows.front().map(|w| w.id).filter(|id| *id != self.last_front) {
             self.last_front = id;
-            self.learner.front_changed(now());
+            self.typed.learner.front_changed(now());
         }
         self.known.retain(|id, _| windows.open.iter().any(|w| w.id == *id));
         let at = since_boot();
@@ -437,7 +478,8 @@ impl Owners {
     /// Looks for the owners not known yet: of windows just opened, while what started them is still new, and of the one
     /// in front.
     fn look(&mut self) {
-        for k in self.known.values_mut() {
+        // A program that only told a running one to open the window is gone soon after.
+        if let Some(k) = self.front().and_then(|id| self.known.get_mut(&id)) {
             if k.owner.is_some_and(|(pid, at)| started(pid) != Some(at)) {
                 *k = Known { app_id: std::mem::take(&mut k.app_id), opened: k.opened, ..Known::default() };
             }
@@ -463,8 +505,8 @@ impl Owners {
         for w in due {
             let owned = self.owned(w.id);
             let opened = self.known.get(&w.id).and_then(|k| k.opened);
-            let through_x = || (x_runs && Some(w.id) == front).then(|| x_owner(&self.env, &w)).flatten();
-            let owner = through_x().map(Owner::Is).unwrap_or_else(|| {
+            let through_x = if x_runs && Some(w.id) == front { self.ask_x(&w) } else { None };
+            let owner = through_x.filter(|pid| all.iter().any(|p| p.pid == *pid)).map(Owner::Is).unwrap_or_else(|| {
                 match settle(&find(&w.app_id, &launcher(&w.app_id, &self.folders), &all, clients.as_ref()), &owned, opened) {
                     Owner::Unknown => clients.as_ref().map_or(Owner::Unknown, |c| newcomer(&all, c, &owned, opened)),
                     found => found,
@@ -484,7 +526,7 @@ impl Owners {
                 }
                 Owner::Unknown => {
                     if k.tries == QUICK_TRIES && self.told.len() < 100 && self.told.insert(w.app_id.clone()) {
-                        diag!("kairosd: can't tell which program the window {:?} belongs to", w.app_id);
+                        diag!("kairosd: can't tell which program a window belongs to");
                     }
                 }
             }
@@ -505,10 +547,20 @@ impl Owners {
             self.shells = Some(Shells { at: Instant::now(), of: k.terminals.clone(), devices });
         }
         let devices = self.shells.as_ref().map(|s| s.devices.as_slice()).unwrap_or_default();
-        let times: Vec<(u64, &[u32], Option<f64>)> = devices.iter().map(|(_, tty, tops)| (*tty, tops.as_slice(), tty_atime(*tty))).collect();
-        self.learner.poll(0, id, true, &times);
-        let shown = self.learner.shown(0, id);
-        k.owner = devices.iter().find(|(_, tty, _)| Some(*tty) == shown).and_then(|(pid, ..)| Some((*pid, started(*pid)?)));
+        k.owner = self.typed.terminal(id, &k.app_id, devices, tty_atime).and_then(|pid| Some((pid, started(pid)?)));
+    }
+
+    /// X calls have no timeout, and a stuck Xwayland mustn't hold up the windows that don't use it.
+    fn ask_x(&mut self, w: &Window) -> Option<u32> {
+        if self.asked.as_ref().is_some_and(|rx| rx.try_recv() == Err(TryRecvError::Empty)) {
+            return None;
+        }
+        let (tx, rx) = channel();
+        let (env, w) = (self.env.clone(), w.clone());
+        thread::spawn(move || tx.send(x_owner(&env, &w)));
+        let answer = rx.recv_timeout(X_ANSWERS_IN);
+        self.asked = (answer == Err(RecvTimeoutError::Timeout)).then_some(rx);
+        answer.ok().flatten()
     }
 
     fn report(&self) -> Option<Foreground> {
@@ -526,7 +578,8 @@ impl Owners {
         match self.front().and_then(|id| self.known.get(&id)) {
             Some(k) if !k.terminals.is_empty() => POLL.saturating_sub(self.polled.elapsed()).max(BLINK),
             Some(k) if k.owner.is_none() => k.next.map_or(POLL, |at| at.saturating_duration_since(Instant::now()).max(BLINK)),
-            _ => IDLE,
+            Some(_) => RETRY,
+            None => IDLE,
         }
     }
 }
@@ -534,8 +587,9 @@ impl Owners {
 /// A window of a program that runs through Xwayland, which knows its process.
 fn x_owner(env: &SessionEnv, w: &Window) -> Option<u32> {
     let x = x11::connect(env).ok()?;
-    let front = x.window_info(x.active_window()?)?;
-    (front.pid > 0 && front.wclass.eq_ignore_ascii_case(&w.app_id) && front.title == w.title).then_some(front.pid)
+    let active = x.active_window()?;
+    let front = x.window_info(active)?;
+    (front.wclass.eq_ignore_ascii_case(&w.app_id) && front.title == w.title).then(|| x.client_pid(active)).flatten()
 }
 
 pub fn spawn(env: SessionEnv, socket: PathBuf, first: Windows, out: Sender<Option<Foreground>>) -> Sender<Windows> {
@@ -548,10 +602,11 @@ pub fn spawn(env: SessionEnv, socket: PathBuf, first: Windows, out: Sender<Optio
             windows: Windows::default(),
             last_front: 0,
             known: HashMap::new(),
-            learner: Learner::default(),
+            typed: Typed::default(),
             shells: None,
             polled: Instant::now(),
             told: HashSet::new(),
+            asked: None,
         };
         owners.update(first, true);
         run(&rx, &mut owners, Reporter::new(out));
@@ -591,7 +646,7 @@ mod tests {
     use super::*;
 
     fn proc(pid: u32, parent: u32, started: f64, name: &str) -> Proc {
-        Proc { pid, parent, started, names: vec![name.into()], exe: Some(PathBuf::from("/usr/bin").join(name)), unit: String::new() }
+        Proc { pid, parent, started, names: vec![name.into()], exe: Some(PathBuf::from("/usr/bin").join(name)), flatpak: None, unit: String::new() }
     }
 
     fn pids(found: &[&Proc]) -> Vec<u32> {
@@ -636,15 +691,16 @@ mod tests {
         let at = |to: &'static str| move |_: &str| Some(PathBuf::from(to));
         assert_eq!(
             launched("/usr/bin/google-chrome-stable %U", at("/opt/google/chrome/google-chrome")),
-            Launcher { name: Some("google-chrome-stable".into()), folder: Some("/opt/google/chrome".into()) }
+            Launcher { name: Some("google-chrome-stable".into()), folder: Some("/opt/google/chrome".into()), flatpak: None }
         );
         assert_eq!(
             launched("\"/opt/idea IU/bin/idea.sh\" %f", at("/opt/idea IU/bin/idea.sh")),
-            Launcher { name: Some("idea".into()), folder: Some("/opt/idea IU".into()) }
+            Launcher { name: Some("idea".into()), folder: Some("/opt/idea IU".into()), flatpak: None }
         );
-        assert_eq!(launched("env GDK_BACKEND=wayland foot", at("/usr/bin/foot")), Launcher { name: Some("foot".into()), folder: None });
+        assert_eq!(launched("env GDK_BACKEND=wayland foot", at("/usr/bin/foot")), Launcher { name: Some("foot".into()), ..Launcher::default() });
         assert_eq!(launched("python3 /usr/share/thing/thing.py", at("/usr/bin/python3")).name.as_deref(), Some("thing"));
-        assert_eq!(launched("/usr/bin/flatpak run --branch=stable org.x.Y", at("/usr/bin/flatpak")), Launcher::default());
+        let sandboxed = launched("/usr/bin/flatpak run --branch=stable --command=code --file-forwarding com.visualstudio.code @@ %F @@", at("/usr/bin/flatpak"));
+        assert_eq!(sandboxed, Launcher { flatpak: Some("com.visualstudio.code".into()), ..Launcher::default() });
 
         let chrome = launched("/usr/bin/google-chrome-stable", at("/opt/google/chrome/google-chrome"));
         let mut p = proc(7, 1, 0.0, "chrome");
@@ -659,16 +715,38 @@ mod tests {
     }
 
     #[test]
-    fn a_flatpak_is_known_by_its_unit() {
-        let mut inside = proc(31, 30, 5.0, "obsidian");
-        inside.unit = "app-flatpak-md.obsidian.Obsidian-4242.scope".into();
-        let mut wrap = proc(30, 1, 5.0, "bwrap");
-        wrap.unit.clone_from(&inside.unit);
-        assert_eq!(by_name("md.obsidian.Obsidian", &[wrap, inside]), [31]);
-        assert!(unit_is("app-cosmic-foot-99.scope", "foot", ""));
-        assert!(unit_is("app-org.x\\x2dy.Z@6b2f.service", "org.x-y.Z", ""));
-        assert!(!unit_is("app-cosmic-foot-99.scope", "kitty", ""));
-        assert!(!unit_is("session-2.scope", "foot", ""));
+    fn a_flatpak_is_known_by_the_app_its_sandbox_is_for() {
+        let inside = |pid, parent, name: &str| Proc { flatpak: Some("com.visualstudio.code".into()), ..proc(pid, parent, 5.0, name) };
+        let procs = [proc(29, 1, 5.0, "bwrap"), inside(30, 29, "bwrap"), inside(31, 30, "electron-start"), inside(32, 31, "rg"), proc(40, 1, 5.0, "code")];
+        assert_eq!(by_name("com.visualstudio.code", &procs), [31]);
+        let exported = Launcher { flatpak: Some("com.visualstudio.code".into()), ..Launcher::default() };
+        assert_eq!(pids(&find("code", &exported, &procs, Some(&HashSet::from([40])))), [31], "its window has another id");
+    }
+
+    #[test]
+    fn a_unit_names_the_app_started_in_it() {
+        assert!(unit_is("app-cosmic-foot-99.scope", "foot"));
+        assert!(unit_is("app-org.x\\x2dy.Z@6b2f.service", "org.x-y.Z"));
+        assert!(!unit_is("app-cosmic-foot-99.scope", "kitty"));
+        assert!(!unit_is("session-2.scope", "foot"));
+    }
+
+    #[test]
+    fn an_app_whose_id_ends_like_another_programs_name_is_its_own() {
+        let procs = [proc(10, 1, 5.0, "code"), proc(20, 1, 5.0, "io.elementary.code")];
+        assert_eq!(by_name("io.elementary.code", &procs), [20]);
+    }
+
+    #[test]
+    fn a_terminal_learned_stays_known_after_a_look_at_another_app() {
+        let mut typed = Typed::default();
+        let start = now();
+        typed.learner.front_changed(start);
+        let (foot, alacritty) = ([(10, 1, vec![11]), (20, 2, vec![21])], [(30, 3, vec![31]), (40, 4, vec![41])]);
+        assert_eq!(typed.terminal(1, "foot", &foot, |_| Some(start)), None);
+        assert_eq!(typed.terminal(1, "foot", &foot, |t| Some(if t == 2 { start + 8.0 } else { start })), Some(20));
+        assert_eq!(typed.terminal(2, "Alacritty", &alacritty, |_| Some(start)), None);
+        assert_eq!(typed.terminal(1, "foot", &foot, |_| Some(start)), Some(20));
     }
 
     #[test]
