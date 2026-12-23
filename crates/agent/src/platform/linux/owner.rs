@@ -267,6 +267,14 @@ fn newcomer(procs: &[Proc], clients: &HashSet<u32>, owned: &HashSet<u32>, opened
     }
 }
 
+/// The window of an installed app is never the newcomer's: a chat opened right after a game would be taken for the game.
+fn owner_of(app_id: &str, launcher: &Launcher, procs: &[Proc], clients: Option<&HashSet<u32>>, owned: &HashSet<u32>, opened: Option<f64>) -> Owner {
+    match (settle(&find(app_id, launcher, procs, clients), owned, opened), clients) {
+        (Owner::Unknown, Some(c)) if *launcher == Launcher::default() => newcomer(procs, c, owned, opened),
+        (found, _) => found,
+    }
+}
+
 fn exec_words(exec: &str) -> Vec<String> {
     let (mut out, mut word, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
     let mut chars = exec.chars();
@@ -373,7 +381,7 @@ fn launcher(app_id: &str, folders: &[PathBuf]) -> Launcher {
     let by_class = |p: PathBuf| {
         let text = fs::read_to_string(p).ok()?;
         let (exec, class) = entry(&text);
-        class.filter(|c| c.eq_ignore_ascii_case(app_id)).and(exec).map(str::to_string)
+        class.filter(|c| !c.is_empty() && c.eq_ignore_ascii_case(app_id)).and(exec).map(str::to_string)
     };
     let exec = files().find(|p| is_desktop(p) && called(p)).and_then(exec_of).or_else(|| files().filter(|p| is_desktop(p)).find_map(by_class));
     exec.map(|e| launched(&e, program)).unwrap_or_default()
@@ -537,10 +545,7 @@ impl Owners {
             let opened = self.known.get(&w.id).and_then(|k| k.opened);
             let through_x = if x_runs && Some(w.id) == front { self.ask_x(&w) } else { None };
             let owner = through_x.filter(|pid| all.iter().any(|p| p.pid == *pid)).map(Owner::Is).unwrap_or_else(|| {
-                match settle(&find(&w.app_id, &launcher(&w.app_id, &self.folders), &all, clients.as_ref()), &owned, opened) {
-                    Owner::Unknown => clients.as_ref().map_or(Owner::Unknown, |c| newcomer(&all, c, &owned, opened)),
-                    found => found,
-                }
+                owner_of(&w.app_id, &launcher(&w.app_id, &self.folders), &all, clients.as_ref(), &owned, opened)
             });
             let Some(k) = self.known.get_mut(&w.id) else { continue };
             k.tries += 1;
@@ -826,5 +831,16 @@ mod tests {
         assert_eq!(newcomer(&procs, &clients, &HashSet::from([40, 41]), Some(501.0)), Owner::Unknown);
         assert_eq!(newcomer(&procs, &clients, &HashSet::new(), None), Owner::Unknown);
         assert_eq!(newcomer(&procs, &clients, &HashSet::new(), Some(900.0)), Owner::Unknown);
+    }
+
+    #[test]
+    fn an_installed_apps_window_is_never_the_newcomers() {
+        let procs = [proc(10, 1, 1.0, "chat-bin"), proc(40, 1, 500.0, "mygame-bin")];
+        let clients = HashSet::from([10, 40]);
+        let owner = |app_id: &str, launcher: &Launcher| owner_of(app_id, launcher, &procs, Some(&clients), &HashSet::new(), Some(501.0));
+        let installed = Launcher { name: Some("talk".into()), ..Launcher::default() };
+        assert_eq!(owner("org.example.Talk", &installed), Owner::Unknown);
+        assert_eq!(owner("space.Invaders", &Launcher::default()), Owner::Is(40));
+        assert_eq!(owner("", &Launcher::default()), Owner::Is(40), "many game libraries set no app id");
     }
 }
