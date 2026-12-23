@@ -1,15 +1,2 @@
 opencode-desktop latest
-claude-desktop latest
-codex-app latest
-opencode-desktop latest
-claude-desktop latest
-codex-app latest
-opencode-desktop latest
-claude-desktop latest
-codex-app latest
-opencode-desktop latest
-claude-desktop latest
-codex-app latest
-opencode-desktop latest
-claude-desktop latest
 codex-app latest

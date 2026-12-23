@@ -169,6 +169,11 @@ jobs:
           swiftc -O ci/windows.swift -o "$RUNNER_TEMP/windows" || true
           printf '#!/bin/bash\nexport PATH=%q CI=true GITHUB_TOKEN=%q ONLY=%q QUICK=%q CANDIDATE=%q VSCODE=%q VERSIONS=%q SHARD=%q SHARDS=%q RUNNER_TEMP=%q WINDOWS=%q\ncd %q\nci/all.sh %s --window\n' "$PATH" "$GITHUB_TOKEN" "$ONLY" "$QUICK" "$CANDIDATE" "$VSCODE" "$VERSIONS" "$SHARD" "$SHARDS" "$RUNNER_TEMP" "$RUNNER_TEMP/windows" "$PWD" "${{ matrix.target }}" > "$RUNNER_TEMP/run.command"
           chmod +x "$RUNNER_TEMP/run.command"
+          # Takes the pictures the lab asks for: its Terminal may not record the screen, this shell may.
+          ( while :; do
+              if [ -s "$RUNNER_TEMP/shoot" ]; then screencapture -x "$(cat "$RUNNER_TEMP/shoot")" || true; rm -f "$RUNNER_TEMP/shoot"; fi
+              sleep 0.2
+            done ) &
           open -a Terminal "$RUNNER_TEMP/run.command"
           for i in $(seq 3300); do [ -f failed.txt ] && break; sleep 2; done
           if [ -d /tmp/lima/work ]; then cp -R /tmp/lima/work "$RUNNER_TEMP/work"; fi

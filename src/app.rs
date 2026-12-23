@@ -934,14 +934,9 @@ end tell
     if said.is_empty() {
         return;
     }
-    let asked = Command::new("log")
-        .args(["show", "--last", "3m", "--style", "compact", "--predicate", r#"subsystem == "com.apple.TCC" AND (eventMessage CONTAINS[c] "prompt" OR eventMessage CONTAINS "AUTHREQ_ATTRIBUTION")"#])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
     eprintln!("lab: a system dialog was up: {}", said.trim().replace('\n', " / "));
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(run.join("dialogs.txt")) {
-        let _ = std::io::Write::write_all(&mut f, format!("{said}{asked}\n").as_bytes());
+        let _ = std::io::Write::write_all(&mut f, format!("{said}\n").as_bytes());
     }
 }
 
@@ -998,15 +993,20 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
         sleep(Duration::from_secs(3));
         screenshot(&run.join("picker3.png"));
     } else {
+        screenshot(&run.join("picker0.png"));
         mac_allow(run);
+        screenshot(&run.join("picker1.png"));
         person.go_to_folder()?;
         sleep(Duration::from_secs(2));
         person.type_text(&folder.to_string_lossy())?;
         sleep(Duration::from_secs(1));
+        screenshot(&run.join("picker2.png"));
         person.enter()?;
         sleep(Duration::from_secs(2));
+        screenshot(&run.join("picker3.png"));
         person.enter()?;
         sleep(Duration::from_secs(3));
+        screenshot(&run.join("picker4.png"));
     }
     ax_lines(page, &run.join("ax-folder.txt"));
     let create = page.ax_click(&["button"], "Create project")?;
@@ -1020,9 +1020,20 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     Ok(log)
 }
 
-/// The whole screen. Not on macOS: the runner may not record it, and asking puts up a dialog that takes the next keys.
+/// The whole screen. On macOS the lab's Terminal may not record it, and asking puts up a dialog that takes the next keys, so
+/// the CI step, which may, takes it (lab.yml).
 fn screenshot(to: &Path) {
     let _ = match OS {
+        "macos" => {
+            let Some(temp) = std::env::var_os("RUNNER_TEMP") else { return };
+            let ask = Path::new(&temp).join("shoot");
+            let _ = fs::write(&ask, to.to_string_lossy().as_bytes());
+            let until = Instant::now() + Duration::from_secs(5);
+            while ask.exists() && Instant::now() < until {
+                sleep(Duration::from_millis(100));
+            }
+            return;
+        }
         "linux" => Command::new("import").args(["-window", "root"]).arg(to).status(),
         "windows" => {
             let grab = format!("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
