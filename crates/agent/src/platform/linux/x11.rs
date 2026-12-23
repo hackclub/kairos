@@ -134,7 +134,8 @@ impl X11 {
     /// reporter treats as no usable window.
     pub fn window_info(&self, window: Window) -> Option<Foreground> {
         self.conn.get_window_attributes(window).ok()?.reply().ok()?;
-        let pid = self.first_u32(window, self.atoms._NET_WM_PID, AtomEnum::CARDINAL).unwrap_or(0);
+        let said = self.first_u32(window, self.atoms._NET_WM_PID, AtomEnum::CARDINAL).unwrap_or(0);
+        let pid = self.client_pid(window).filter(|&c| c != said && number_inside(c) == Some(said)).unwrap_or(said);
         Some(Foreground { pid, wclass: self.class(window), title: self.title(window), sessions: Vec::new(), window: u64::from(window) })
     }
 
@@ -158,6 +159,15 @@ impl X11 {
         let reply = self.property(self.root, self.atoms.I3_SOCKET_PATH, self.atoms.UTF8_STRING)?;
         Some(String::from_utf8_lossy(&reply.value).into_owned())
     }
+}
+
+/// The number a program in a sandbox (a Flatpak) goes by in there, which is some other process's outside it.
+fn number_inside(pid: u32) -> Option<u32> {
+    inner_pid(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+}
+
+fn inner_pid(status: &str) -> Option<u32> {
+    status.lines().find_map(|l| l.strip_prefix("NSpid:"))?.split_whitespace().skip(1).last()?.parse().ok()
 }
 
 pub const NAME: &str = "x11";
@@ -307,6 +317,13 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn a_sandboxed_programs_own_number_is_the_innermost_one() {
+        assert_eq!(inner_pid("Name:\tcode\nNSpid:\t48211\t3\nNSpgid:\t1\t1\n"), Some(3));
+        assert_eq!(inner_pid("NSpid:\t48211\t90\t3\n"), Some(3));
+        assert_eq!(inner_pid("Name:\tcode\nNSpid:\t48211\n"), None);
+    }
 
     fn entry(family: u16, address: &[u8], number: &[u8], name: &[u8], data: &[u8]) -> Vec<u8> {
         let mut out = family.to_be_bytes().to_vec();

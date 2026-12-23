@@ -129,6 +129,19 @@ fn x11_focus_follows_the_active_window() {
 }
 
 #[test]
+#[ignore = "needs Xvfb, a window manager and a sandbox, see tests/linux-desktops"]
+fn x11_a_window_in_a_sandbox_is_the_process_outside_it() {
+    let (tx, rx) = mpsc::channel();
+    let _run = x11::start(&session_env(), tx).expect("x11 backend");
+    // `unshare` forks xterm, which is number 1 in there and says so in _NET_WM_PID.
+    let outside = Client::spawn("unshare", &["--pid", "--fork", "--kill-child", "xterm", "-T", "kairos-boxed", "-e", "sleep", "600"]);
+    tool("xdotool", &["search", "--sync", "--onlyvisible", "--name", "kairos-boxed"]);
+    let children = std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", outside.pid())).unwrap();
+    let xterm = children.trim().parse().expect("one child");
+    assert_eq!(foreground_with_pid(&rx, xterm).title, "kairos-boxed");
+}
+
+#[test]
 #[ignore = "needs Xvfb, see tests/linux-desktops"]
 fn x11_idle_follows_input() {
     let (tx, rx) = mpsc::channel();

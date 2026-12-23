@@ -29,7 +29,8 @@ daemon=$(realpath "${CARGO_TARGET_DIR:-target}/debug/kairosd")
 status=0
 for s in $scenarios; do
   echo "== $s"
-  docker run --rm --name "kairos-desktop-$s" --network none --memory 1g --cpus 2 \
+  # x11.sh runs a window in a pid namespace of its own.
+  docker run --rm --name "kairos-desktop-$s" --network none --memory 1g --cpus 2 --cap-add SYS_ADMIN \
     -v "$bin:/kairosd-test:ro" -v "$daemon:/kairosd:ro" -v "$PWD:/repo:ro" "$(image_for "$s")" bash "/repo/tests/linux-desktops/$s.sh" || status=1
 done
 exit $status
