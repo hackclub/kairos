@@ -716,10 +716,15 @@ fn started_agent<P: Procs>(p: &P, desc: &[(u32, usize)], mut agent: u32) -> u32 
     agent
 }
 
+/// The `kitten __watch_conf__` and the like that kitty keeps next to a window's shell.
+fn is_kitty_helper<P: Procs>(p: &P, pid: u32) -> bool {
+    p.name(pid) == "kitten" && p.cmdline(pid).get(1).is_some_and(|a| a.starts_with("__"))
+}
+
 fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &Guard) -> (Class, Option<Project>) {
     let titled_agent = P::TITLE_HINTS && is_agent_title(title);
     let mut desc = terminal_tree(p, pid, console);
-    desc.retain(|(c, _)| !is_console_host(&p.name(*c)));
+    desc.retain(|(c, _)| !is_console_host(&p.name(*c)) && !is_kitty_helper(p, *c));
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
         let a = started_agent(p, &desc, a);
@@ -1328,6 +1333,22 @@ mod tests {
         let both = tab().args(2, &["wsl.exe", "-d", "Debian"]).args(3, &["wslhost.exe", "--distro-id", "{0A1B}", "--vm-id", "{9}"]);
         assert_eq!(shell(both, title), want("Ubuntu-24.04"), "the distro that runs the shell");
         assert_eq!(shell(tab(), "nano notes.txt"), None);
+    }
+
+    #[test]
+    fn a_shell_in_kitty_is_a_terminal_next_to_kittys_helpers() {
+        let (dir, other) = (repo("kitty-shell"), repo("kitty-started-in"));
+        let f = |shell: &'static str| {
+            Fake::new(&[(10, 1, "kitty"), (11, 10, "kitten"), (12, 10, shell), (13, 10, "kitten")])
+                .args(11, &["/usr/bin/kitten", "__atexit__"])
+                .args(13, &["/usr/bin/kitten", "__watch_conf__", "10", "100", "/home/a/.config/kitty/kitty.conf"])
+                .cwd(12, &dir)
+                .cwd(13, &other)
+        };
+        let Classified { class, project, .. } = classify_with(&f("fish"), 10, "kitty", "~/kitty-shell");
+        assert_eq!((class, project.map(|p| p.root)), (Class::Terminal, Some(dir.clone())));
+        let kitten = f("kitten").args(12, &["kitten", "diff", "a", "b"]);
+        assert_eq!(classify_with(&kitten, 10, "kitty", "").project.map(|p| p.root), Some(dir.clone()), "one the person runs stays");
     }
 
     #[cfg(windows)]
