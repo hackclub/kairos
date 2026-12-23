@@ -880,13 +880,9 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
                 }
                 Titled::Unknown => {}
             }
-            // The processes it started are every thread's agents, so they don't say which project is open. They can still rule
-            // out an excluded window.
-            let named = titled_project(p, pid, title, g);
-            if named.is_none() && !g.ex.roots.is_empty() {
-                let _ = editor_project(p, pid, g);
-            }
-            return (Class::AgentApp, named);
+            // The processes it started are every thread's agents, so they don't say which project is open, nor that it is an
+            // excluded one.
+            return (Class::AgentApp, titled_project(p, pid, title, g));
         }
         if is_opencode_desktop(name, &wclass) {
             return (Class::AgentApp, opencode::desktop_folder(&opencode::desktop_dirs()).and_then(|f| g.project(&f)));
@@ -1512,6 +1508,20 @@ mod tests {
         }
         let name = two.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(classify_with(&f, 1, "", &format!("fix the login - {name}")).project.unwrap().root, two);
+    }
+
+    #[test]
+    fn t3_code_running_an_excluded_projects_agent_is_hidden_only_when_its_title_names_that_project() {
+        let (base, hidden, other) = siblings("t3-excluded");
+        let ex = excluding(&base, &[hidden.clone()]);
+        let f = Fake::new(&[(1, 0, "t3code"), (2, 1, "claude"), (3, 1, "claude")]).cwd(2, &hidden).cwd(3, &other);
+        for title in ["", "on-a-server / fix the login"] {
+            let c = classify_ex(&f, 1, "", title, &ex);
+            assert_eq!((c.class, c.project), (Class::AgentApp, None), "{title:?}");
+        }
+        let c = classify_ex(&f, 1, "", &format!("fix the login - {}", hidden.file_name().unwrap().to_string_lossy()), &ex);
+        assert_eq!((c.class, c.project), (Class::Other, None));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
