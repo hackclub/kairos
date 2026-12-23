@@ -443,8 +443,9 @@ pub fn credit_v17(events: &[Event], elsewhere: &[Vec<Event>]) -> Vec<Credit> {
 }
 
 pub fn credit_v17_with(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> Vec<Credit> {
-    let (all, typed_here) = joined(events, elsewhere, params);
-    credit_with(if all.is_empty() { events } else { &all }, params, true, true, true, true, true, true, true, true, true, true, Some(&typed_here))
+    let (told, theirs, typed_here) = joined(events, elsewhere, params);
+    let all = events.iter().enumerate().map(|(i, e)| told.get(&i).unwrap_or(e)).chain(&theirs);
+    credit_with(all, params, true, true, true, true, true, true, true, true, true, true, Some(&typed_here))
 }
 
 /// The prompts credit_v17 found were typed here though another device has them, by session and time.
@@ -460,12 +461,12 @@ fn turn_session(kind: &Kind) -> Option<&str> {
 /// TYPED_HERE_SECS before it. Its turn counts here, and so do the session's turns that begin within HERE_CARRY_SECS of it,
 /// though a prompt sent from elsewhere has no words to type. One that names no project is labeled by that device's edits
 /// (see `fills`). A turn two devices have counts once. When this is one of them (it copies the other's agent logs over ssh)
-/// it is this one's, which learns from the other that T3 Code sent the prompt.
-fn joined(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> (Vec<Event>, TypedHere) {
+/// it is this one's, which learns from the other that T3 Code sent the prompt: those come first, by their place in `events`.
+fn joined(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> (HashMap<usize, Event>, Vec<Event>, TypedHere) {
     let from_t3 = |e: &Event| matches!(&e.kind, Kind::Prompt { via: Some(App::T3Code), .. });
     let mut typed_here = TypedHere::new();
     if !elsewhere.iter().flatten().any(from_t3) {
-        return (Vec::new(), typed_here);
+        return (HashMap::new(), Vec::new(), typed_here);
     }
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
@@ -526,26 +527,21 @@ fn joined(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> (Vec
             have.entry(id).or_default().push(at);
         }
     }
-    if out.is_empty() && told.is_empty() {
-        return (Vec::new(), typed_here);
-    }
-    let own = events.iter().map(|e| {
+    let own = events.iter().enumerate().filter_map(|(i, e)| {
+        let Kind::Prompt { session, via: None, .. } = &e.kind else { return None };
+        let at = told.get(&(session.as_str(), e.ts.to_bits()))?;
         let mut e = e.clone();
-        let ts = e.ts;
-        if let Kind::Prompt { session, via: via @ None, sent, .. } = &mut e.kind {
-            if let Some(at) = told.get(&(session.as_str(), ts.to_bits())) {
-                (*via, *sent) = (Some(App::T3Code), sent.or(*at));
-            }
+        if let Kind::Prompt { via, sent, .. } = &mut e.kind {
+            (*via, *sent) = (Some(App::T3Code), sent.or(*at));
         }
-        e
+        Some((i, e))
     });
-    let all = own.chain(out).collect();
-    (all, typed_here)
+    (own.collect(), out, typed_here)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn credit_with(events: &[Event], params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool, v15: bool, v16: bool, v17: Option<&TypedHere>) -> Vec<Credit> {
-    let mut ev: Vec<&Event> = events.iter().collect();
+fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool, v15: bool, v16: bool, v17: Option<&TypedHere>) -> Vec<Credit> {
+    let mut ev: Vec<&Event> = events.into_iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
     let filled = ev.iter().zip(&labels).any(|(e, l)| e.project.as_deref() != *l);
