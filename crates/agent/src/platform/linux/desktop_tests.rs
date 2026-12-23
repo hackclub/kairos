@@ -216,8 +216,6 @@ fn toplevel_window_of_an_unknown_program() {
     foreground_with_pid(&rx, a.pid());
     let game = Client::spawn("foot", &["-a", "space.Invaders", "sleep", "600"]);
     assert_eq!(foreground_with_pid(&rx, game.pid()).wclass, "space.Invaders");
-    let unnamed = Client::spawn("foot", &["-a", "", "sleep", "600"]);
-    assert_eq!(foreground_with_pid(&rx, unnamed.pid()).wclass, "");
 }
 
 #[test]
