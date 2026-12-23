@@ -1,5 +1,6 @@
 mod backend;
 mod capture;
+mod clients;
 mod dbus;
 mod dbus_idle;
 #[cfg(test)]
@@ -8,6 +9,7 @@ mod gnome;
 mod hyprland;
 mod kwin;
 mod niri;
+mod owner;
 mod presence;
 mod procs;
 #[cfg(test)]
@@ -16,6 +18,7 @@ mod perf_polls;
 mod session;
 mod supervisor;
 mod sway;
+mod toplevels;
 mod wayland_idle;
 mod x11;
 

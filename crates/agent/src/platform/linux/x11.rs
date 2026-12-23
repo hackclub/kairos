@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt, EventMask, Window};
+use x11rb::protocol::res::{self, ConnectionExt as _};
 use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceType};
 use x11rb::protocol::{screensaver, Event};
@@ -135,6 +136,14 @@ impl X11 {
         self.conn.get_window_attributes(window).ok()?.reply().ok()?;
         let pid = self.first_u32(window, self.atoms._NET_WM_PID, AtomEnum::CARDINAL).unwrap_or(0);
         Some(Foreground { pid, wclass: self.class(window), title: self.title(window), sessions: Vec::new(), window: u64::from(window) })
+    }
+
+    /// Who made the window as the X server sees it. `_NET_WM_PID` is what the program says, and in a sandbox that number
+    /// is another process's outside it.
+    pub fn client_pid(&self, window: Window) -> Option<u32> {
+        let spec = res::ClientIdSpec { client: window, mask: res::ClientIdMask::LOCAL_CLIENT_PID };
+        let reply = self.conn.res_query_client_ids(&[spec]).ok()?.reply().ok()?;
+        reply.ids.iter().find(|i| i.spec.mask == res::ClientIdMask::LOCAL_CLIENT_PID)?.value.first().copied()
     }
 
     fn watch(&self, window: Window, mask: EventMask) {

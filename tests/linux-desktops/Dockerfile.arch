@@ -1,0 +1,11 @@
+FROM archlinux:base
+# labwc's file capability can't be given in a container, and Wayfire won't run as root.
+RUN pacman -Syu --noconfirm --needed \
+      xorg-server-xvfb xorg-xwayland libxkbcommon-x11 xorg-xwininfo xorg-xprop xdotool xterm wtype \
+      labwc wayfire cosmic-comp foot ttf-dejavu mesa \
+      git procps-ng \
+ && pacman -Scc --noconfirm \
+ && setcap -r /usr/bin/labwc \
+ && mkdir -m 1777 -p /tmp/.X11-unix \
+ && useradd -m dev
+USER dev

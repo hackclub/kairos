@@ -70,7 +70,7 @@ impl Reporter {
     // Titles only influence classification for browsers, editors and agent apps (see `titles_matter`).
     fn title_only_change(&mut self, fg: Option<&Foreground>) -> bool {
         let (Some(prev), Some(new)) = (self.last.as_mut(), fg) else { return false };
-        if prev.pid != new.pid || prev.wclass != new.wclass || prev.window != new.window || titles_matter(&exe_name(new.pid), &new.wclass.to_lowercase()) {
+        if prev.pid != new.pid || prev.wclass != new.wclass || prev.window != new.window || prev.sessions != new.sessions || titles_matter(&exe_name(new.pid), &new.wclass.to_lowercase()) {
             return false;
         }
         prev.title.clone_from(&new.title);
@@ -133,6 +133,15 @@ mod tests {
         assert!(r.report(in_window(1, "a")));
         assert!(r.report(in_window(1, "b")));
         assert!(r.report(in_window(2, "b")));
+        assert_eq!(rx.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_terminal_whose_sessions_become_known_is_reported() {
+        let (tx, rx) = mpsc::channel();
+        let mut r = Reporter::new(tx);
+        assert!(r.report(fg(7, "foot", "a").map(|f| Foreground { sessions: vec![7], ..f })));
+        assert!(r.report(fg(7, "foot", "a")));
         assert_eq!(rx.try_iter().count(), 2);
     }
 

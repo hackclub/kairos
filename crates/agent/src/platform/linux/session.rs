@@ -236,7 +236,7 @@ fn parse_show_environment(text: &str) -> SessionEnv {
 }
 
 /// Field 22 of `/proc/<pid>/stat`, clock ticks since boot at which the process started.
-fn parse_start_time(stat: &str) -> Option<u64> {
+pub fn parse_start_time(stat: &str) -> Option<u64> {
     stat.rfind(')').map(|i| &stat[i + 1..])?.split_whitespace().nth(19)?.parse().ok()
 }
 

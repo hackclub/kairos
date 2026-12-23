@@ -11,7 +11,7 @@ use zbus::interface;
 
 use super::backend::Running;
 use super::session::{self, SessionEnv};
-use super::{dbus_idle, gnome, kwin, sway, wayland_idle, x11};
+use super::{dbus_idle, gnome, kwin, sway, toplevels, wayland_idle, x11};
 use crate::platform::{Backends, Foreground, Sinks};
 use crate::Msg;
 
@@ -55,6 +55,7 @@ fn foreground_with_pid(rx: &Receiver<Option<Foreground>>, pid: u32) -> Foregroun
     let deadline = Instant::now() + WAIT;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         if let Ok(Some(fg)) = rx.recv_timeout(left) {
+            println!("in front: {fg:?}");
             if fg.pid == pid {
                 return fg;
             }
@@ -180,6 +181,86 @@ fn sway_focus_follows_focused_windows() {
     assert_eq!(foreground_with_pid(&rx, a.pid()).wclass, "kairos-a");
     drop(b);
     assert!(run.is_alive());
+}
+
+/// Whichever of the two this desktop has.
+fn toplevel_backend(tx: mpsc::Sender<Option<Foreground>>) -> Running {
+    let env = session_env();
+    toplevels::start_cosmic(&env, tx.clone()).or_else(|_| toplevels::start_wlr(&env, tx)).expect("a window list")
+}
+
+#[test]
+#[ignore = "needs labwc, Wayfire or COSMIC, see tests/linux-desktops"]
+fn toplevel_focus_follows_windows_of_the_same_program() {
+    let (tx, rx) = mpsc::channel();
+    let run = toplevel_backend(tx);
+    let a = Client::spawn("foot", &["-T", "kairos-a", "sleep", "600"]);
+    let fg = foreground_with_pid(&rx, a.pid());
+    assert_eq!((fg.wclass.as_str(), fg.sessions.len()), ("foot", 0));
+    let b = Client::spawn("foot", &["-T", "kairos-b", "sleep", "600"]);
+    assert_eq!(foreground_with_pid(&rx, b.pid()).title, "kairos-b");
+    drop(b);
+    assert_eq!(foreground_with_pid(&rx, a.pid()).title, "kairos-a");
+    drop(a);
+    let deadline = Instant::now() + WAIT;
+    while rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("a report of no window").is_some() {}
+    assert!(run.is_alive());
+}
+
+#[test]
+#[ignore = "needs labwc, Wayfire or COSMIC, see tests/linux-desktops"]
+fn toplevel_window_of_an_unknown_program() {
+    let (tx, rx) = mpsc::channel();
+    let _run = toplevel_backend(tx);
+    let a = Client::spawn("foot", &["-T", "kairos-a", "sleep", "600"]);
+    foreground_with_pid(&rx, a.pid());
+    let game = Client::spawn("foot", &["-a", "space.Invaders", "sleep", "600"]);
+    assert_eq!(foreground_with_pid(&rx, game.pid()).wclass, "space.Invaders");
+}
+
+#[test]
+#[ignore = "needs labwc, Wayfire or COSMIC, and KAIROS_TYPE to press a key there, see tests/linux-desktops"]
+fn toplevel_terminal_is_learned_by_typing() {
+    let press = std::env::var("KAIROS_TYPE").expect("KAIROS_TYPE");
+    let words: Vec<&str> = press.split(' ').collect();
+    let _a = Client::spawn("foot", &["bash", "--norc"]);
+    std::thread::sleep(Duration::from_secs(2));
+    let b = Client::spawn("foot", &["bash", "--norc"]);
+    std::thread::sleep(Duration::from_secs(2));
+    let (tx, rx) = mpsc::channel();
+    let _run = toplevel_backend(tx);
+    let first = rx.recv_timeout(WAIT).unwrap().expect("a window in front");
+    assert_eq!(first.sessions, [first.pid], "nothing says yet whose window it is");
+    // The system moves a terminal's read time in steps of 8 s.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while Instant::now() < deadline {
+        tool(words[0], &words[1..]);
+        if let Ok(fg) = rx.recv_timeout(Duration::from_millis(500)) {
+            println!("in front: {fg:?}");
+            let Some(fg) = fg else { continue };
+            if fg.sessions.is_empty() {
+                assert_eq!(fg.pid, b.pid());
+                return;
+            }
+        }
+    }
+    panic!("typing never told the terminals apart");
+}
+
+#[test]
+#[ignore = "needs labwc, Wayfire or COSMIC with Xwayland, see tests/linux-desktops"]
+fn toplevel_xwayland_windows() {
+    let a = xterm("kairos-a");
+    std::thread::sleep(Duration::from_secs(3));
+    let b = xterm("kairos-b");
+    std::thread::sleep(Duration::from_secs(3));
+    // A sandboxed program gives the number it has inside, which is some other process outside.
+    let window = tool("xdotool", &["search", "--name", "kairos-b"]);
+    let window = window.lines().next().expect("the second window");
+    tool("xprop", &["-id", window, "-f", "_NET_WM_PID", "32c", "-set", "_NET_WM_PID", &a.pid().to_string()]);
+    let (tx, rx) = mpsc::channel();
+    let _run = toplevel_backend(tx);
+    assert_eq!(foreground_with_pid(&rx, b.pid()).title, "kairos-b");
 }
 
 #[test]

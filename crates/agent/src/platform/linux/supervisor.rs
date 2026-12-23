@@ -10,7 +10,7 @@ use anyhow::Result;
 use super::backend::{Absent, Running};
 use super::presence::IDLE_AFTER;
 use super::session::{self, SessionEnv};
-use super::{dbus_idle, gnome, hyprland, kwin, niri, sway, wayland_idle, x11};
+use super::{dbus_idle, gnome, hyprland, kwin, niri, sway, toplevels, wayland_idle, x11};
 use crate::diag::diag;
 use crate::platform::{Backends, Foreground, Sinks};
 use crate::Msg;
@@ -181,6 +181,8 @@ pub fn spawn(sinks: Sinks) -> Backends {
         (niri::NAME, Box::new(niri::start)),
         (kwin::NAME, Box::new(kwin::start)),
         (gnome::NAME, Box::new(gnome::start)),
+        (toplevels::COSMIC, Box::new(toplevels::start_cosmic)),
+        (toplevels::WLR, Box::new(toplevels::start_wlr)),
         (x11::NAME, Box::new(x11::start)),
     ];
     let idle: Vec<IdleStart> = vec![

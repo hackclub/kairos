@@ -68,7 +68,7 @@ pub fn typed_session<P: Procs>(p: &P, owner: u32) -> Option<Vec<u32>> {
 }
 
 /// The sessions under `owner`, and the device of every process in one.
-fn devices<P: Procs>(p: &P, owner: u32) -> (Vec<(u64, Vec<u32>)>, HashMap<u32, u64>) {
+pub fn devices<P: Procs>(p: &P, owner: u32) -> (Vec<(u64, Vec<u32>)>, HashMap<u32, u64>) {
     // A terminal started from a text console (Hyprland or sway run from a login) keeps that console, and so do its own
     // helpers, like kitty's kittens. It's none of the terminal's windows.
     let own = p.tty(owner);
