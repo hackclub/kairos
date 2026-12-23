@@ -276,6 +276,20 @@ jobs:
           & "$dir\kairos.exe" uninstall
           Start-Sleep -Seconds 5
           if (Get-Process kairosd -ErrorAction SilentlyContinue) { throw 'kairosd is still running' }
+      - name: windows install with its output read
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $info = New-Object Diagnostics.ProcessStartInfo (Resolve-Path 'target\dist\kairos.exe'), 'install --no-login'
+          $info.UseShellExecute = $false
+          $info.RedirectStandardOutput = $true
+          $p = [Diagnostics.Process]::Start($info)
+          $done = $p.StandardOutput.ReadToEndAsync().Wait(90000)
+          if (-not $p.HasExited) { throw 'the install is still running' }
+          if (-not (Get-Process kairosd -ErrorAction SilentlyContinue)) { throw 'kairosd is not running' }
+          if (-not $done) { throw 'kairosd keeps the output of the install open' }
+          & (Join-Path $env:LOCALAPPDATA 'Programs\Kairos\kairos.exe') uninstall
       - name: install.sh test
         if: runner.os != 'Windows'
         shell: bash
