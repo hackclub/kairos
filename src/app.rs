@@ -893,20 +893,31 @@ tell application "System Events"
     if (count of windows) is 0 then return ""
     set w to window 1
     set out to ""
-    repeat with s in (value of every static text of w)
-      set out to out & s & linefeed
+    repeat with i from 1 to count of static texts of w
+      try
+        set out to out & ((value of static text i of w) as text) & linefeed
+      end try
+      try
+        set out to out & ((name of static text i of w) as text) & linefeed
+      end try
     end repeat
-    set names to name of every button of w
-    repeat with b in names
-      set out to out & "[" & b & "] "
-    end repeat
-    repeat with b in {"Allow", "OK"}
-      if names contains (contents of b) then
-        click button (contents of b) of w
-        return out & linefeed & "clicked " & b
+    set allow to 0
+    repeat with i from 1 to count of buttons of w
+      set b to ""
+      try
+        set b to (name of button i of w) as text
+      end try
+      if b is "" or b is "missing value" then
+        try
+          set b to (title of button i of w) as text
+        end try
       end if
+      set out to out & "[" & b & "] "
+      if b is "Allow" or b is "OK" then set allow to i
     end repeat
-    return out & linefeed & "clicked nothing"
+    if allow is 0 then return out & linefeed & "clicked nothing"
+    click button allow of w
+    return out & linefeed & "clicked"
   end tell
 end tell
 "#;
@@ -924,7 +935,7 @@ end tell
         return;
     }
     let asked = Command::new("log")
-        .args(["show", "--last", "3m", "--style", "compact", "--predicate", r#"subsystem == "com.apple.TCC" AND eventMessage CONTAINS "PROMPT""#])
+        .args(["show", "--last", "3m", "--style", "compact", "--predicate", r#"subsystem == "com.apple.TCC" AND (eventMessage CONTAINS[c] "prompt" OR eventMessage CONTAINS "AUTHREQ_ATTRIBUTION")"#])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
@@ -1819,14 +1830,14 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
                 if crate::older(&version, "2.4.3") {
                     return open_link(&exe, &link(&p.project), &p.home, &p.run);
                 }
-                // From 2.4.3 the link asks "Open as a project?" with Cancel in focus.
-                // On Windows Rune 2.6.6 opens it with neither button focused, so the first Tab lands on Cancel.
+                // From 2.4.3 the link asks "Open as a project?" with Cancel in focus. Rune (2.6.6) opens it with neither
+                // button focused, so the first Tab lands on Cancel.
                 eprintln!("lab: confirming opencode-desktop link {}", link(&p.project));
                 mac_allow(&p.run);
                 screenshot(&p.run.join("opencode-before.png"));
                 person.tab()?;
                 sleep(Duration::from_millis(300));
-                if cfg!(windows) {
+                if !crate::older(&version, "2.6.6") {
                     person.tab()?;
                     sleep(Duration::from_millis(300));
                 }
