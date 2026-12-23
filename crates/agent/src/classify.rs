@@ -58,6 +58,7 @@ const EDITORS: &[&str] = &[
     // An editor with Google's agent in a side panel, like VS Code with an agent extension. On a Mac its program is
     // `Electron`, so only its bundle id names it. The Antigravity app (`antigravity`) stays an agent app.
     "antigravity-ide", "com.google.antigravity-ide",
+    "trae", "com.trae.app", "eclipse",
 ];
 
 /// Lowercase, without `.exe`, spaces as dashes the way the name lists write them (`T3 Code (Beta).exe`).
@@ -535,18 +536,34 @@ impl Guard<'_> {
     }
 }
 
-fn editor_project<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<Project> {
-    let base = p.cwd(pid);
-    for arg in p.cmdline(pid).iter().skip(1).filter(|a| !a.starts_with('-')) {
-        let path = match &base {
-            Some(b) => b.join(arg),
-            None => PathBuf::from(arg),
-        };
-        if path.exists() {
-            if let Some(proj) = g.project(&path) {
-                return Some(proj);
+/// The files and folders an editor was started with.
+fn arguments<P: Procs>(p: &P, pid: u32, base: Option<&Path>) -> Vec<PathBuf> {
+    let at = |a: &str| base.map_or_else(|| PathBuf::from(a), |b| b.join(a));
+    let args = p.cmdline(pid);
+    // On Linux Chromium joins its command line into one argument, so a path with spaces is in pieces there.
+    if let [line] = args.as_slice() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let mut out = Vec::new();
+        let mut i = 1;
+        while i < words.len() {
+            let longest = (i + 1..=words.len()).rev().map(|end| (end, words[i..end].join(" "))).find(|(_, a)| !a.is_empty() && !a.starts_with('-') && at(a).exists());
+            match longest {
+                Some((end, a)) => {
+                    out.push(at(&a));
+                    i = end;
+                }
+                None => i += 1,
             }
         }
+        return out;
+    }
+    args.iter().skip(1).filter(|a| !a.starts_with('-')).map(|a| at(a)).filter(|path| path.exists()).collect()
+}
+
+fn editor_project<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<Project> {
+    let base = p.cwd(pid);
+    if let Some(proj) = arguments(p, pid, base.as_deref()).iter().find_map(|path| g.project(path)) {
+        return Some(proj);
     }
     base.as_deref()
         .and_then(|b| g.project(b))
@@ -565,17 +582,8 @@ fn titled_project<P: Procs>(p: &P, pid: u32, title: &str, g: &Guard) -> Option<P
         return None;
     }
     let base = p.cwd(pid);
-    let args = p
-        .cmdline(pid)
-        .into_iter()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .map(|a| match &base {
-            Some(b) => b.join(a),
-            None => PathBuf::from(a),
-        })
-        .filter(|d| d.exists());
-    let dirs = args.chain(base.clone()).chain(p.tree().descendants(pid).into_iter().filter_map(|(d, _)| p.cwd(d)));
+    let args = arguments(p, pid, base.as_deref());
+    let dirs = args.into_iter().chain(base.clone()).chain(p.tree().descendants(pid).into_iter().filter_map(|(d, _)| p.cwd(d)));
     let mut roots: Vec<PathBuf> = Vec::new();
     for dir in dirs {
         let Some(proj) = project_of(&dir) else { continue };
@@ -1521,6 +1529,26 @@ mod tests {
         assert_eq!(f.front(Some(chrome), &[pinned], 30.0, Some(29.5), typed_in(2)), Some(pinned), "typed in the panel over the browser");
         assert_eq!(f.front(Some(chrome), &[pinned], 40.0, Some(29.5), typed_in(2)), Some(pinned), "reading after typing in it");
         assert_eq!(f.front(Some(notch), &[pinned], 41.0, Some(29.5), typed_in(2)), Some(notch), "another app was brought up");
+    }
+
+    #[test]
+    fn an_editors_folder_is_found_in_a_command_line_joined_into_one() {
+        let (from, dir) = (repo("joined-from"), scratch().join(format!("kairos joined app {}", std::process::id())));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let line = format!("/usr/share/code/code --no-sandbox {}", dir.display());
+        let f = Fake::new(&[(1, 0, "code")]).args(1, &[&line]).cwd(1, &from);
+        let title = format!("main.rs - {} - Visual Studio Code", dir.file_name().unwrap().to_string_lossy());
+        assert_eq!(classify_with(&f, 1, "Code", &title).project.unwrap().root, dir);
+        assert_eq!(classify_with(&f, 1, "Code", "").project.unwrap().root, dir);
+        let plain = Fake::new(&[(1, 0, "code")]).args(1, &["/usr/share/code/code"]).cwd(1, &from);
+        assert_eq!(classify_with(&plain, 1, "Code", "").project.unwrap().root, from);
+    }
+
+    #[test]
+    fn trae_and_eclipse_are_editors() {
+        for (name, wclass) in [("Trae.exe", ""), ("trae", "Trae"), ("electron", "com.trae.app"), ("eclipse", "Eclipse")] {
+            assert_eq!(classify_with(&Fake::new(&[(1, 0, name)]), 1, wclass, "").class, Class::Editor, "{name}");
+        }
     }
 
     #[test]
