@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -67,8 +68,8 @@ pub fn desktop_folder(dirs: &[PathBuf]) -> Option<PathBuf> {
         match conn.query_row("PRAGMA schema_version", [], |_| Ok(())).map_err(|e| e.sqlite_error_code()) {
             Ok(()) => continue,
             Err(Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)) => continue,
-            Err(Some(rusqlite::ErrorCode::DatabaseBusy)) => {}
-            Err(_) => return None,
+            // Busy, or a moment in which it can't be opened.
+            Err(_) => {}
         }
         let folder = rune_folder(&db)?;
         if active.as_ref().is_some_and(|f| *f != folder) {
@@ -99,14 +100,31 @@ pub fn desktop_folder(dirs: &[PathBuf]) -> Option<PathBuf> {
     found
 }
 
+struct Tab {
+    stamp: Stamp,
+    log: blake3::Hash,
+    folder: Option<PathBuf>,
+    read_ms: i64,
+}
+
+thread_local! { static LAST: RefCell<HashMap<PathBuf, Tab>> = RefCell::default(); }
+
+/// The app writes its store the moment a prompt is sent, and a copy made meanwhile is no good. The tab it last read
+/// stands in for this long.
+const TAB_KEEP_MS: i64 = 10_000;
+
 fn rune_folder(db: &Path) -> Option<PathBuf> {
-    use std::cell::RefCell;
+    let now = now_ms();
+    if let Some(folder) = read_rune(db, now) {
+        return folder;
+    }
+    LAST.with_borrow(|tabs| tabs.get(db).filter(|t| (0..=TAB_KEEP_MS).contains(&(now - t.read_ms)))?.folder.clone())
+}
+
+// `None` when the store can't be read right now, `Some(None)` when it shows no one folder.
+fn read_rune(db: &Path, now: i64) -> Option<Option<PathBuf>> {
     use std::io::Read;
 
-    // Focus checks every three seconds. Don't copy an unchanged store each time. Windows can leave both
-    // file times unchanged while SQLite reuses pages in the WAL, so compare the log itself.
-    type Tab = (Stamp, blake3::Hash, Option<PathBuf>);
-    thread_local! { static LAST: RefCell<HashMap<PathBuf, Tab>> = RefCell::default(); }
     let wal = db.with_file_name("opencode.sqlite-wal");
     let before = stamp(db);
     if before[0].0.saturating_add(before[1].0) > 64 * 1024 * 1024 || (1..32).contains(&before[1].0) {
@@ -119,11 +137,14 @@ fn rune_folder(db: &Path) -> Option<PathBuf> {
         Some(blake3::Hasher::new().update_reader(file.take(size + 1)).ok()?.finalize())
     };
     let hash = fingerprint(latest)?;
-    if let Some(folder) = LAST.with_borrow(|tabs| {
-        let (stamp, log, folder) = tabs.get(db)?;
-        (*stamp == before && *log == hash).then(|| folder.clone())
+    // Focus checks every three seconds. Don't copy an unchanged store each time. Windows can leave both
+    // file times unchanged while SQLite reuses pages in the WAL, so compare the log itself.
+    if let Some(folder) = LAST.with_borrow_mut(|tabs| {
+        let tab = tabs.get_mut(db).filter(|t| t.stamp == before && t.log == hash)?;
+        tab.read_ms = now;
+        Some(tab.folder.clone())
     }) {
-        return folder;
+        return Some(folder);
     }
     let mut tmp = tempfile::Builder::new();
     tmp.prefix("kairos-opencode-");
@@ -148,8 +169,8 @@ fn rune_folder(db: &Path) -> Option<PathBuf> {
     }
     let conn = open(&copy)?;
     let folder = rune_window(&conn);
-    LAST.with_borrow_mut(|tabs| tabs.insert(db.to_owned(), (before, hash, folder.clone())));
-    folder
+    LAST.with_borrow_mut(|tabs| tabs.insert(db.to_owned(), Tab { stamp: before, log: hash, folder: folder.clone(), read_ms: now }));
+    Some(folder)
 }
 
 fn rune_window(conn: &Connection) -> Option<PathBuf> {
@@ -1823,6 +1844,40 @@ mod tests {
         assert_eq!(desktop_folder(&dirs), None);
         drop(app);
         assert_eq!(desktop_folder(&dirs), Some(PathBuf::from("/w/old")));
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_right_now_keeps_the_tab_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.sqlite");
+        let app = Connection::open(&db).unwrap();
+        app.execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = WAL;
+             CREATE TABLE state (name TEXT, key TEXT, value TEXT, PRIMARY KEY (name, key));
+             INSERT INTO state VALUES ('opencode.settings', 'windowIds', '[\"one\"]');",
+        )
+        .unwrap();
+        let set = |key: &str, v: Value| {
+            app.execute("INSERT OR REPLACE INTO state VALUES ('opencode.window.one.dat', ?1, ?2)", params![key, v.to_string()]).unwrap();
+        };
+        set("tabs.recent", json!({"key":"draft:d"}));
+        set("tabs", json!([{"type":"draft","draftID":"d","server":"sidecar","directory":"/w/p"}]));
+        set("lastActiveUrl", json!("/new-session?draftId=d"));
+        assert_eq!(rune_folder(&db), Some(PathBuf::from("/w/p")));
+
+        // A log cut short can't be read.
+        let wal = dir.path().join("opencode.sqlite-wal");
+        let whole = std::fs::read(&wal).unwrap();
+        std::fs::write(&wal, &whole[..10]).unwrap();
+        assert_eq!(rune_folder(&db), Some(PathBuf::from("/w/p")));
+        LAST.with_borrow_mut(|tabs| tabs.get_mut(&db).unwrap().read_ms -= TAB_KEEP_MS + 1000);
+        assert_eq!(rune_folder(&db), None, "not for longer");
+
+        // A store that reads fine and shows no project says so right away.
+        std::fs::write(&wal, &whole).unwrap();
+        assert_eq!(rune_folder(&db), Some(PathBuf::from("/w/p")));
+        set("lastActiveUrl", json!("/"));
+        assert_eq!(rune_folder(&db), None);
     }
 
     #[test]
