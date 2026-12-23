@@ -243,7 +243,20 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Windows hands a started program every inheritable handle, even when its own output is thrown away, so kairosd or the
+/// browser would keep the install's output open for whoever reads it. `Stdio::inherit` still passes ours on.
+#[cfg(windows)]
+fn keep_output_to_ourselves() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    keep_output_to_ourselves();
     // Rust ignores SIGPIPE, so `kairos status | head` would panic in println! once head exits.
     #[cfg(unix)]
     unsafe {
