@@ -360,7 +360,11 @@ fn front(all: &[Value], harness: &str, class: &str, project: Option<&str>, close
     let mut problems = Vec::new();
     let mut before = None;
     let focus: Vec<(f64, (Value, Value))> =
-        all.iter().filter(|e| e["kind"] == "focus").map(|e| (e["ts"].as_f64().unwrap_or(0.0), (e["class"].clone(), e["project"].clone()))).collect();
+        all.iter().filter(|e| e["kind"] == "focus").map(|e| {
+        // macOS gives no window titles, so T3 Code's window names no project there (0.1.62).
+        let nameless = cfg!(target_os = "macos") && e["app"] == "t3_code" && e["project"].is_null();
+        (e["ts"].as_f64().unwrap_or(0.0), (e["class"].clone(), if nameless { json!(project) } else { e["project"].clone() }))
+    }).collect();
     // An app's window learns its project from the app's log, which kairosd reads every few seconds: in a new session
     // that is the first prompt.
     let from = if class == "agent_app" { from + LOOKS } else { from };
