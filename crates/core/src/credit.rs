@@ -1218,7 +1218,8 @@ fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, para
 
 // Each second goes to one reply. A reply's budget is spent only by seconds a work window showing its project was in
 // front, so time elsewhere pauses it. Where several want a second, the one whose project the agent window in front
-// shows comes first, then the oldest.
+// shows comes first, then the oldest. In a T3 Code window that names no project (credit_v17) the thread the person last
+// sent a prompt to there, at most HERE_CARRY_SECS ago, and its project come before the rest.
 fn reading_credits_v6<'a>(
     ev: &[&'a Event],
     labels: &[Option<&'a str>],
@@ -1232,6 +1233,7 @@ fn reading_credits_v6<'a>(
     v16: bool,
 ) -> Labeled<'a> {
     let replies = replies(ev, labels, typed, params, v7, v10, v14, v16);
+    let sends = t3_sends(ev, labels, typed, params.lookback_secs);
     let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
     let mut next = 0;
     let mut live: Vec<usize> = Vec::new();
@@ -1246,7 +1248,16 @@ fn reading_credits_v6<'a>(
                 }
                 live.retain(|&i| replies[i].until > x && left[i] > EPS);
                 let upcoming = replies.get(next).map_or(f64::MAX, |r| r.from);
-                let stop = live.iter().map(|&i| replies[i].until).fold(end.min(upcoming), f64::min);
+                let mut stop = live.iter().map(|&i| replies[i].until).fold(end.min(upcoming), f64::min);
+                let mut last = None;
+                if unnamed(span) {
+                    let sent = sends.partition_point(|s| s.0 <= x);
+                    stop = sends.get(sent).map_or(stop, |s| stop.min(s.0));
+                    if let Some(&(at, session, project)) = sent.checked_sub(1).map(|i| &sends[i]).filter(|s| x < s.0 + HERE_CARRY_SECS) {
+                        last = Some((session, project));
+                        stop = stop.min(at + HERE_CARRY_SECS);
+                    }
+                }
                 let mut at = x;
                 while at < stop {
                     let strong = |i: usize| is_agent(span.class) && span.project.is_some() && replies[i].project == span.project;
@@ -1254,11 +1265,12 @@ fn reading_credits_v6<'a>(
                     // credit_v16: one that fits only because it was typed in an agent terminal that shows no project comes
                     // after those whose project the window fits.
                     let borrowed = |i: usize| replies[i].here == Some(Here::Terminal) && !project_fits(replies[i].project, span.project, v7);
+                    let behind = |i: usize| last.is_some_and(|(s, p)| replies[i].session != s && (p.is_none() || replies[i].label != p));
                     let Some(i) = live
                         .iter()
                         .copied()
                         .filter(|&i| left[i] > EPS && fits(span, replies[i].project, replies[i].here, v7))
-                        .min_by_key(|&i| (!typed_here(i), !strong(i), borrowed(i), i))
+                        .min_by_key(|&i| (behind(i), !typed_here(i), !strong(i), borrowed(i), i))
                     else {
                         break;
                     };
@@ -1272,6 +1284,17 @@ fn reading_credits_v6<'a>(
             }
         }
     }
+    out
+}
+
+// When the person sent each prompt from a T3 Code window that named no project, and to which thread and project (credit_v17).
+fn t3_sends<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, lookback: f64) -> Vec<(f64, &'a str, Option<&'a str>)> {
+    let sent = ev.iter().zip(labels).filter_map(|(e, label)| match &e.kind {
+        Kind::Prompt { session, sent, .. } if matches!(typed_in(typed, e), Some(Here::Unnamed | Here::App(App::T3Code))) => Some((sent_at(*sent, e.ts, lookback), session.as_str(), *label)),
+        _ => None,
+    });
+    let mut out: Vec<_> = sent.collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
     out
 }
 

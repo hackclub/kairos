@@ -875,6 +875,18 @@ fn v17_bridges_in_a_t3_code_window_that_names_no_project() {
 }
 
 #[test]
+fn v17_reads_the_thread_last_written_to_first_when_the_window_names_no_project() {
+    let mut there = vec![t3_prompt(100.0, "a", T3, None), reply_of(110.0, "a", Some("x/y"), 230)];
+    there.extend([t3_prompt(200.0, "b", T3, None), reply_of(210.0, "b", Some("o/r"), 230)]);
+    let here = in_t3_code(None, 600);
+    for credits in [credit_v17(&here, &[there.clone()]), credit_v17(&[here.clone(), there.clone()].concat(), &[])] {
+        let read = credits.iter().filter(|c| c.class == CreditClass::Reading && c.end > 210.0 && c.start < 390.0);
+        assert!(read.clone().all(|c| c.project.as_deref() == Some("o/r") || c.end <= 210.0), "{credits:?}");
+        assert_eq!(read.filter(|c| c.project.as_deref() == Some("o/r")).map(|c| c.end - c.start).sum::<f64>(), 180.0);
+    }
+}
+
+#[test]
 fn v17_a_turn_counts_for_four_hours_after_its_prompt() {
     let read = |at: f64| {
         let mut here = in_t3_code(Some("o/r"), 100);
