@@ -97,18 +97,36 @@ const T3_THREADS_FOR: Duration = Duration::from_secs(3);
 
 // T3 Code shows every project in one window and starts no process in a project until a thread runs. Its title names the
 // open thread's project and its own store says which folder that is.
-fn t3_projects(at_most: Duration) -> Vec<t3code::Listed> {
-    static READ: Mutex<Option<(Instant, Vec<t3code::Listed>)>> = Mutex::new(None);
-    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
-    match &mut *read {
-        Some((at, projects)) if at.elapsed() < at_most => projects.clone(),
-        last => {
-            // While T3 Code has its store locked, the last list read still holds.
-            let projects = t3code::try_projects(&t3code::default_dbs()).or_else(|| last.take().map(|(_, p)| p)).unwrap_or_default();
-            *last = Some((Instant::now(), projects.clone()));
-            projects
+struct T3List {
+    at: Instant,
+    /// The window title it was read for.
+    title: String,
+    projects: Vec<t3code::Listed>,
+}
+
+impl T3List {
+    fn holds(&self, title: &str) -> bool {
+        let age = self.at.elapsed();
+        match t3code::titled(title, &self.projects) {
+            Titled::Folder(_) => age < T3_PROJECTS_FOR,
+            // The project or the thread may be newer than the list, or renamed since.
+            _ if self.title != title => false,
+            Titled::Elsewhere(_) => age < T3_THREADS_FOR,
+            Titled::Unknown => age < T3_PROJECTS_FOR,
         }
     }
+}
+
+fn t3_projects(title: &str) -> Vec<t3code::Listed> {
+    static READ: Mutex<Option<T3List>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = read.as_ref().filter(|l| l.holds(title)) {
+        return list.projects.clone();
+    }
+    // While T3 Code has its store locked, the last list read still holds.
+    let projects = t3code::try_projects(&t3code::default_dbs()).or_else(|| read.take().map(|l| l.projects)).unwrap_or_default();
+    *read = Some(T3List { at: Instant::now(), title: title.to_string(), projects: projects.clone() });
+    projects
 }
 
 const OPENCODE_DESKTOP: &[&str] = &["opencode", "ai.opencode"];
@@ -866,11 +884,7 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
     }
     if is_agent_app(name, &wclass) || name == "claude" {
         if is_one_of(T3_CODE, name) || is_one_of(T3_CODE, &wclass) {
-            let mut projects = t3_projects(T3_PROJECTS_FOR);
-            if matches!(t3code::titled(title, &projects), Titled::Elsewhere(_)) {
-                // The thread may be newer than the list, or renamed since.
-                projects = t3_projects(T3_THREADS_FOR);
-            }
+            let projects = t3_projects(title);
             match t3code::titled(title, &projects) {
                 Titled::Folder(folder) => return (Class::AgentApp, g.project(folder)),
                 Titled::Elsewhere(folder) => {
@@ -1508,6 +1522,18 @@ mod tests {
         }
         let name = two.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(classify_with(&f, 1, "", &format!("fix the login - {name}")).project.unwrap().root, two);
+    }
+
+    #[test]
+    fn a_t3_code_title_the_list_does_not_know_is_looked_up_again_at_once() {
+        let listed = |thread: &str| t3code::Listed { title: "proj".into(), folder: "/w/proj".into(), threads: Some([thread.to_string()].into()) };
+        let list = |ago: u64, title: &str| T3List { at: Instant::now() - Duration::from_secs(ago), title: title.into(), projects: vec![listed("fix it")] };
+        assert!(list(1, "T3 Code").holds("proj / fix it"));
+        assert!(!list(21, "proj / fix it").holds("proj / fix it"));
+        assert!(!list(1, "proj / fix it").holds("proj / Fix the login"), "the thread was renamed");
+        assert!(!list(1, "T3 Code").holds("other / fix it"), "a project just added");
+        assert!(list(1, "proj / theirs").holds("proj / theirs") && !list(4, "proj / theirs").holds("proj / theirs"));
+        assert!(list(4, "T3 Code").holds("T3 Code"));
     }
 
     #[test]

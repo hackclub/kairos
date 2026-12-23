@@ -74,7 +74,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     since: now(),
                 }));
                 let app = agent_app(&c.app, &fg.wclass);
-                if c.terminal.has_shell() || runs_children(&c.app, &fg.wclass) || matches!(app, Some(App::OpencodeDesktop | App::AntigravityApp)) {
+                if c.terminal.has_shell() || runs_children(&c.app, &fg.wclass) || matches!(app, Some(App::OpencodeDesktop | App::AntigravityApp)) || (app == Some(App::T3Code) && c.project.is_none() && !fg.title.is_empty()) {
                     recheck = RECHECK_HOST;
                 }
                 if let Some(p) = &c.project {
