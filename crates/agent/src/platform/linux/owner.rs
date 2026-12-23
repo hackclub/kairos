@@ -136,7 +136,9 @@ fn wanted(app_id: &str, launcher: &Launcher) -> Vec<String> {
     }
     let id = normalize(app_id);
     let last = id.rsplit('.').next().filter(|l| id.matches('.').count() >= 2 && !VAGUE.contains(l)).map(str::to_string);
-    let mut out: Vec<String> = [Some(id), launcher.name.clone(), last].into_iter().flatten().filter(|n| !n.is_empty()).collect();
+    // JetBrains' `jetbrains-pycharm-ce` runs as `pycharm`.
+    let jetbrains = id.strip_prefix("jetbrains-").map(|n| n.trim_end_matches("-ce").to_string());
+    let mut out: Vec<String> = [Some(id), launcher.name.clone(), jetbrains, last].into_iter().flatten().filter(|n| !n.is_empty()).collect();
     out.dedup();
     out
 }
@@ -169,6 +171,28 @@ fn on_screen<'a>(found: Vec<&'a Proc>, procs: &'a [Proc], clients: &HashSet<u32>
     }
 }
 
+/// A Flatpak can run several programs next to each other in its sandbox. They're one app, so one stands for each sandbox:
+/// the one with the app's name, or the one that started the most.
+fn main_of_each<'a>(procs: &'a [Proc], ours: impl Fn(&Proc) -> bool, want: &[String]) -> Vec<&'a Proc> {
+    let inside: HashMap<u32, &Proc> = procs.iter().filter(|p| ours(p)).map(|p| (p.pid, p)).collect();
+    let line = |p: &Proc| std::iter::successors(inside.get(&p.pid).copied(), |p| inside.get(&p.parent).copied()).take(64).map(|p| p.pid).collect::<Vec<_>>();
+    let lines: Vec<Vec<u32>> = procs.iter().filter(|p| inside.contains_key(&p.pid)).map(line).collect();
+    let mut best: HashMap<u32, (bool, usize, std::cmp::Reverse<u32>)> = HashMap::new();
+    for l in &lines {
+        let (Some(p), Some(root)) = (l.first().and_then(|pid| inside.get(pid)), l.last()) else { continue };
+        if p.names.first().is_some_and(|n| SANDBOX.contains(&n.as_str())) {
+            continue;
+        }
+        let named = p.names.iter().any(|n| want.iter().any(|w| squash(w) == squash(n)));
+        let started = lines.iter().filter(|other| other.contains(&p.pid)).count();
+        let this = (named, started, std::cmp::Reverse(p.pid));
+        best.entry(*root).and_modify(|b| *b = (*b).max(this)).or_insert(this);
+    }
+    let mut out: Vec<&Proc> = best.values().filter_map(|(.., pid)| inside.get(&pid.0).copied()).collect();
+    out.sort_unstable_by_key(|p| p.pid);
+    out
+}
+
 /// The processes the window can belong to, by the strongest thing that ties any to its app id. Helpers a program starts
 /// under its own name aren't listed.
 fn find<'a>(app_id: &str, launcher: &Launcher, procs: &'a [Proc], clients: Option<&HashSet<u32>>) -> Vec<&'a Proc> {
@@ -178,10 +202,11 @@ fn find<'a>(app_id: &str, launcher: &Launcher, procs: &'a [Proc], clients: Optio
     let want = wanted(app_id, launcher);
     let want_refs: Vec<&str> = want.iter().map(String::as_str).collect();
     let id = normalize(app_id);
-    let mut ways: Vec<Box<dyn Fn(&Proc) -> bool + '_>> = vec![Box::new(|p| {
-        let ours = p.flatpak.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(app_id) || launcher.flatpak.as_ref() == Some(f));
-        ours && !p.names.first().is_some_and(|n| SANDBOX.contains(&n.as_str()))
-    })];
+    let sandboxed = main_of_each(procs, |p| p.flatpak.as_ref().is_some_and(|f| f.eq_ignore_ascii_case(app_id) || launcher.flatpak.as_ref() == Some(f)), &want);
+    if !sandboxed.is_empty() {
+        return sandboxed;
+    }
+    let mut ways: Vec<Box<dyn Fn(&Proc) -> bool + '_>> = Vec::new();
     for w in &want {
         let w = squash(w);
         ways.push(Box::new(move |p| p.names.iter().any(|n| squash(n) == w)));
@@ -308,7 +333,12 @@ fn launched(exec: &str, resolve: impl Fn(&str) -> Option<PathBuf>) -> Launcher {
     let Some(first) = words.next() else { return Launcher::default() };
     let name = base(&first);
     if name == "flatpak" {
-        return Launcher { flatpak: words.find(|w| w != "run" && !w.starts_with('-')), ..Launcher::default() };
+        let mut name = None;
+        let flatpak = words.find(|w| {
+            name = name.take().or_else(|| w.strip_prefix("--command=").map(base));
+            w != "run" && !w.starts_with('-')
+        });
+        return Launcher { name, flatpak, folder: None };
     }
     if SANDBOX.contains(&name.as_str()) || is_interpreter(&name) {
         let script = words.find(|w| !w.starts_with('-') && !w.starts_with('%')).map(|w| stem(&base(&w)).to_string());
@@ -700,7 +730,7 @@ mod tests {
         assert_eq!(launched("env GDK_BACKEND=wayland foot", at("/usr/bin/foot")), Launcher { name: Some("foot".into()), ..Launcher::default() });
         assert_eq!(launched("python3 /usr/share/thing/thing.py", at("/usr/bin/python3")).name.as_deref(), Some("thing"));
         let sandboxed = launched("/usr/bin/flatpak run --branch=stable --command=code --file-forwarding com.visualstudio.code @@ %F @@", at("/usr/bin/flatpak"));
-        assert_eq!(sandboxed, Launcher { flatpak: Some("com.visualstudio.code".into()), ..Launcher::default() });
+        assert_eq!(sandboxed, Launcher { name: Some("code".into()), flatpak: Some("com.visualstudio.code".into()), folder: None });
 
         let chrome = launched("/usr/bin/google-chrome-stable", at("/opt/google/chrome/google-chrome"));
         let mut p = proc(7, 1, 0.0, "chrome");
@@ -717,10 +747,21 @@ mod tests {
     #[test]
     fn a_flatpak_is_known_by_the_app_its_sandbox_is_for() {
         let inside = |pid, parent, name: &str| Proc { flatpak: Some("com.visualstudio.code".into()), ..proc(pid, parent, 5.0, name) };
-        let procs = [proc(29, 1, 5.0, "bwrap"), inside(30, 29, "bwrap"), inside(31, 30, "electron-start"), inside(32, 31, "rg"), proc(40, 1, 5.0, "code")];
-        assert_eq!(by_name("com.visualstudio.code", &procs), [31]);
+        // What VS Code's runs: two `cat`s next to it, and a second sandbox inside the first for its helpers.
+        let procs = [
+            proc(20, 1, 5.0, "bwrap"), inside(21, 20, "bwrap"), inside(22, 21, "code"), inside(23, 22, "code"), inside(24, 23, "code"),
+            inside(25, 21, "cat"), inside(26, 21, "cat"), inside(27, 21, "bwrap"), inside(28, 27, "code"), proc(40, 1, 5.0, "code"),
+        ];
+        assert_eq!(by_name("com.visualstudio.code", &procs), [22]);
         let exported = Launcher { flatpak: Some("com.visualstudio.code".into()), ..Launcher::default() };
-        assert_eq!(pids(&find("code", &exported, &procs, Some(&HashSet::from([40])))), [31], "its window has another id");
+        assert_eq!(pids(&find("code", &exported, &procs, Some(&HashSet::from([40])))), [22], "its window has another id");
+        let twice = [inside(21, 20, "bwrap"), inside(22, 21, "code"), inside(31, 30, "bwrap"), inside(32, 31, "code")];
+        assert_eq!(by_name("com.visualstudio.code", &twice), [22, 32], "run twice");
+    }
+
+    #[test]
+    fn a_jetbrains_window_is_its_programs() {
+        assert_eq!(by_name("jetbrains-pycharm-ce", &[proc(10, 1, 5.0, "pycharm"), proc(11, 10, 5.0, "fsnotifier")]), [10]);
     }
 
     #[test]
