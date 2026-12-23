@@ -774,6 +774,7 @@ fn claude_policy_off() {
 /// before it was ready) and its question whether to trust the folder. Each time the button wanted is the second one.
 fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path) -> Result<()> {
     // The keys go in blind, so what each one landed on is kept.
+    mac_allow(run);
     screenshot(&run.join("start0.png"));
     person.tab()?;
     person.enter()?;
@@ -781,11 +782,13 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
     screenshot(&run.join("start1.png"));
     open_link(exe, link, home, run)?;
     sleep(Duration::from_secs(6));
+    mac_allow(run);
     screenshot(&run.join("start2.png"));
     person.tab()?;
     person.enter()?;
     sleep(Duration::from_secs(3));
     screenshot(&run.join("start3.png"));
+    mac_allow(run);
     Ok(())
 }
 
@@ -877,6 +880,60 @@ return out
     }
 }
 
+/// The Mac's own permission dialogs ("X would like to access ..."), which sit over the app and take the keys. A person
+/// allows them. What each one said, and who asked, is kept in the run folder.
+fn mac_allow(run: &Path) {
+    if OS != "macos" {
+        return;
+    }
+    let script = r#"
+tell application "System Events"
+  if not (exists process "UserNotificationCenter") then return ""
+  tell process "UserNotificationCenter"
+    if (count of windows) is 0 then return ""
+    set w to window 1
+    set out to ""
+    repeat with s in (value of every static text of w)
+      set out to out & s & linefeed
+    end repeat
+    set names to name of every button of w
+    repeat with b in names
+      set out to out & "[" & b & "] "
+    end repeat
+    repeat with b in {"Allow", "OK"}
+      if names contains (contents of b) then
+        click button (contents of b) of w
+        return out & linefeed & "clicked " & b
+      end if
+    end repeat
+    return out & linefeed & "clicked nothing"
+  end tell
+end tell
+"#;
+    let mut said = String::new();
+    for _ in 0..5 {
+        let Ok(o) = Command::new("perl").args(["-e", "alarm 20; exec @ARGV", "osascript", "-e", script]).output() else { break };
+        let one = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        if one.trim().is_empty() {
+            break;
+        }
+        said += &format!("{one}\n");
+        sleep(Duration::from_secs(1));
+    }
+    if said.is_empty() {
+        return;
+    }
+    let asked = Command::new("log")
+        .args(["show", "--last", "3m", "--style", "compact", "--predicate", r#"subsystem == "com.apple.TCC" AND eventMessage CONTAINS "PROMPT""#])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    eprintln!("lab: a system dialog was up: {}", said.trim().replace('\n', " / "));
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(run.join("dialogs.txt")) {
+        let _ = std::io::Write::write_all(&mut f, format!("{said}{asked}\n").as_bytes());
+    }
+}
+
 /// What the page's screen reader names, one line each, kept in the run folder.
 fn ax_lines(page: &mut Page, to: &Path) {
     if let Ok(ax) = page.ax() {
@@ -930,10 +987,9 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
         sleep(Duration::from_secs(3));
         screenshot(&run.join("picker3.png"));
     } else {
-        mac_ax(&run.join("ax-panel.txt"), "");
+        mac_allow(run);
         person.go_to_folder()?;
         sleep(Duration::from_secs(2));
-        mac_ax(&run.join("ax-goto.txt"), "");
         person.type_text(&folder.to_string_lossy())?;
         sleep(Duration::from_secs(1));
         person.enter()?;
@@ -953,10 +1009,9 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     Ok(log)
 }
 
-/// The whole screen, where the system lets the lab take it (macOS needs screen recording allowed).
+/// The whole screen. Not on macOS: the runner may not record it, and asking puts up a dialog that takes the next keys.
 fn screenshot(to: &Path) {
     let _ = match OS {
-        "macos" => Command::new("screencapture").arg("-x").arg(to).status(),
         "linux" => Command::new("import").args(["-window", "root"]).arg(to).status(),
         "windows" => {
             let grab = format!("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
@@ -1767,6 +1822,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
                 // From 2.4.3 the link asks "Open as a project?" with Cancel in focus.
                 // On Windows Rune 2.6.6 opens it with neither button focused, so the first Tab lands on Cancel.
                 eprintln!("lab: confirming opencode-desktop link {}", link(&p.project));
+                mac_allow(&p.run);
                 screenshot(&p.run.join("opencode-before.png"));
                 person.tab()?;
                 sleep(Duration::from_millis(300));
