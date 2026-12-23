@@ -374,6 +374,7 @@ fn incremental_equals_full_in_t3_code_windows_that_name_no_project() {
 }
 
 #[test]
+#[ignore = "credit_v17 is off"]
 fn a_split_log_gives_the_first_device_credit_for_what_the_second_ran() {
     let secs = |c: Vec<kairos_core::credit::Credit>| kairos_core::credit::total_credit_secs(&c);
     let (mut alone, mut both) = (0.0, 0.0);

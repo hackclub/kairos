@@ -96,7 +96,7 @@ impl CreditClass {
 
 /// Bump it whenever the live rule (`Rule::CURRENT`), `agent_turns` or the server's span and day building would store something different (a test
 /// pins the output): a server rebuilds every user stored under an older revision when it starts.
-pub const REVISION: i32 = 17;
+pub const REVISION: i32 = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -119,7 +119,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const CURRENT: Rule = Rule::V17;
+    pub const CURRENT: Rule = Rule::V16;
 
     pub fn name(self) -> &'static str {
         match self {

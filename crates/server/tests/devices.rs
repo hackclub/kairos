@@ -641,6 +641,7 @@ async fn t3_code_and_a_pi(app: &TestApp, name: &str, ahead: f64, pi_first: bool)
 }
 
 #[tokio::test]
+#[ignore = "credit_v17 is off"]
 async fn a_prompt_typed_in_t3_code_counts_when_its_agent_runs_on_another_device() {
     let app = TestApp::new().await;
     for (i, (ahead, pi_first)) in [(0.0, false), (0.0, true), (200.0, false), (-45.0, true)].into_iter().enumerate() {

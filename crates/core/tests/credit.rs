@@ -762,7 +762,7 @@ fn pinned_v16_events() -> Vec<Event> {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v16_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (17, "6aaa8dc5f74aa2829110d8d3b95e4b001dd697a4ab6c9b9d1f7432ea48fb5774".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (18, "6aaa8dc5f74aa2829110d8d3b95e4b001dd697a4ab6c9b9d1f7432ea48fb5774".to_string()), "{out}");
 }
 
 // An agent terminal in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a 35
@@ -786,7 +786,7 @@ fn v16_a_prompt_typed_in_an_agent_terminal_that_shows_no_project_fits_it() {
     assert_eq!(typed_and_read(&credit_v15(&events)), (0.0, 0.0));
     let v16 = credit_v16(&events);
     assert_eq!(typed_and_read(&v16), (60.0, 180.0), "35 words at 35 wpm; 230 words at 230 wpm and 120 s to think");
-    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 17));
+    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 18));
     assert_eq!(Rule::V16.apply(&events), v16);
 }
 
