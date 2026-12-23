@@ -8,6 +8,7 @@ use kairos_core::event::{App, Class, Testing};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{own_folder, project_from_files, project_of, tool_folder, Project};
 use kairos_core::sources::wsl::{distro_root, windows_path};
+use kairos_core::sources::t3code::Titled;
 use kairos_core::sources::{antigravity, opencode, t3code};
 
 use crate::remote::{self, Answer};
@@ -92,14 +93,15 @@ pub fn is_browser(name: &str, wclass: &str) -> bool {
 
 const T3_CODE: &[&str] = &["com.t3tools.t3code", "t3code", "t3-code"];
 const T3_PROJECTS_FOR: Duration = Duration::from_secs(20);
+const T3_THREADS_FOR: Duration = Duration::from_secs(3);
 
 // T3 Code shows every project in one window and starts no process in a project until a thread runs. Its title names the
 // open thread's project and its own store says which folder that is.
-fn t3_projects() -> Vec<(String, PathBuf)> {
-    static READ: Mutex<Option<(Instant, Vec<(String, PathBuf)>)>> = Mutex::new(None);
+fn t3_projects(at_most: Duration) -> Vec<t3code::Listed> {
+    static READ: Mutex<Option<(Instant, Vec<t3code::Listed>)>> = Mutex::new(None);
     let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
     match &mut *read {
-        Some((at, projects)) if at.elapsed() < T3_PROJECTS_FOR => projects.clone(),
+        Some((at, projects)) if at.elapsed() < at_most => projects.clone(),
         last => {
             // While T3 Code has its store locked, the last list read still holds.
             let projects = t3code::try_projects(&t3code::default_dbs()).or_else(|| last.take().map(|(_, p)| p)).unwrap_or_default();
@@ -864,8 +866,19 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
     }
     if is_agent_app(name, &wclass) || name == "claude" {
         if is_one_of(T3_CODE, name) || is_one_of(T3_CODE, &wclass) {
-            if let Some(folder) = t3code::titled_folder(title, &t3_projects()) {
-                return (Class::AgentApp, g.project(folder));
+            let mut projects = t3_projects(T3_PROJECTS_FOR);
+            if matches!(t3code::titled(title, &projects), Titled::Elsewhere(_)) {
+                // The thread may be newer than the list, or renamed since.
+                projects = t3_projects(T3_THREADS_FOR);
+            }
+            match t3code::titled(title, &projects) {
+                Titled::Folder(folder) => return (Class::AgentApp, g.project(folder)),
+                Titled::Elsewhere(folder) => {
+                    // Not this project, but an excluded name stays out whichever device it is on.
+                    let _ = g.project(folder);
+                    return (Class::AgentApp, None);
+                }
+                Titled::Unknown => {}
             }
             // The processes it started are every thread's agents, so they don't say which project is open. They can still rule
             // out an excluded window.

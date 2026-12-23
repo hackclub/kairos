@@ -32,19 +32,43 @@ pub fn default_dbs() -> Vec<PathBuf> {
     homes().into_iter().map(|h| h.join("userdata").join("statev2.sqlite")).collect()
 }
 
-// The app's projects, as (title, folder). Since 0.1.10 the window is titled after the open thread and its project.
+/// One of the app's projects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub title: String,
+    pub folder: PathBuf,
+    /// The titles of its threads, where the store lists them.
+    pub threads: Option<HashSet<String>>,
+}
+
+// The app's projects. Since 0.1.10 the window is titled after the open thread and its project.
 // `None` when a store is there but can't be read, so a list read before stays.
-pub fn try_projects(dbs: &[PathBuf]) -> Option<Vec<(String, PathBuf)>> {
-    let read = |db: &PathBuf| -> rusqlite::Result<Vec<(String, PathBuf)>> {
+pub fn try_projects(dbs: &[PathBuf]) -> Option<Vec<Listed>> {
+    let read = |db: &PathBuf| -> rusqlite::Result<Vec<Listed>> {
         let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.busy_timeout(Duration::from_millis(250))?;
-        let mut stmt = match conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL") {
+        let mut stmt = match conn.prepare("SELECT title, workspace_root, project_id FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL") {
             // Older stores have no archived_at.
-            Err(e) if e.to_string().contains("archived_at") => conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL")?,
+            Err(e) if e.to_string().contains("archived_at") => {
+                conn.prepare("SELECT title, workspace_root, project_id FROM projection_projects WHERE deleted_at IS NULL")?
+            }
             stmt => stmt?,
         };
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?;
-        rows.collect()
+        let projects = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?), r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut threads: HashMap<String, HashSet<String>> = HashMap::new();
+        let listed = match conn.prepare("SELECT project_id, title FROM orchestration_v2_projection_threads WHERE project_id IS NOT NULL AND title IS NOT NULL") {
+            Err(e) if e.to_string().contains("no such") => false,
+            stmt => {
+                for row in stmt?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    let (project, title) = row?;
+                    threads.entry(project).or_default().insert(title.trim().to_string());
+                }
+                true
+            }
+        };
+        Ok(projects.into_iter().map(|(title, folder, id)| Listed { title, folder, threads: listed.then(|| threads.remove(&id).unwrap_or_default()) }).collect())
     };
     let mut all = Vec::new();
     for db in dbs.iter().filter(|db| db.exists()) {
@@ -53,22 +77,43 @@ pub fn try_projects(dbs: &[PathBuf]) -> Option<Vec<(String, PathBuf)>> {
     Some(all)
 }
 
-/// The folder of the project a T3 Code window title names: `project / thread`, or `thread - project` (after a status
-/// and a colon) with the screen reader title on. `None` unless exactly one folder fits.
-pub fn titled_folder<'a>(title: &str, projects: &'a [(String, PathBuf)]) -> Option<&'a Path> {
+#[derive(Debug, PartialEq)]
+pub enum Titled<'a> {
+    Folder(&'a Path),
+    /// It names the project in this folder and a thread that isn't here: the window shows a project of the same name on
+    /// another device.
+    Elsewhere(&'a Path),
+    Unknown,
+}
+
+/// What a thread with nothing sent yet is called. It is in no store.
+const DRAFT: &str = "New thread";
+
+/// The project a T3 Code window title names: `project / thread`, or `thread - project` (after a status and a colon)
+/// with the screen reader title on. `Unknown` unless exactly one folder fits.
+pub fn titled<'a>(title: &str, projects: &'a [Listed]) -> Titled<'a> {
     let title = title.trim();
-    let mut found: Option<&Path> = None;
-    for (name, folder) in projects {
-        let name = name.trim();
-        let named = !name.is_empty() && (title.strip_prefix(name).is_some_and(|rest| rest.starts_with(" / ")) || title.strip_suffix(name).is_some_and(|rest| rest.ends_with(" - ")));
-        if named && found.is_some_and(|f| f != folder) {
-            return None;
+    let mut fits: Vec<(&Path, bool)> = Vec::new();
+    for p in projects.iter().filter(|p| !p.title.trim().is_empty()) {
+        let name = p.title.trim();
+        let after = title.strip_prefix(name).and_then(|rest| rest.strip_prefix(" / "));
+        let before = title.strip_suffix(name).and_then(|rest| rest.strip_suffix(" - "));
+        if after.is_none() && before.is_none() {
+            continue;
         }
-        if named {
-            found = Some(folder);
-        }
+        let known = |t: &str| after == Some(t) || before.is_some_and(|b| b == t || b.strip_suffix(t).is_some_and(|status| status.ends_with(": ")));
+        fits.push((&p.folder, known(DRAFT) || p.threads.as_ref().is_none_or(|all| all.iter().any(|t| known(t)))));
     }
-    found
+    let one = |here: bool| {
+        let mut folders = fits.iter().filter(|f| f.1 == here).map(|f| f.0);
+        let first = folders.next()?;
+        folders.all(|f| f == first).then_some(first)
+    };
+    match (fits.iter().any(|f| f.1), one(true), one(false)) {
+        (true, Some(folder), _) => Titled::Folder(folder),
+        (false, _, Some(folder)) => Titled::Elsewhere(folder),
+        _ => Titled::Unknown,
+    }
 }
 
 const ITEMS: &str = "
@@ -396,7 +441,10 @@ pub(crate) mod tests {
             ('4', 'kairos', '/w/kairos', NULL), ('5', 'gone', '/w/gone', '2026-11-01T00:00:00Z'), ('6', 'twin', '/a/twin', NULL), ('7', 'twin', '/b/twin', NULL);").unwrap();
         let all = try_projects(&[s.path.clone(), s.path.with_file_name("missing.sqlite")]).unwrap();
         assert_eq!(all.len(), 6);
-        let folder = |title: &str| titled_folder(title, &all).map(|p| p.to_string_lossy().into_owned());
+        let folder = |title: &str| match titled(title, &all) {
+            Titled::Folder(p) => Some(p.to_string_lossy().into_owned()),
+            _ => None,
+        };
         assert_eq!(folder("kairos / Fix the parser test"), Some("/w/kairos".into()));
         assert_eq!(folder("Fix the parser test - kairos"), Some("/w/kairos".into()));
         assert_eq!(folder("Working: Fix the parser test - kairos"), Some("/w/kairos".into()));
@@ -413,13 +461,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_thread_that_is_not_here_is_another_devices() {
+        let s = store("elsewhere");
+        s.conn.execute_batch("CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT);
+            CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (project_id TEXT, title TEXT);
+            INSERT INTO projection_projects VALUES ('1', 'web', '/w/web', NULL), ('2', 'twin', '/a/twin', NULL), ('3', 'twin', '/b/twin', NULL), ('4', 'empty', '/w/empty', NULL);
+            INSERT INTO orchestration_v2_projection_threads (project_id, title) VALUES ('1', 'Fix the login'), ('2', 'Add tests'), ('3', 'Fix the login');").unwrap();
+        let all = try_projects(std::slice::from_ref(&s.path)).unwrap();
+        let (here, there) = (|p| Titled::Folder(Path::new(p)), |p| Titled::Elsewhere(Path::new(p)));
+        assert_eq!(titled("web / Fix the login", &all), here("/w/web"));
+        assert_eq!(titled("Working: Fix the login - web", &all), here("/w/web"));
+        assert_eq!(titled("web / New thread", &all), here("/w/web"));
+        assert_eq!(titled("web / Fix the logout", &all), there("/w/web"));
+        assert_eq!(titled("Working: Fix the logout - web", &all), there("/w/web"));
+        assert_eq!(titled("empty / Fix the login", &all), there("/w/empty"));
+        assert_eq!(titled("twin / Add tests", &all), here("/a/twin"), "the thread tells two of the same name apart");
+        assert_eq!(titled("twin / Something else", &all), Titled::Unknown);
+        assert_eq!(titled("other / Fix the login", &all), Titled::Unknown);
+    }
+
+    #[test]
     fn archived_projects_name_no_window_and_a_bad_store_reads_as_none() {
         let s = store("archived");
         s.conn.execute_batch("CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT);
             INSERT INTO projection_projects VALUES ('1', 'kairos', '/w/kairos', NULL, NULL), ('2', 'kairos', '/old/kairos', NULL, '2026-11-02T00:00:00Z');").unwrap();
         let all = try_projects(std::slice::from_ref(&s.path)).unwrap();
-        assert_eq!(all, [("kairos".to_string(), PathBuf::from("/w/kairos"))]);
-        assert_eq!(titled_folder("kairos / Fix Windows", &all), Some(Path::new("/w/kairos")));
+        assert_eq!(all, [Listed { title: "kairos".into(), folder: PathBuf::from("/w/kairos"), threads: None }]);
+        assert_eq!(titled("kairos / Fix Windows", &all), Titled::Folder(Path::new("/w/kairos")));
         let bad = s.path.with_file_name("bad.sqlite");
         fs::write(&bad, "not a database").unwrap();
         assert_eq!(try_projects(&[s.path.clone(), bad]), None);
