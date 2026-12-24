@@ -1883,7 +1883,7 @@ fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce
 
 /// The link opens the project in a new tab, on a slow Mac well after the window shows, and what is typed before that
 /// is lost. The app saves the open tab a moment after its message box is up, and Kairos reads the window's project there.
-fn opencode_tab(kd: &Path, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
+fn opencode_tab(kd: &Path, opened: impl Fn() -> bool, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
     let started = Instant::now();
     let until = started + Duration::from_secs(60);
     let mut confirm = Some(confirm);
@@ -1904,10 +1904,21 @@ fn opencode_tab(kd: &Path, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
             }
         }
         if Instant::now() > until {
+            // With the project open in the app it's Kairos that missed it, which gets no second go.
+            if opened() {
+                println!("FAIL opencode-desktop: the app has the project open and Kairos never saw its window there");
+            }
             bail!("Kairos never saw OpenCode desktop's window in the project");
         }
         sleep(Duration::from_millis(500));
     }
+}
+
+/// Whether the app's own store names the folder.
+fn rune_names(home: &Path, project: &Path) -> bool {
+    let path = json!(project).to_string();
+    let path = path.trim_matches('"').as_bytes();
+    ["opencode.sqlite", "opencode.sqlite-wal"].iter().any(|f| fs::read(home.join(RUNE).join(f)).is_ok_and(|b| b.windows(path.len()).any(|w| w == path)))
 }
 
 /// Stops every process whose program's path starts with one of `prefixes` (Windows).
@@ -2158,7 +2169,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
             "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
-            "opencode-desktop" => opencode_tab(&p.kd, || {
+            "opencode-desktop" => opencode_tab(&p.kd, || rune_names(&p.home, &p.project), || {
                 // Older releases can open their default tab over the linked project during startup.
                 if crate::older(&version, "2.4.3") {
                     return open_link(&exe, &link(&p.project), &p.home, &p.run);
