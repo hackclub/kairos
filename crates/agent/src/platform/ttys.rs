@@ -157,6 +157,23 @@ pub struct Hooks<P> {
     pub atime: fn(u64) -> Option<f64>,
     /// Whether a key was pressed in the last this many seconds.
     pub typed: fn(f64) -> bool,
+    /// Told when the terminal in front was typed in.
+    pub read: Option<fn(f64)>,
+}
+
+/// When any of the terminal's own devices was last read. The panes of a multiplexer aren't among them: an agent can type
+/// in those, and what a person types there comes through the client's.
+#[derive(Default)]
+struct LastRead {
+    since: f64,
+    at: Option<f64>,
+}
+
+impl LastRead {
+    fn moved(&mut self, times: impl Iterator<Item = f64>) -> Option<f64> {
+        let newest = times.reduce(f64::max)?;
+        self.at.replace(newest).filter(|before| newest > *before && newest >= self.since + SETTLE).map(|_| newest)
+    }
 }
 
 /// Sits between the focus backend and the tracker: reports pass through, and while a terminal is in front the
@@ -172,6 +189,7 @@ struct Look<P> {
     terminal: Terminal,
     sessions: Vec<(u64, Vec<u32>)>,
     away: bool,
+    own: Vec<u64>,
 }
 
 fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foreground>>, hooks: &Hooks<P>) {
@@ -181,6 +199,7 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
     let mut seen: Option<Look<P>> = None;
     let mut polls = 0;
     let mut last = now();
+    let mut last_read = LastRead::default();
     loop {
         let wait = match seen.as_ref().map(|l| l.terminal) {
             Some(Terminal::Yes | Terminal::Untyped) => POLL,
@@ -194,6 +213,7 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
                     current = newer;
                 }
                 learner.front_changed(now());
+                last_read = LastRead { since: now(), at: None };
                 seen = None;
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -212,11 +232,13 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
                     let procs = old.map_or_else(hooks.scan, |l| l.procs);
                     let terminal = terminal_window(&procs, fg.pid, &fg.wclass);
                     let (sessions, away) = if terminal == Terminal::Yes { sessions(&procs, fg.pid) } else { (Vec::new(), false) };
+                    let own = if terminal == Terminal::Yes && hooks.read.is_some() { devices(&procs, fg.pid).0 } else { Vec::new() };
+                    let own = own.into_iter().map(|(tty, _)| tty).collect();
                     crate::slow::note("proc_scan", "terminal", scanning);
-                    Look { procs, terminal, sessions, away }
+                    Look { procs, terminal, sessions, away, own }
                 }
             };
-            let Look { terminal, sessions, away, .. } = &*seen.insert(look);
+            let Look { terminal, sessions, away, own, .. } = &*seen.insert(look);
             if *terminal != Terminal::Yes {
                 return fg;
             }
@@ -225,6 +247,9 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
             let at = now();
             learner.poll(fg.pid, fg.window, (hooks.typed)(at - last), &ttys);
             last = at;
+            if let (Some(read), Some(at)) = (hooks.read, last_read.moved(own.iter().filter_map(|&t| (hooks.atime)(t)))) {
+                read(at);
+            }
             if sessions.len() < 2 && !away {
                 return fg;
             }
@@ -417,7 +442,7 @@ mod tests {
     #[test]
     fn a_window_with_the_only_tmux_pane_shows_it_without_typing() {
         let (out, reports) = channel();
-        let tx = spawn(out, Hooks { scan: one_tmux_pane, atime: |_| None, typed: |_| false });
+        let tx = spawn(out, Hooks { scan: one_tmux_pane, atime: |_| None, typed: |_| false, read: None });
         let fg = Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: W1 };
         tx.send(Some(fg)).unwrap();
         let first = reports.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
@@ -471,7 +496,7 @@ mod tests {
     #[test]
     fn a_window_that_comes_with_its_session_keeps_it() {
         let (out, reports) = channel();
-        let tx = spawn(out, Hooks { scan: two_windows, atime: |_| None, typed: |_| true });
+        let tx = spawn(out, Hooks { scan: two_windows, atime: |_| None, typed: |_| true, read: None });
         let fg = Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: vec![30], window: W2 };
         tx.send(Some(fg.clone())).unwrap();
         assert_eq!(reports.recv_timeout(Duration::from_secs(5)).unwrap(), Some(fg));
@@ -480,7 +505,7 @@ mod tests {
     #[test]
     fn an_unlisted_terminal_shows_its_pane_once_someone_types_in_it() {
         let (out, reports) = channel();
-        let tx = spawn(out, Hooks { scan: || Unlisted(one_tmux_pane(), |_| TYPED.load(std::sync::atomic::Ordering::Relaxed)), atime: |_| None, typed: |_| false });
+        let tx = spawn(out, Hooks { scan: || Unlisted(one_tmux_pane(), |_| TYPED.load(std::sync::atomic::Ordering::Relaxed)), atime: |_| None, typed: |_| false, read: None });
         let fg = Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: W1 };
         tx.send(Some(fg.clone())).unwrap();
         assert_eq!(reports.recv_timeout(Duration::from_secs(5)).unwrap(), Some(fg), "the last key went to another app");
@@ -491,6 +516,34 @@ mod tests {
     // The top processes of the sessions on T1 and T2.
     const ON_T1: &[u32] = &[20];
     const ON_T2: &[u32] = &[30];
+
+    #[test]
+    fn typing_in_the_terminal_in_front_is_seen_and_a_pane_an_agent_types_in_isnt() {
+        static READ: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
+        static AT: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([50.0, 60.0]);
+        let atime = |tty| Some(AT.lock().unwrap()[usize::from(tty != T1)]);
+        let (out, _reports) = channel();
+        let tx = spawn(out, Hooks { scan: one_tmux_pane, atime, typed: |_| true, read: Some(|at| READ.lock().unwrap().push(at)) });
+        tx.send(Some(Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: W1 })).unwrap();
+        thread::sleep(POLL + POLL / 2);
+        AT.lock().unwrap()[1] = now() + 5.0;
+        thread::sleep(POLL + POLL / 2);
+        assert!(READ.lock().unwrap().is_empty());
+        let typed = now() + 5.0;
+        AT.lock().unwrap()[0] = typed;
+        thread::sleep(POLL + POLL / 2);
+        assert_eq!(*READ.lock().unwrap(), [typed]);
+    }
+
+    #[test]
+    fn reads_from_the_switch_to_a_terminal_are_no_typing() {
+        let mut l = LastRead { since: 100.0, at: None };
+        assert_eq!(l.moved([50.0, 60.0].into_iter()), None);
+        assert_eq!(l.moved([101.0, 60.0].into_iter()), None);
+        assert_eq!(l.moved([101.0, 103.0].into_iter()), Some(103.0));
+        assert_eq!(l.moved([101.0, 103.0].into_iter()), None);
+        assert_eq!(l.moved(std::iter::empty()), None);
+    }
 
     fn poll(l: &mut Learner, window: u64, typed: bool, t1: f64, t2: f64) {
         l.poll(OWNER, window, typed, &[(T1, ON_T1, Some(t1)), (T2, ON_T2, Some(t2))]);
@@ -650,7 +703,7 @@ mod tests {
     #[test]
     fn the_filter_fills_in_the_window_once_someone_types_in_it() {
         let (out, reports) = channel();
-        let tx = spawn(out, Hooks { scan: two_windows, atime: time_of, typed: |_| true });
+        let tx = spawn(out, Hooks { scan: two_windows, atime: time_of, typed: |_| true, read: None });
         let fg = Foreground { pid: OWNER, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: W1 };
         tx.send(Some(fg.clone())).unwrap();
         let first = reports.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
