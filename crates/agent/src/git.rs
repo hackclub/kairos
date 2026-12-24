@@ -639,6 +639,7 @@ struct Engine {
     git: Git,
     state_path: PathBuf,
     excluded: Arc<Excluded>,
+    wsl_held: fn() -> Vec<String>,
     saved: Saved,
     repos: HashMap<PathBuf, Repo>,
     rejected: HashMap<PathBuf, Instant>,
@@ -661,6 +662,7 @@ impl Engine {
             git,
             state_path,
             excluded,
+            wsl_held: crate::wsl::held_distros,
             saved,
             repos: HashMap::new(),
             rejected: HashMap::new(),
@@ -780,15 +782,23 @@ impl Engine {
         }
     }
 
+    fn wsl_active(&self, root: &Path, held: &mut Option<Vec<String>>) -> bool {
+        let Some(distro) = crate::wsl::path_distro(root) else {
+            return true;
+        };
+        held.get_or_insert_with(|| (self.wsl_held)()).iter().any(|d| d.eq_ignore_ascii_case(&distro))
+    }
+
     /// Each update restarts kairosd. Repos followed in the last two days are watched again right away, not once their project
     /// shows activity, so a commit is seen when it lands.
     fn restore(&mut self, now: Instant, now_secs: f64) -> Vec<(PathBuf, RecursiveMode)> {
+        let mut held = None;
         let mut recent: Vec<(f64, String, String)> = self
             .saved
             .repos
             .iter()
             .filter_map(|(root, m)| Some((m.checked.map_or(m.touched, |c| c.0), root.clone(), m.id.clone()?)))
-            .filter(|(last, ..)| now_secs - last <= MAX_AGE)
+            .filter(|(last, root, _)| now_secs - last <= MAX_AGE && self.wsl_active(Path::new(root), &mut held))
             .collect();
         recent.sort_by(|a, b| b.0.total_cmp(&a.0));
         recent.into_iter().take(RESTORE).flat_map(|(_, root, id)| self.register(PathBuf::from(root), id, now, now_secs)).collect()
@@ -848,10 +858,16 @@ impl Engine {
     fn tick(&mut self, now: Instant, now_secs: f64) -> Vec<Event> {
         let mut out = Vec::new();
         self.drop_excluded();
+        let mut held = None;
         if now >= self.next_sweep {
             self.next_sweep = now + SWEEP;
-            for repo in self.repos.values_mut() {
-                repo.check_at.get_or_insert(now);
+            let roots: Vec<PathBuf> = self.repos.keys().cloned().collect();
+            for root in roots {
+                if self.wsl_active(&root, &mut held) {
+                    if let Some(repo) = self.repos.get_mut(&root) {
+                        repo.check_at.get_or_insert(now);
+                    }
+                }
             }
         }
         let roots: Vec<PathBuf> = self.repos.keys().cloned().collect();
@@ -859,7 +875,7 @@ impl Engine {
             if self.repos.get(&root).and_then(|r| r.check_at).is_some_and(|t| now >= t) {
                 out.extend(self.check(&root, now_secs));
             }
-            if self.repos.get(&root).is_some_and(|r| r.diff_pending && now >= r.next_diff) {
+            if self.repos.get(&root).is_some_and(|r| r.diff_pending && now >= r.next_diff) && self.wsl_active(&root, &mut held) {
                 out.extend(self.sample(&root, now, now_secs));
             }
         }
@@ -1953,6 +1969,39 @@ mod tests {
         e.activity(&child);
         assert!(e.tick(t, now()).is_empty());
         assert!(e.repos.is_empty());
+    }
+
+    #[test]
+    fn wsl_repos_are_not_touched_while_no_host_holds_their_distro() {
+        let f = fixture("wsl-idle");
+        let wsl_root = PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\ada\proj");
+        let mut e = engine(&f.dir);
+        e.wsl_held = Vec::new;
+        let t = Instant::now();
+        let ts = now();
+        e.saved.repos.insert(
+            key(&wsl_root),
+            Mark { head: Some("a".repeat(40)), since: ts, touched: ts, checked: Some((ts, 0)), id: Some("ada/proj".into()) },
+        );
+        assert!(e.restore(t, ts).is_empty(), "restore skips an unheld WSL repo");
+        assert!(e.rejected.is_empty(), "did not probe or reject the unheld WSL repo");
+
+        e.repos.insert(
+            wsl_root.clone(),
+            Repo {
+                id: "ada/proj".into(),
+                gitdir: wsl_root.join(".git"),
+                common: wsl_root.join(".git"),
+                check_at: None,
+                diff_pending: true,
+                next_diff: t,
+                last_diff: None,
+            },
+        );
+        assert!(e.tick(t + SWEEP, ts + 600.0).is_empty());
+        assert!(e.repos.contains_key(&wsl_root), "sweep and diff skip unheld WSL repo instead of probing or dropping it");
+        assert!(e.repos[&wsl_root].check_at.is_none());
+        assert!(e.repos[&wsl_root].diff_pending);
     }
 
     // kairosd has no console, so a console program it starts opens a window unless created without one.

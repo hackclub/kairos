@@ -26,7 +26,11 @@ pub use linux::{capture, classify, godot_holds, pointer, pointer_every, process_
 pub use macos::{classify, godot_holds, process_cwd, spawn};
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use windows::{classify, godot_holds, process_cwd, spawn};
+pub use windows::{classify, godot_holds, process_cwd, spawn, wsl_host_ids};
+#[cfg(not(windows))]
+pub fn wsl_host_ids() -> Vec<String> {
+    Vec::new()
+}
 #[cfg(windows)]
 pub use windows_capture::{capture, pointer, pointer_every};
 
