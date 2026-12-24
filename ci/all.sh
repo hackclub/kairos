@@ -40,6 +40,8 @@ while read -r harness version scenario <&3; do
     "./target/release/lab$exe" run "$harness" "$version" --kairosd "dist/$target/kairosd$exe" --scenario "${scenario:-basic}" --work "$work" --save saved "$@" > out.txt 2>&1 || ok=0
     if [ "$ok" = 1 ] || [ "$try" = 2 ] || grep -q '^FAIL' out.txt; then break; fi
     echo "RETRY $harness $version ${scenario:-basic}: $(grep '^lab: ' out.txt | grep -v 'run folder\|: a system dialog\|: confirming\|: in VS Code\|pressed Enter again' | tail -1 | cut -c 1-200)" | tee -a result.txt
+    # What the first go showed, or nobody can tell later why it was needed.
+    grep -v '^\s*$' out.txt | head -300 | sed 's/^/  | /' >> result.txt
   done
   [ "$ok" = 1 ] || failed=1
   # The screen or page a run gave up on is kept, indented, under its line.
