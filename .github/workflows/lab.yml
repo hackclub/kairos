@@ -18,7 +18,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh run download 51620078108 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+          gh run download 51624763255 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
           ls -la dist
       - name: set up WSL2
         uses: Vampire/setup-wsl@v7.2.0

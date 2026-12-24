@@ -285,6 +285,7 @@ try {
     try { Stop-Process -Id $modelProc.Id -Force -ErrorAction SilentlyContinue } catch {}
     $newWsl = @(Get-Process wsl, wslhost -ErrorAction SilentlyContinue | Where-Object { $beforeWsl -notcontains $_.Id })
     foreach ($p in $newWsl) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
+    & wsl.exe -d $distro -u root -e pkill -f 'codex app-server|fake_model' 2>$null
     # Check if distro idles out while kairosd stays running on notepad (wait up to 40s)
     $idledOut = $false
     $t0 = Get-Date
