@@ -854,8 +854,9 @@ fn a_prompt_to_amps_cloud_is_typed_in_its_app_only_with_input_there() {
         let Kind::Prompt { via, .. } = &mut prompt.kind else { unreachable!() };
         *via = Some(App::AmpApp);
         let focus = Kind::Focus { class: Class::AgentApp, app: Some(app), testing: None };
-        let input = |ts: f64| Kind::Present { input: Some(input_bits(ts, &[ts - 58.0, last_input])), keys: None, injected: None };
-        let events = [ev(900.0, None, focus), ev(960.0, None, input(960.0)), ev(1020.0, None, input(1020.0)), prompt, reply(1100.0, 10)];
+        let inputs: Vec<f64> = (0..90).map(|i| last_input - f64::from(i)).collect();
+        let input = |ts: f64| present_with(ts, &input_bits(ts, &inputs));
+        let events = [ev(880.0, None, focus), input(900.0), input(960.0), prompt, input(1020.0), reply(1100.0, 10)];
         let secs = |class: CreditClass| credit_v18(&events, &[]).iter().filter(|c| c.class == class).map(|c| c.end - c.start).sum::<f64>();
         (secs(CreditClass::Typing), secs(CreditClass::Remote))
     };

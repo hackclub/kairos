@@ -41,10 +41,10 @@ export default function (amp: PluginAPI) {
 			return /\s--no-tui(\s|$)/.test(args) && !/\s(-x|--execute)(\s|$)/.test(args)
 		})().catch(() => false))
 
-	// A prompt reaches a runner seconds after it was sent, a thread's first one the latest. A thread's id starts with the
-	// time it was made.
-	const sentAt = (id: string, first: boolean, created: string | undefined, now: number) => {
-		const at = created ? Date.parse(created) : first ? parseInt(id.slice(2, 10) + id.slice(11, 15), 16) : NaN
+	// A thread's first prompt reaches a runner seconds after it was sent, and a thread's id starts with the time it was
+	// made. The ones after it come right away. One that waited for the agent has only the time it was delivered, in Amp too.
+	const sentAt = (id: string, first: boolean, now: number) => {
+		const at = first ? parseInt(id.slice(2, 10) + id.slice(11, 15), 16) : NaN
 		return at <= now && now - at < 60_000 ? at / 1000 : undefined
 	}
 
@@ -72,9 +72,7 @@ export default function (amp: PluginAPI) {
 		const now = Date.now()
 		const remote = async () => {
 			if (!(await isRunner()) || (await ctx.thread.parentThreadID())) return false
-			const said = await ctx.thread.messages({ limit: 5 }).catch(() => [])
-			const created = said.find(m => m.id === event.id)?.createdAt
-			send({ ...prompt, via: 'app', sent: sentAt(id, first, created, now) })
+			send({ ...prompt, via: 'app', sent: sentAt(id, first, now) })
 			return true
 		}
 		typed.set(id, within(5000, remote().catch(() => false), false))
