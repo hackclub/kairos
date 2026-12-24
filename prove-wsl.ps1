@@ -110,7 +110,7 @@ chown -R tester:tester /home/tester
 cat << "EOF" > /usr/local/bin/claude
 #!/bin/sh
 printf "\033]0;\342\234\263 Claude Code\007"
-exec sleep 120
+sleep 120
 EOF
 chmod 755 /usr/local/bin/claude
 '
