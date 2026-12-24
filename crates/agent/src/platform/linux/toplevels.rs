@@ -52,6 +52,11 @@ impl Windows {
         self.open.iter().find(|w| w.id == *id)
     }
 
+    #[cfg(test)]
+    pub fn of(front: Window) -> Windows {
+        Windows { active: vec![front.id], open: vec![front] }
+    }
+
     fn get(&mut self, id: u64) -> Option<&mut Window> {
         self.open.iter_mut().find(|w| w.id == id)
     }

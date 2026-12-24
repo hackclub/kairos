@@ -638,6 +638,8 @@ impl Owners {
         match self.front().and_then(|id| self.known.get(&id)) {
             Some(k) if !k.terminals.is_empty() => POLL.saturating_sub(self.polled.elapsed()).max(BLINK),
             Some(k) if k.owner.is_none() => k.next.map_or(POLL, |at| at.saturating_duration_since(Instant::now()).max(BLINK)),
+            // It may only be handing the window to the one already running, like `code .`.
+            Some(k) if k.owner.is_some_and(|(_, at)| since_boot() - at < FRESH) => POLL,
             Some(_) => RETRY,
             None => IDLE,
         }
@@ -906,6 +908,29 @@ mod tests {
         assert_eq!(k.launcher(&folders).name.as_deref(), Some("thing-bin"));
         fs::remove_file(&file).unwrap();
         assert_eq!(k.launcher(&folders).name.as_deref(), Some("thing-bin"));
+    }
+
+    #[test]
+    fn a_program_that_just_started_is_looked_at_again_soon() {
+        let mut owners = Owners {
+            env: SessionEnv::default(),
+            socket: PathBuf::new(),
+            folders: Vec::new(),
+            windows: Windows::of(Window { id: 1, app_id: "code".into(), title: String::new() }),
+            last_front: 1,
+            known: HashMap::new(),
+            typed: Typed::default(),
+            shells: None,
+            polled: Instant::now(),
+            told: HashSet::new(),
+            asked: None,
+        };
+        let mut owned_since = |at: f64| {
+            owners.known.insert(1, Known { app_id: "code".into(), owner: Some((40, at)), ..Known::default() });
+            owners.wait()
+        };
+        assert_eq!(owned_since(since_boot()), POLL);
+        assert_eq!(owned_since(since_boot() - FRESH - 1.0), RETRY);
     }
 
     #[test]
