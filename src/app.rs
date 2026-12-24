@@ -2168,9 +2168,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         Drive::Page => Page::open_where(PORT, Duration::from_secs(90), |t| {
             t["type"] == "page" && (!matches!(app.source, Source::AntigravityApp) || t["url"].as_str().is_some_and(|u| u.starts_with("http://127.0.0.1:")))
         }).and_then(|mut page| {
-            let broke = args.work.join("broke");
             let r = start(&mut page).and_then(|()| match scenario.name {
-                _ if !broke.exists() => fs::write(&broke, "").map_err(Into::into).and_then(|()| bail!("broken on purpose")),
                 "remote" => drive_remote(&mut page, &scenario, &mut turns, &exe, &p.home).map(|r| elsewhere = Some(r)),
                 "account" => drive_account(&mut page, &scenario, &mut turns, &exe, &p.home, if h.id == "codex" { "codex" } else { "claudeAgent" }, &own).map(|b| blank.push(b)),
                 _ => drive(&mut page, COMPOSER, &scenario, &mut turns),
