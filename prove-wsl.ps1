@@ -85,14 +85,17 @@ Write-Host "Downloading $url"
 Invoke-WebRequest -Uri $url -OutFile $tgzWin
 $tgzLinux = (wsl.exe -d $distro -e wslpath -u ($tgzWin -replace '\\', '/')).Trim()
 wsl.exe -d $distro -u root -e sh -c "set -eu
-mkdir -p /tmp/codex-unpack
-tar -xzf '$tgzLinux' -C /tmp/codex-unpack
-if [ -f /tmp/codex-unpack/bin/codex ]; then
-  cp /tmp/codex-unpack/bin/codex /usr/local/bin/codex
+rm -rf /opt/codex && mkdir -p /opt/codex
+tar -xzf '$tgzLinux' -C /opt/codex
+chmod -R a+rX /opt/codex
+if [ -f /opt/codex/bin/codex ]; then
+  chmod +x /opt/codex/bin/*
+  ln -sfn /opt/codex/bin/codex /usr/local/bin/codex
 else
-  find /tmp/codex-unpack -type f -name 'codex*' -exec cp {} /usr/local/bin/codex \; -quit
+  bin=\$(find /opt/codex -type f -name 'codex*' | head -n 1)
+  chmod +x \"\$bin\"
+  ln -sfn \"\$bin\" /usr/local/bin/codex
 fi
-chmod 755 /usr/local/bin/codex
 codex --version
 "
 
@@ -134,7 +137,7 @@ class H(BaseHTTPRequestHandler):
 
 ThreadingHTTPServer(("127.0.0.1", 18765), H).serve_forever()
 '@
-[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\tmp\fake_model.py", $fakePy)
+[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\tmp\fake_model.py", ($fakePy -replace "`r`n", "`n"))
 
 $codexCfg = @'
 model = "gpt-5.1-codex"
@@ -151,7 +154,7 @@ env_key = "LAB_KEY"
 [projects.'/home/tester/codex-proj']
 trust_level = "trusted"
 '@
-[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\home\tester\.codex\config.toml", $codexCfg)
+[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\home\tester\.codex\config.toml", ($codexCfg -replace "`r`n", "`n"))
 
 wsl.exe -d $distro -e sh -c 'for f in /home/tester/.bashrc /home/tester/.profile; do grep -q "LAB_KEY" "$f" 2>/dev/null || printf "\nexport LAB_KEY=lab\n" >> "$f"; done'
 
@@ -197,6 +200,8 @@ function Wait-Focus([string]$label, [int]$afterIdx, [string]$wantClass, [string]
     Read-FocusEvents | ForEach-Object { Write-Host "    ts=$($_.ts) class=$($_.class) project=$($_.project)" }
     Write-Host "  WSL processes:"
     & wsl.exe -d $distro -e ps -ef | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
+    Write-Host "  /tmp/codex.err:"
+    & wsl.exe -d $distro -e sh -c 'cat /tmp/codex.err 2>/dev/null || echo "(empty)"' | ForEach-Object { Write-Host "    $_" }
     Write-Host "  kairosd diag:"
     Get-Content -Path "$data\diag.log" -ErrorAction SilentlyContinue | Select-Object -Last 30 | ForEach-Object { Write-Host "    $_" }
     throw "Failed check: $label"
@@ -217,7 +222,7 @@ try {
 
     # Check 2: Type `codex` into the open Ubuntu shell (idle)
     Write-Host "`n=== 6. Type 'codex' into the open Ubuntu shell (IDLE) ==="
-    [WinUi]::SendText("codex`n")
+    [WinUi]::SendText("codex 2>/tmp/codex.err`n")
     $idx = Wait-Focus "Check 2: codex idle in codex-proj" $idx "agent_terminal" "codex-proj" 25
     Start-Sleep -Seconds 3
     Write-Host "  Idle Codex fgTitle=[$([WinUi]::ForegroundTitle())]"
