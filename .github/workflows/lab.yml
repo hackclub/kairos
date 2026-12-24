@@ -128,6 +128,10 @@ jobs:
           distribution: Ubuntu-24.04
           wsl-version: 2
           additional-packages: git openssh-server
+      - name: allow WSL to reach the lab model (Windows)
+        if: runner.os == 'Windows' && contains(env.VERSIONS, 'wsl')
+        shell: pwsh
+        run: New-NetFirewallRule -DisplayName "kairos-lab" -Direction Inbound -Program (Resolve-Path "target\release\lab.exe").Path -Action Allow -Profile Any | Out-Null
       # Each run happens in a terminal window in front, where Kairos has to find the agent.
       - name: every version (Windows)
         if: runner.os == 'Windows'

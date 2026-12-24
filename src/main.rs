@@ -1367,9 +1367,22 @@ fn run() -> Result<bool> {
     }
     let scenario = Arc::new(scenario);
     let model_project = wsl.as_ref().map_or_else(|| project.clone(), |w| PathBuf::from(&w.linux_project));
-    let model = Model::start(scenario.clone(), model_project)?.reads_first(h.reads_first).renames_calls(h.renames_calls);
+    let model_addr = if in_wsl { "0.0.0.0:0" } else { "127.0.0.1:0" };
+    let model = Model::start_on(model_addr, scenario.clone(), model_project)?.reads_first(h.reads_first).renames_calls(h.renames_calls);
     // The VM's name for this side.
-    let url = format!("http://{}:{}", if vm { "192.168.5.2" } else { "127.0.0.1" }, model.port);
+    let host = if vm {
+        "192.168.5.2".to_string()
+    } else if let Some(w) = &wsl {
+        wsl_sh(
+            &w.distro,
+            "if curl -sS -m 1 \"http://127.0.0.1:$1/\" >/dev/null 2>&1; then printf 127.0.0.1; else h=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -n \"$h\" ] || h=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf); printf '%s' \"$h\"; fi",
+            &[&model.port.to_string()],
+        )?
+    } else {
+        "127.0.0.1".to_string()
+    };
+    let url = format!("http://{host}:{}", model.port);
+    eprintln!("lab: model url={url}");
     eprintln!("lab: {} {version}, scenario {}, run folder {}", h.id, scenario.name, run.display());
 
     let code = if in_editor { Some(app::Editor::install(&tools)?) } else { None };

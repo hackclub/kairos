@@ -62,7 +62,11 @@ enum Plan {
 
 impl Model {
     pub fn start(scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
-        let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
+        Model::start_on("127.0.0.1:0", scenario, project)
+    }
+
+    pub fn start_on(addr: &str, scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
+        let server = Server::http(addr).map_err(|e| anyhow!("{e}"))?;
         let port = server.server_addr().to_ip().ok_or_else(|| anyhow!("the model server has no port"))?.port();
         let state = Arc::new(Mutex::new(State { lanes: Vec::new(), requests: Vec::new(), problems: Vec::new(), reads_first: false, renames_calls: false, by_text: false, thread: "", schemas: Vec::new() }));
         let shared = state.clone();
