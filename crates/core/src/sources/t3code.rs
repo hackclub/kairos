@@ -406,6 +406,18 @@ fn sessions(db: &Path, session: Option<&str>) -> rusqlite::Result<HashMap<String
     Ok(out)
 }
 
+/// Whether the store at `db` still says who sent its newest messages, for `kairos doctor`. A T3 Code update that moves
+/// this counts every prompt as the person's.
+pub fn names_senders(db: &Path) -> rusqlite::Result<bool> {
+    let mut items: Vec<Item> = sessions(db, None)?.into_values().flatten().collect();
+    if items.is_empty() {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        return conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages)", [], |r| r.get(0));
+    }
+    items.sort_by(|a, b| b.at.total_cmp(&a.at));
+    Ok(items.iter().take(3).any(|i| i.typed.is_some()))
+}
+
 // The message behind a prompt was sent before `ts` and after the prompt before it, unless it waited in the queue behind
 // another. So a prompt counts only when every message sent in that stretch was typed: an agent's message in it could be
 // this prompt. With no prompt before it to go by, only the newest message is looked at.
@@ -527,6 +539,23 @@ pub(crate) mod tests {
     // 2026-11-07T05:00:00Z, well in the past so nothing waits for a fresh session.
     fn secs(at: u32) -> f64 {
         1_794_027_600.0 + f64::from(at)
+    }
+
+    #[test]
+    fn a_store_that_stopped_naming_senders_shows() {
+        let mut s = store("names-senders");
+        assert!(names_senders(&s.path).unwrap(), "nothing sent yet");
+        s.thread("p1", "s1");
+        s.message("p1", 10, "user", "web", "");
+        assert!(names_senders(&s.path).unwrap());
+        for at in [20, 30, 40] {
+            s.message("p1", at, "", "", "");
+        }
+        assert!(!names_senders(&s.path).unwrap());
+        s.conn.execute("UPDATE orchestration_v2_projection_turn_items SET type = 'prompt'", []).unwrap();
+        assert!(!names_senders(&s.path).unwrap(), "messages no turn leads to");
+        s.conn.execute_batch("ALTER TABLE orchestration_v2_projection_messages RENAME TO messages_v3").unwrap();
+        assert!(names_senders(&s.path).is_err());
     }
 
     #[test]
