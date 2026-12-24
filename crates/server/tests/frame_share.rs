@@ -213,6 +213,30 @@ async fn programs_get_a_timelapse_link_to_shared_frames() {
 }
 
 #[tokio::test]
+async fn frames_of_the_same_moment_stay_on_one_page() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    b.pair("laptop").await;
+    // The 500th and 501st are of the same moment.
+    app.exec(
+        "INSERT INTO frames (user_id, device_id, picture, ts, app, project, stored_at)
+         SELECT d.user_id, d.id, lpad(i::text, 64, '0'), 1800000000.25 + CASE WHEN i = 501 THEN 500 ELSE i END, 'krita', 'ada/ship', now()
+         FROM devices d, generate_series(1, 510) i",
+    )
+    .await;
+    programs::create(&app.st.pool, None, "stardance", "A program", "test").await.unwrap();
+    let key = programs::new_key(&app.st.pool, None, "stardance", Some("site"), "test").await.unwrap().0;
+    let first = app.api(Method::GET, "/api/v1/users/ada/frames/ada/ship", None, Some(&key)).await.json();
+    let next = first["next_after"].as_f64().unwrap();
+    let rest = app.api(Method::GET, &format!("/api/v1/users/ada/frames/ada/ship?after={next}"), None, Some(&key)).await.json();
+    let n = |page: &Value| page["frames"].as_array().unwrap().len();
+    assert_eq!((n(&first), n(&rest)), (501, 9));
+    assert_eq!(rest["next_after"], Value::Null);
+    app.finish().await;
+}
+
+#[tokio::test]
 async fn devices_hear_the_old_names_of_a_shared_project() {
     let app = TestApp::new().await;
     let mut b = app.browser();

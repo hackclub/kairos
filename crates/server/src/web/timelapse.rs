@@ -42,11 +42,12 @@ pub struct Shown {
 const KEPT: &str = "f.user_id = $1 AND f.stored_at IS NOT NULL AND f.deleted_at IS NULL";
 const COUNTS_FOR: &str = "COALESCE(a.canonical, f.moved_to, f.project)";
 
-/// The stored, kept frames that count for `project` (through merges) after `after`, oldest first.
+/// The stored, kept frames that count for `project` (through merges) after `after`, oldest first. `limit` of them, and any more
+/// of the last one's time, so the next `after` skips none.
 pub async fn shown(c: &impl GenericClient, user_id: i64, project: &str, after: f64, limit: i64) -> anyhow::Result<Vec<Shown>> {
     let rows = c
         .query(
-            &format!("SELECT f.picture, f.ts, f.app FROM frames f {SHARED} WHERE {KEPT} AND {COUNTS_FOR} = $2 AND f.ts > $3 ORDER BY f.ts LIMIT $4"),
+            &format!("SELECT f.picture, f.ts, f.app FROM frames f {SHARED} WHERE {KEPT} AND {COUNTS_FOR} = $2 AND f.ts > $3 ORDER BY f.ts FETCH FIRST $4 ROWS WITH TIES"),
             &[&user_id, &project, &after, &limit],
         )
         .await?;
