@@ -165,7 +165,7 @@ impl Turn {
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
             "t3_prompt": self.t3_prompt, "open": self.open, "resumable": self.resumable, "woke": self.woke,
-            "remote": self.remote,
+            "remote": self.remote, "asks": self.asks,
         })
     }
 
@@ -178,6 +178,7 @@ impl Turn {
             resumable: v.get("resumable").and_then(Value::as_bool).unwrap_or(false),
             woke: v.get("woke").and_then(Value::as_f64),
             remote: v.get("remote").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect(),
+            asks: v.get("asks").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default(),
             last_ts: v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0),
             reply_words: v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize,
             tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
@@ -1088,6 +1089,29 @@ mod tests {
             assert_eq!((*reply_words, *tools, *files_changed), (4, 2, 1), "cut after {cut}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_question_open_at_a_restart_keeps_when_it_was_asked() {
+        let dir = std::env::temp_dir().join(format!("kairos-claude-restart-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("-w-p")).unwrap();
+        let f = dir.join("-w-p/s1.jsonl");
+        std::fs::write(&f, "").unwrap();
+        let mut src = Claude::new(vec![dir.clone()]);
+        src.poll();
+        let lines: Vec<String> = [P, ASK, ANSWER].iter().enumerate().map(|(i, l)| tag(l, &format!("u{i}"), "s1")).collect();
+        append(&f, &lines[..2]);
+        src.poll();
+        let state = src.state();
+        assert!(!state.to_string().contains("Which parser"), "{state}");
+        let mut src = Claude::new(vec![dir.clone()]);
+        src.restore(&state);
+        append(&f, &lines[2..]);
+        let got = answers(&src.poll());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, Kind::Answered { session: "s1".into(), asked: base("10:00:10"), why: Ask::Question, shown_words: 16, answer_words: 3 });
     }
 
     // What Claude Code 2.1 writes: a session sent to the background goes on as a new session whose file starts with
