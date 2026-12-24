@@ -306,7 +306,7 @@ impl Recorder {
         self.after_present = false;
     }
 
-    /// Presents go on from here, for when the process is asked to stop and then isn't ended.
+    /// Writes the minute so far, before a pause or when the process is asked to stop. Presents go on from here if it isn't ended.
     fn stop(&mut self) {
         if self.after_present && self.next_present.is_some() {
             self.write_present(now());
@@ -318,6 +318,7 @@ impl Recorder {
         if until <= now() {
             return;
         }
+        self.stop();
         self.paused_until = Some(until);
         self.next_present = None;
         self.write(Event::new(now(), None, Kind::Pause { until }));
@@ -611,6 +612,26 @@ mod tests {
         rec.handle(Msg::Resumed);
         stop(&mut rec);
         assert_eq!(presents(&rec), 1, "back from a break: the minute began at the return");
+    }
+
+    #[test]
+    fn a_pause_keeps_the_minute_so_far() {
+        let (mut rec, _dir) = recorder("pause-minute");
+        rec.handle(Msg::PresenceReady);
+        rec.next_present = Some(Instant::now());
+        rec.tick();
+        let before = rec.today.events.len();
+        rec.handle(Msg::Pause(now() + 1000.0));
+        rec.handle(Msg::Pause(now() + 2000.0));
+        let names: Vec<&str> = rec.today.events[before..].iter().map(|e| e.kind.name()).collect();
+        assert_eq!(names, ["present", "pause", "pause"]);
+        assert!(rec.next_present.is_none());
+
+        let (mut rec, _dir) = recorder("pause-first");
+        rec.handle(Msg::PresenceReady);
+        rec.handle(Msg::Pause(now() + 1000.0));
+        assert_eq!(rec.today.events.last().map(|e| e.kind.name()), Some("pause"));
+        assert!(!rec.today.events.iter().any(|e| matches!(e.kind, Kind::Present { .. })), "nothing vouches for the start of the first minute");
     }
 
     #[test]
