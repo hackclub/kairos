@@ -519,8 +519,8 @@ fn vscode_start(port: u16) -> Result<Page> {
     sleep(Duration::from_secs(2));
     page.widen_chat()?;
     let picked = |page: &mut Page| -> Result<bool> { Ok(page.ax()?.iter().any(|(_, n, _)| n == "Models, Lab Model")) };
-    let until = Instant::now() + Duration::from_secs(60);
-    let mut looked = false;
+    let until = Instant::now() + Duration::from_secs(90);
+    let mut looked: Option<Instant> = None;
     while !picked(&mut page)? {
         if Instant::now() > until {
             // Indented, so the CI's result.txt keeps the lines.
@@ -531,12 +531,16 @@ fn vscode_start(port: u16) -> Result<Page> {
             let indent = |s: &str| s.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
             bail!("the chat never offered the lab's model (input width {width}). Page:\n{}\nButtons:\n{}\nAccessibility names:\n{}", indent(&page.text()?), indent(&buttons.join("\n")), indent(&names.join("\n")));
         }
-        // Until the person opens the list of models once, the chat shows a note about adding one.
-        if !looked && page.text()?.contains("Add Models") {
+        // Until the person opens the list of models once, the chat shows a note about adding one. Opened before its own
+        // extension is up, the list has nothing in it and VS Code doesn't look again by itself.
+        if looked.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) && page.text()?.contains("Add Models") {
+            if looked.is_some() {
+                eprintln!("lab: in VS Code the list of models was empty, opening it again");
+            }
             page.click("Add Models")?;
             sleep(Duration::from_secs(2));
             page.key("Escape")?;
-            looked = true;
+            looked = Some(Instant::now());
         }
         sleep(Duration::from_millis(500));
     }
@@ -565,7 +569,7 @@ impl Editor {
         let (data, named) = vscode_data(&p.home)?;
         if !named && args.real_home && OS == "windows" {
             // The runner's own, left by the run before: VS Code's welcome comes only on a first start.
-            let _ = fs::remove_dir_all(&data);
+            crate::clear(&data)?;
         }
         vscode_setup(&data, model_url)?;
         let file = data.join("User").join("settings.json");
@@ -1107,21 +1111,25 @@ fn screenshot(to: &Path) {
 /// starts in it from its button there. Each screen it shows and what the lab clicked there are kept in the run folder.
 fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<()> {
     let ways = ["Go to ChatGPT", "Skip", "Continue", "Continue without administrator access"];
-    let ready = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < ready {
-        let ax = page.ax()?;
-        if ax.iter().any(|(r, n, _)| r == "textbox" || n == "Finishing Windows setup" || n == "Engineering" || ways.contains(&n.as_str())) {
-            break;
-        }
-        sleep(Duration::from_millis(500));
-    }
-    sleep(Duration::from_secs(2));
     let mut log = String::new();
     for step in 0..10 {
-        // Run as its package, it first makes its Windows sandbox, which takes minutes.
-        let until = Instant::now() + Duration::from_secs(300);
-        while page.ax()?.iter().any(|(_, n, _)| n == "Finishing Windows setup") && Instant::now() < until {
-            sleep(Duration::from_secs(5));
+        // Run as its package, it first makes its Windows sandbox, which takes minutes. Between two screens the page is blank.
+        let (mut blank, began, mut seen) = (Instant::now(), Instant::now(), false);
+        while blank.elapsed() < Duration::from_secs(60) && began.elapsed() < Duration::from_secs(300) {
+            let ax = page.ax()?;
+            if ax.iter().any(|(_, n, _)| n == "Finishing Windows setup") {
+                blank = Instant::now();
+                seen = false;
+                sleep(Duration::from_secs(1));
+                continue;
+            }
+            let shows = ax.iter().any(|(r, n, _)| r == "textbox" || n == "Engineering" || ways.contains(&n.as_str()));
+            if shows && seen {
+                break;
+            }
+            // Still there two seconds later, or it was only passing by.
+            seen = shows;
+            sleep(Duration::from_millis(if shows { 2000 } else { 500 }));
         }
         if let Ok(shot) = page.call("Page.captureScreenshot", json!({ "format": "png" })) {
             fs::write(run.join(format!("shot{step}.b64")), shot["data"].as_str().unwrap_or_default())?;
@@ -1393,8 +1401,11 @@ impl Page {
     fn paste_image(&mut self, person: &Person, image: &Path) -> Result<()> {
         const SHOWN: &str = "document.querySelectorAll('img').length";
         let before = self.eval(SHOWN)?.as_u64();
+        let run = image.parent().context("the image is in no folder")?;
         // A Mac's first paste often does nothing.
         for _ in 0..3 {
+            // The app's other keys come through the page, this one from the system, whose dialogs would take it.
+            mac_allow(run);
             person.paste_image(image)?;
             let until = Instant::now() + Duration::from_secs(8);
             while Instant::now() < until {
@@ -1406,6 +1417,7 @@ impl Page {
                 sleep(Duration::from_millis(300));
             }
         }
+        screenshot(&run.join("paste.png"));
         bail!("the pasted image never showed. Page:\n{}", self.text()?)
     }
 
@@ -1883,7 +1895,7 @@ fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce
 
 /// The link opens the project in a new tab, on a slow Mac well after the window shows, and what is typed before that
 /// is lost. The app saves the open tab a moment after its message box is up, and Kairos reads the window's project there.
-fn opencode_tab(kd: &Path, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
+fn opencode_tab(kd: &Path, opened: impl Fn() -> bool, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
     let started = Instant::now();
     let until = started + Duration::from_secs(60);
     let mut confirm = Some(confirm);
@@ -1904,17 +1916,41 @@ fn opencode_tab(kd: &Path, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
             }
         }
         if Instant::now() > until {
+            // With the project open in the app it's Kairos that missed it, which gets no second go.
+            if opened() {
+                println!("FAIL opencode-desktop: the app has the project open and Kairos never saw its window there");
+            }
             bail!("Kairos never saw OpenCode desktop's window in the project");
         }
         sleep(Duration::from_millis(500));
     }
 }
 
-/// Stops every process whose program's path starts with one of `prefixes` (Windows).
-fn stop_under(prefixes: &[String]) {
-    let any = prefixes.iter().map(|p| format!("$_.Path -like '{p}*'")).collect::<Vec<_>>().join(" -or ");
-    let stop = format!("Get-Process | Where-Object {{ $_.Path -and ({any}) }} | Stop-Process -Force");
-    let _ = Command::new("powershell").args(["-NoProfile", "-Command", &stop]).output();
+/// Whether the app's own store names the folder.
+fn rune_names(home: &Path, project: &Path) -> bool {
+    let path = json!(project).to_string();
+    let path = path.trim_matches('"').as_bytes();
+    ["opencode.sqlite", "opencode.sqlite-wal"].iter().any(|f| fs::read(home.join(RUNE).join(f)).is_ok_and(|b| b.windows(path.len()).any(|w| w == path)))
+}
+
+/// Stops every process whose program's path starts with one of `prefixes`, and first the services among them, which
+/// Windows would start again (the Codex app's sandbox is one).
+pub fn stop_under(prefixes: &[String]) {
+    let any = |path: &str| prefixes.iter().map(|p| format!("{path} -like '{p}*'")).collect::<Vec<_>>().join(" -or ");
+    let stop = format!(
+        "Get-CimInstance Win32_Service | Where-Object {{ $p = \"$($_.PathName)\".Trim('\"'); {} }} | ForEach-Object {{ Stop-Service -Name $_.Name -Force }}; \
+         Get-Process | Where-Object {{ $_.Path -and ({}) }} | Stop-Process -Force",
+        any("$p"),
+        any("$_.Path")
+    );
+    if let Ok(o) = Command::new("powershell").args(["-NoProfile", "-Command", &stop]).output() {
+        String::from_utf8_lossy(&o.stderr).lines().filter(|l| !l.trim().is_empty()).take(3).for_each(|l| eprintln!("lab: stopping programs: {l}"));
+    }
+}
+
+/// Where Windows keeps the Codex app, and the sandbox service that comes with it.
+pub fn codex_package() -> String {
+    format!("{}\\WindowsApps\\OpenAI.Codex_", std::env::var("ProgramFiles").unwrap_or_default())
 }
 
 /// The app's own logs for a run that failed: every small .log file under `dir`, kept in the run folder (whose upload
@@ -2010,7 +2046,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let launch = if matches!(app.source, Source::VsCode) {
         let (data, named) = vscode_data(&p.home)?;
         if !named && args.real_home && OS == "windows" {
-            let _ = fs::remove_dir_all(&data);
+            crate::clear(&data)?;
         }
         vscode_setup(&data, &url)?;
         hackatime(&exe, &args.kairosd, &p)?;
@@ -2158,7 +2194,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
             "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
-            "opencode-desktop" => opencode_tab(&p.kd, || {
+            "opencode-desktop" => opencode_tab(&p.kd, || rune_names(&p.home, &p.project), || {
                 // Older releases can open their default tab over the linked project during startup.
                 if crate::older(&version, "2.4.3") {
                     return open_link(&exe, &link(&p.project), &p.home, &p.run);
@@ -2249,8 +2285,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         // What the tree missed, like a helper whose parent quit first. A codex left running holds files in ~/.codex,
         // the real home's on Windows, and the next run there can't clear it.
         let harness = cli.ancestors().find(|a| a.parent() == Some(tools.as_path())).unwrap_or(&bin_dir);
-        let package = format!("{}\\WindowsApps\\OpenAI.Codex_", std::env::var("ProgramFiles").unwrap_or_default());
-        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), package]);
+        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), codex_package()]);
     } else {
         let _ = Command::new("pkill").arg("-f").arg(folder).status();
         // The agent's server the app started from the harness's own folder, or agy from the run's home.

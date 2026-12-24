@@ -643,10 +643,7 @@ fn place(args: &Args, name: &str, version: &str, state: &[&str]) -> Result<Place
         // Every run starts as a first install, with nothing an earlier version left behind.
         for kept in state {
             let old = home.join(kept);
-            let gone = if old.is_dir() { fs::remove_dir_all(&old) } else if old.is_file() { fs::remove_file(&old) } else { Ok(()) };
-            if let Err(e) = gone {
-                bail!("removing {}: {e}{}", old.display(), running());
-            }
+            clear(&old)?;
         }
         home
     } else {
@@ -684,11 +681,73 @@ fn running() -> String {
     if !cfg!(windows) {
         return String::new();
     }
-    let list = "Get-Process | Where-Object { $_.Path -and $_.Path -notlike \"$env:SystemRoot\\*\" } | ForEach-Object { \"$($_.Id) $($_.Path)\" }";
+    let list = "Get-Process | Where-Object { $_.Path -notlike \"$env:SystemRoot\\*\" } | ForEach-Object { \"  $($_.Id) $($_.ProcessName) $($_.Path)\" }";
     match Command::new("powershell").args(["-NoProfile", "-Command", list]).output() {
-        Ok(o) => format!("\nrunning:\n{}", String::from_utf8_lossy(&o.stdout)),
+        Ok(o) => format!("\n  running:\n{}", String::from_utf8_lossy(&o.stdout)),
         Err(_) => String::new(),
     }
+}
+
+/// Removes what the run before left. On Windows a program that is still on its way out holds its files a little longer,
+/// so it gets half a minute, and what held them is said.
+fn clear(old: &Path) -> Result<()> {
+    let began = Instant::now();
+    let mut held = None;
+    loop {
+        let gone = if old.is_dir() { fs::remove_dir_all(old) } else if old.is_file() { fs::remove_file(old) } else { Ok(()) };
+        let Err(e) = gone else { break };
+        let by = held.get_or_insert_with(|| holders(old));
+        if !cfg!(windows) || began.elapsed() > Duration::from_secs(30) {
+            bail!("removing {}: {e}, held by {by:?}{}", old.display(), running());
+        }
+        let mut stop = vec![format!("{}\\", old.display())];
+        if old.ends_with(".codex") {
+            // The app can start its sandbox service after the run before has stopped everything.
+            stop.push(app::codex_package());
+        }
+        app::stop_under(&stop);
+        sleep(Duration::from_millis(500));
+    }
+    if let Some(by) = held {
+        eprintln!("lab: {} took {:.1} s to remove, held by {by:?}", old.display(), began.elapsed().as_secs_f32());
+    }
+    Ok(())
+}
+
+/// The programs with a file under `dir` open, as Windows' Restart Manager sees them.
+#[cfg(windows)]
+fn holders(dir: &Path) -> Vec<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::RestartManager::{RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO};
+    let (mut todo, mut files) = (vec![dir.to_path_buf()], Vec::new());
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => todo.push(e.path()),
+                Ok(_) => files.push(e.path().as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>()),
+                Err(_) => {}
+            }
+        }
+    }
+    let names: Vec<*const u16> = files.iter().map(|f| f.as_ptr()).collect();
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    let (mut session, mut need, mut got, mut why) = (0, 0, 16, 0);
+    unsafe {
+        let mut found: [RM_PROCESS_INFO; 16] = std::mem::zeroed();
+        if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
+            return Vec::new();
+        }
+        let ok = RmRegisterResources(session, names.len() as u32, names.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) == 0
+            && RmGetList(session, &mut need, &mut got, found.as_mut_ptr(), &mut why) == 0;
+        RmEndSession(session);
+        let found = if ok { &found[..got as usize] } else { &[] };
+        found.iter().map(|p| format!("{} {}", p.Process.dwProcessId, String::from_utf16_lossy(&p.strAppName).trim_end_matches('\0'))).collect()
+    }
+}
+
+#[cfg(not(windows))]
+fn holders(_dir: &Path) -> Vec<String> {
+    Vec::new()
 }
 
 /// The project Kairos names the agent's window and prompts after: none in a folder that is no project, where only the
@@ -1181,6 +1240,21 @@ fn command(bin: &Path, args: &[String], project: &Path, home: &Path, env: &[(Str
     cmd
 }
 
+/// OpenCode 1.x installs its plugin package on a first start, in its own process. On Windows that takes over a minute in
+/// which it takes no keys, so a prompt typed then is dated when it was over (BUGS #111).
+fn first_start(h: &Harness, version: &str, home: &Path, term: &mut Term) {
+    if h.id != "opencode" || !version.starts_with("1.") || !cfg!(windows) {
+        return;
+    }
+    let (began, done) = (Instant::now(), home.join(".config/opencode/node_modules/.package-lock.json"));
+    while !done.exists() && !term.exited() && began.elapsed() < Duration::from_secs(240) {
+        sleep(Duration::from_millis(250));
+    }
+    let what = if done.exists() { "took" } else { "hadn't finished after" };
+    eprintln!("lab: OpenCode's first start {what} {} s installing its plugin package", began.elapsed().as_secs());
+    sleep(Duration::from_secs(3));
+}
+
 /// A person starts on the agent once it's up in their terminal. Kairos sees the new program a moment later (up to 15 s
 /// when the window stays in front), and keys pressed before that count for whatever ran there first, the lab itself
 /// here. Gives when Kairos saw it, or nothing after 30 s: the checks say what Kairos saw.
@@ -1224,10 +1298,6 @@ fn run() -> Result<bool> {
         return app::run(app, &args);
     }
     let h = harness::find(&args.harness)?;
-    if cfg!(windows) && h.id == "opencode" && args.version.starts_with("1.") {
-        println!("SKIP {} {} {}: OpenCode 1.x never finishes a turn on Windows here (BUGS #111)", h.id, args.version, args.scenario);
-        return Ok(true);
-    }
     if cfg!(windows) && h.id == "fx" {
         println!("SKIP fx {} {}: no Windows build", args.version, args.scenario);
         return Ok(true);
@@ -1437,6 +1507,9 @@ fn run() -> Result<bool> {
         while !term.screen().contains("gpt-5.1-codex") && !term.exited() && Instant::now() < until {
             sleep(Duration::from_millis(250));
         }
+    }
+    if wsl.is_none() {
+        first_start(h, &version, home, &mut term);
     }
     let mut reopen = || {
         if launch.archive && !vm {

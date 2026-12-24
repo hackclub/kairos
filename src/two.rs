@@ -20,7 +20,7 @@ use crate::pane::{self, Pane, Window};
 use crate::person::Person;
 use crate::scenario::{self, Scenario, Turn};
 use crate::term::{Term, ENTER};
-use crate::{check_session, command, daemon, events, kairosd_version, now, place, ready, repo, report, wait_focus, Args, Hands};
+use crate::{check_session, command, daemon, events, first_start, kairosd_version, now, place, ready, repo, report, wait_focus, Args, Hands};
 
 const SECOND: &str = "proj2";
 
@@ -234,6 +234,7 @@ pub fn run(h: &'static Harness, args: &Args) -> Result<bool> {
     let mut term = Term::spawn(command(&bin, &launch.args, &p.project, &p.home, &launch.env), &p.run.join("pty.raw"))?;
     let seen = wait_focus(&p.kd, "agent_terminal", Some("proj"), 0.0)?;
     desk.shown.push((seen.unwrap_or_else(now), Some("proj")));
+    first_start(h, &version, &p.home, &mut term);
     let mut term_b = None;
     let raw_b = p.run.join("pty-second.raw");
     let cmd_b = command(&bin, &launch_b.args, &second, &p.home, &launch_b.env);
