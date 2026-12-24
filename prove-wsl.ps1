@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 Add-Type -TypeDefinition @"
 using System;
@@ -53,8 +53,44 @@ public static class WinUi {
 
 $distro = 'Ubuntu-24.04'
 $env:WSL_UTF8 = '1'
+$binNew = (Resolve-Path 'dist\kairosd.exe').Path
+$bin64 = (Resolve-Path 'dist64\windows-x86_64\kairosd.exe').Path
 
-Write-Host "=== 1. Set up non-root user tester & two git projects in WSL2 ==="
+function RunningDistros {
+    ((& wsl.exe --list --running --quiet 2>$null) -join ',').Trim()
+}
+
+function Read-FocusEvents([string]$dir) {
+    $out = @()
+    foreach ($line in (Get-Content -Path "$dir\events-*.jsonl" -ErrorAction SilentlyContinue)) {
+        try {
+            $e = $line | ConvertFrom-Json
+            if ($e.kind -eq 'focus') { $out += $e }
+        } catch {}
+    }
+    return $out
+}
+
+function Wait-Focus([string]$dir, [string]$label, [int]$afterIdx, [string]$wantClass, [string]$wantProject, [int]$secs) {
+    $deadline = (Get-Date).AddSeconds($secs)
+    while ((Get-Date) -lt $deadline) {
+        $evts = @(Read-FocusEvents $dir)
+        for ($i = $afterIdx; $i -lt $evts.Count; $i++) {
+            $e = $evts[$i]
+            $proj = if ($null -eq $e.project) { "" } else { [string]$e.project }
+            if ($e.class -eq $wantClass -and $proj -eq $wantProject) {
+                Write-Host "PASS [$label]: class=$($e.class) project=$proj fgTitle=[$([WinUi]::ForegroundTitle())] (event #$i)"
+                return $evts.Count
+            }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Write-Host "FAIL [$label]: wanted class=$wantClass project=$wantProject, fgTitle=[$([WinUi]::ForegroundTitle())]"
+    Read-FocusEvents $dir | ForEach-Object { Write-Host "  ts=$($_.ts) class=$($_.class) project=$($_.project)" }
+    throw "Failed check: $label"
+}
+
+Write-Host "=== 1. Set up non-root user tester, git repos, codex, and claude stand-in ==="
 wsl.exe -d $distro -u root -e sh -c 'set -eu
 id tester >/dev/null 2>&1 || useradd -m -s /bin/bash tester
 printf "[boot]\nsystemd=true\n[user]\ndefault=tester\n" > /etc/wsl.conf
@@ -69,20 +105,22 @@ for proj in codex-proj other-proj; do
   git add -A
   git commit -q -m init
 done
-mkdir -p /home/tester/.local/bin /home/tester/.codex
+mkdir -p /home/tester/.codex /home/tester/.claude/projects
 chown -R tester:tester /home/tester
+cat << "EOF" > /usr/local/bin/claude
+#!/bin/sh
+printf "\033]0;\342\234\263 Claude Code\007"
+exec sleep 120
+EOF
+chmod 755 /usr/local/bin/claude
 '
 wsl.exe --terminate $distro
 Start-Sleep -Seconds 2
 Write-Host "Default WSL user: $(wsl.exe -d $distro -e whoami)"
 
-Write-Host "=== 2. Install real Linux codex binary in WSL2 ==="
 $ver = (Invoke-RestMethod "https://registry.npmjs.org/@openai/codex/latest").version
-Write-Host "Latest @openai/codex version: $ver"
 $tgzWin = Join-Path $env:RUNNER_TEMP "codex.tar.gz"
-$url = "https://github.com/openai/codex/releases/download/rust-v$ver/codex-package-x86_64-unknown-linux-musl.tar.gz"
-Write-Host "Downloading $url"
-Invoke-WebRequest -Uri $url -OutFile $tgzWin
+Invoke-WebRequest -Uri "https://github.com/openai/codex/releases/download/rust-v$ver/codex-package-x86_64-unknown-linux-musl.tar.gz" -OutFile $tgzWin
 $tgzLinux = (wsl.exe -d $distro -e wslpath -u ($tgzWin -replace '\\', '/')).Trim()
 $installCodex = @'
 set -eu
@@ -96,45 +134,34 @@ codex --version
 wsl.exe -d $distro -u root -e sh -c $installCodex _ $tgzLinux
 if ($LASTEXITCODE -ne 0) { throw "codex install failed" }
 
-Write-Host "=== 3. Configure Codex & start local fake Responses API server ==="
 $fakePy = @'
 import json, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class H(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        with open("/tmp/fake_model.log", "a") as f:
-            f.write((fmt % args) + "\n")
+    def log_message(self, fmt, *args): pass
     def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
         self.wfile.write(b'{"object":"list","data":[{"id":"gpt-5.1-codex"}]}')
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
-        with open("/tmp/fake_model_reqs.log", "a") as f:
-            f.write(f"POST {self.path} {len(body)}B at {time.time():.1f}\n")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
+        with open("/tmp/fake_model_reqs.log", "a") as f: f.write(f"POST {self.path} {len(body)}B\n")
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
         def ev(name, obj):
-            self.wfile.write(f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode())
-            self.wfile.flush()
+            self.wfile.write(f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode()); self.wfile.flush()
         rid = f"resp_{int(time.time()*1000)}"
         ev("response.created", {"type": "response.created", "response": {"id": rid, "status": "in_progress"}})
-        # Hold stream open for 8s so Codex stays visibly working with spinner title
         time.sleep(8)
-        item = {"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "hi there"}]}
+        item = {"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}
         ev("response.output_item.added", {"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_1", "type": "message", "status": "in_progress", "role": "assistant", "content": []}})
-        ev("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "hi there"})
+        ev("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "hi"})
         ev("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": item})
         ev("response.completed", {"type": "response.completed", "response": {"id": rid, "status": "completed", "output": [item], "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}})
 
 ThreadingHTTPServer(("127.0.0.1", 18765), H).serve_forever()
-'@
-[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\tmp\fake_model.py", ($fakePy -replace "`r`n", "`n"))
+'@ -replace "`r`n", "`n"
+[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\tmp\fake_model.py", $fakePy)
 
 $codexCfg = @'
 model = "gpt-5.1-codex"
@@ -150,163 +177,211 @@ env_key = "LAB_KEY"
 
 [projects.'/home/tester/codex-proj']
 trust_level = "trusted"
-'@
-[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\home\tester\.codex\config.toml", ($codexCfg -replace "`r`n", "`n"))
+'@ -replace "`r`n", "`n"
+[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\home\tester\.codex\config.toml", $codexCfg)
 
-wsl.exe -d $distro -e sh -c 'for f in /home/tester/.bashrc /home/tester/.profile; do grep -q "LAB_KEY" "$f" 2>/dev/null || printf "\nexport LAB_KEY=lab\n" >> "$f"; done'
+Write-Host "`n=== PART A: IDLE-OUT COMPARISON (baseline vs 0.1.64 vs wsl-windows) ==="
+# Put Notepad in front so NO WSL terminal is ever open or focused
+$np = Start-Process notepad.exe -PassThru
+Start-Sleep -Seconds 2
+[WinUi]::SetForegroundWindow($np.MainWindowHandle) | Out-Null
 
+function Test-IdleOut([string]$name, [string]$kairosBin, [int]$maxSecs) {
+    & wsl.exe --terminate $distro 2>$null
+    Start-Sleep -Seconds 2
+    & wsl.exe -d $distro -e /bin/true
+    $kd = $null
+    if ($kairosBin) {
+        $d = Join-Path $env:RUNNER_TEMP "idle-$name"
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+        $env:KAIROS_DIR = $d
+        $kd = Start-Process -FilePath $kairosBin -PassThru
+    }
+    $t0 = Get-Date
+    $stoppedAt = -1
+    try {
+        while (((Get-Date) - $t0).TotalSeconds -lt $maxSecs) {
+            $r = RunningDistros
+            if ($r -notmatch [regex]::Escape($distro)) {
+                $stoppedAt = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+    } finally {
+        if ($kd -and -not $kd.HasExited) { Stop-Process -Id $kd.Id -Force -ErrorAction SilentlyContinue }
+    }
+    if ($stoppedAt -ge 0) {
+        Write-Host "  IDLE [$name]: distro STOPPED at ${stoppedAt}s"
+    } else {
+        Write-Host "  IDLE [$name]: distro STILL RUNNING at ${maxSecs}s (running=[$(RunningDistros)])"
+    }
+}
+
+Test-IdleOut "baseline-no-kairosd" "" 30
+Test-IdleOut "served-0.1.64-readers-only" $bin64 70
+Test-IdleOut "wsl-windows-readers-only" $binNew 70
+
+if ($np -and -not $np.HasExited) { Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue }
+
+Write-Host "`n=== PART B: REAL-WINDOW WSL2 PROOF (Codex, Claude stand-in, two-tab switch) ==="
 $modelProc = Start-Process wsl.exe -ArgumentList @('-d', $distro, '-e', 'python3', '/tmp/fake_model.py') -WindowStyle Hidden -PassThru
 Start-Sleep -Seconds 2
-wsl.exe -d $distro -e sh -c 'curl -fsS http://127.0.0.1:18765/v1/models >/dev/null && echo "fake model server UP"'
-
-Write-Host "=== 4. Start kairosd.exe from wsl-windows CI build ==="
 $data = Join-Path $env:RUNNER_TEMP 'kairos-proof'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 $env:KAIROS_DIR = $data
-$kairosd = Start-Process -FilePath (Resolve-Path 'dist\kairosd.exe').Path -PassThru
+$kairosd = Start-Process -FilePath $binNew -PassThru
 Start-Sleep -Seconds 3
-if ($kairosd.HasExited) { throw "kairosd exited immediately ($($kairosd.ExitCode))" }
-
-function Read-FocusEvents {
-    $out = @()
-    foreach ($line in (Get-Content -Path "$data\events-*.jsonl" -ErrorAction SilentlyContinue)) {
-        try {
-            $e = $line | ConvertFrom-Json
-            if ($e.kind -eq 'focus') { $out += $e }
-        } catch {}
-    }
-    return $out
-}
-
-function Wait-Focus([string]$label, [int]$afterIdx, [string]$wantClass, [string]$wantProject, [int]$secs) {
-    $deadline = (Get-Date).AddSeconds($secs)
-    while ((Get-Date) -lt $deadline) {
-        $evts = @(Read-FocusEvents)
-        for ($i = $afterIdx; $i -lt $evts.Count; $i++) {
-            $e = $evts[$i]
-            if ($e.class -eq $wantClass -and $e.project -eq $wantProject) {
-                $title = [WinUi]::ForegroundTitle()
-                Write-Host "PASS [$label]: class=$($e.class) project=$($e.project) fgTitle=[$title] (event #$i)"
-                return $evts.Count
-            }
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    Write-Host "FAIL [$label]: wanted class=$wantClass project=$wantProject, fgTitle=[$([WinUi]::ForegroundTitle())]"
-    Write-Host "  All focus events so far:"
-    Read-FocusEvents | ForEach-Object { Write-Host "    ts=$($_.ts) class=$($_.class) project=$($_.project)" }
-    Write-Host "  WSL processes:"
-    & wsl.exe -d $distro -e ps -ef | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
-    Write-Host "  /tmp/codex.err:"
-    & wsl.exe -d $distro -e sh -c 'cat /tmp/codex.err 2>/dev/null || echo "(empty)"' | ForEach-Object { Write-Host "    $_" }
-    Write-Host "  kairosd diag:"
-    Get-Content -Path "$data\diag.log" -ErrorAction SilentlyContinue | Select-Object -Last 30 | ForEach-Object { Write-Host "    $_" }
-    throw "Failed check: $label"
-}
 
 $beforeWsl = @(Get-Process wsl, wslhost -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-$notepad = $null
 
 try {
-    Write-Host "`n=== 5. Open real Windows Terminal tab with plain Ubuntu shell ==="
-    $idx = @(Read-FocusEvents).Count
+    # Tab 0: plain shell in codex-proj
+    $idx = @(Read-FocusEvents $data).Count
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'new-tab', '--', 'wsl.exe', '-d', $distro)
     Start-Sleep -Seconds 4
     [WinUi]::SendText("cd ~/codex-proj`n")
+    $idx = Wait-Focus $data "B1: plain shell in codex-proj" $idx "terminal" "codex-proj" 20
 
-    # Check 1: Plain shell in project folder
-    $idx = Wait-Focus "Check 1: plain shell in codex-proj" $idx "terminal" "codex-proj" 20
-
-    # Check 2: Type `codex` into the open Ubuntu shell (idle)
-    Write-Host "`n=== 6. Type 'codex' into the open Ubuntu shell (IDLE) ==="
+    # Tab 0: typed codex (IDLE)
     [WinUi]::SendText("LAB_KEY=lab codex 2>/tmp/codex.err`n")
-    $idx = Wait-Focus "Check 2: codex idle in codex-proj" $idx "agent_terminal" "codex-proj" 25
-    Start-Sleep -Seconds 4
+    $idx = Wait-Focus $data "B2: codex idle in codex-proj" $idx "agent_terminal" "codex-proj" 25
+    Start-Sleep -Seconds 3
     Write-Host "  Idle Codex fgTitle=[$([WinUi]::ForegroundTitle())]"
 
-    # Check 3: Send a prompt so Codex is WORKING (fake model holds stream 8s)
-    # Send text and Enter separately so Codex TUI does not treat it as a paste.
-    Write-Host "`n=== 7. Send prompt to Codex (WORKING -> IDLE) ==="
-    $workStart = @(Read-FocusEvents).Count
+    # Tab 0: codex WORKING -> IDLE
+    $workStart = @(Read-FocusEvents $data).Count
     [WinUi]::SendText("say hi")
     Start-Sleep -Milliseconds 500
     [WinUi]::SendText("`n")
     Start-Sleep -Seconds 4
-    $workingTitle = [WinUi]::ForegroundTitle()
-    Write-Host "  Working Codex fgTitle=[$workingTitle]"
+    Write-Host "  Working Codex fgTitle=[$([WinUi]::ForegroundTitle())]"
     Start-Sleep -Seconds 6
-    $afterWork = @(Read-FocusEvents)
-    $modelReqs = try { [System.IO.File]::ReadAllText("\\wsl.localhost\$distro\tmp\fake_model_reqs.log").Trim() } catch { "(none)" }
-    Write-Host "  Fake model requests: $modelReqs"
-    if ($modelReqs -notmatch 'POST') {
-        $mlog = try { [System.IO.File]::ReadAllText("\\wsl.localhost\$distro\tmp\fake_model.log").Trim() } catch { "(none)" }
-        Write-Host "  Fake model log: $mlog"
-        $cerr = try { [System.IO.File]::ReadAllText("\\wsl.localhost\$distro\tmp\codex.err").Trim() } catch { "(none)" }
-        Write-Host "  codex.err: $cerr"
-        throw "Check 3 FAILED: Codex never sent a request to the fake model server (fgTitle=[$workingTitle])!"
-    }
-    $dropped = $false
+    $afterWork = @(Read-FocusEvents $data)
+    $reqs = try { [System.IO.File]::ReadAllText("\\wsl.localhost\$distro\tmp\fake_model_reqs.log").Trim() } catch { "(none)" }
+    Write-Host "  Fake model requests: $reqs"
+    if ($reqs -notmatch 'POST') { throw "B3 FAILED: Codex never hit fake model server" }
     for ($i = $workStart; $i -lt $afterWork.Count; $i++) {
-        $e = $afterWork[$i]
-        Write-Host "  Event during working: class=$($e.class) project=$($e.project)"
-        if ($e.class -ne 'agent_terminal' -or $e.project -ne 'codex-proj') { $dropped = $true }
+        if ($afterWork[$i].class -ne 'agent_terminal' -or $afterWork[$i].project -ne 'codex-proj') {
+            throw "B3 FAILED: dropped during working to $($afterWork[$i].class)/$($afterWork[$i].project)"
+        }
     }
-    if ($dropped) { throw "Check 3 FAILED: focus dropped away from agent_terminal/codex-proj while Codex was working!" }
-    Write-Host "PASS [Check 3: codex stayed agent_terminal/codex-proj while working and back to idle]"
+    Write-Host "PASS [B3: codex stayed agent_terminal/codex-proj while working and back to idle]"
     $idx = $afterWork.Count
 
-    # Check 4: Open Tab 2 in same Windows Terminal window in other-proj (plain shell)
-    Write-Host "`n=== 8. Open Tab 2 in same WT window in other-proj (plain shell) ==="
+    # Tab 1 (same WT window): plain shell in other-proj, then Claude Code stand-in with real title (✳ Claude Code)
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'new-tab', '--', 'wsl.exe', '-d', $distro)
     Start-Sleep -Seconds 4
     [WinUi]::SendText("cd ~/other-proj`n")
-    $idx = Wait-Focus "Check 4: tab 2 plain shell in other-proj" $idx "terminal" "other-proj" 20
+    $idx = Wait-Focus $data "B4: tab 1 plain shell in other-proj" $idx "terminal" "other-proj" 20
 
-    # Check 5: Switch back to Tab 0 (idle Codex in codex-proj)
-    Write-Host "`n=== 9. Switch back to Tab 0 (idle Codex in codex-proj) ==="
+    $claudeStart = $idx
+    [WinUi]::SendText("claude`n")
+    $idx = Wait-Focus $data "B5: tab 1 claude stand-in (✳ Claude Code) in other-proj" $idx "agent_terminal" "other-proj" 20
+    $evts = @(Read-FocusEvents $data)
+    for ($i = $claudeStart; $i -lt $idx; $i++) {
+        if ($evts[$i].class -eq 'other') { throw "B5 FAILED: flashed 'other' while switching from title to probe!" }
+    }
+    Write-Host "PASS [B5b: zero 'other' flash on titled Claude Code tab]"
+
+    # Switch back and forth between Tab 0 (Codex / codex-proj) and Tab 1 (Claude / other-proj)
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '0')
-    $idx = Wait-Focus "Check 5: switch back to tab 0 (codex idle)" $idx "agent_terminal" "codex-proj" 20
+    $idx = Wait-Focus $data "B6: switch -> tab 0 (codex / codex-proj)" $idx "agent_terminal" "codex-proj" 15
+    Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '1')
+    $idx = Wait-Focus $data "B7: switch -> tab 1 (claude / other-proj)" $idx "agent_terminal" "other-proj" 15
+    Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '0')
+    $idx = Wait-Focus $data "B8: switch -> tab 0 again (codex / codex-proj)" $idx "agent_terminal" "codex-proj" 15
 
-    # Check 6: Exit Codex back to plain shell in codex-proj
-    Write-Host "`n=== 10. Exit Codex back to plain shell in codex-proj ==="
-    [WinUi]::SendCtrlC()
-    Start-Sleep -Milliseconds 600
-    [WinUi]::SendCtrlC()
-    Start-Sleep -Milliseconds 600
-    [WinUi]::SendText("/exit")
-    Start-Sleep -Milliseconds 400
-    [WinUi]::SendText("`n")
-    $idx = Wait-Focus "Check 6: exited codex back to plain shell in codex-proj" $idx "terminal" "codex-proj" 25
+    # Exit Codex on Tab 0 -> back to plain shell in codex-proj
+    [WinUi]::SendCtrlC(); Start-Sleep -Milliseconds 600
+    [WinUi]::SendCtrlC(); Start-Sleep -Milliseconds 600
+    [WinUi]::SendText("/exit"); Start-Sleep -Milliseconds 400; [WinUi]::SendText("`n")
+    $idx = Wait-Focus $data "B9: exited codex back to plain shell in codex-proj" $idx "terminal" "codex-proj" 20
 
-    # Check 7: Close our WSL tabs & fake model server; verify kairosd does NOT keep distro awake!
-    Write-Host "`n=== 11. Close WSL tabs and verify kairosd does not keep distro awake ==="
-    $notepad = Start-Process notepad.exe -PassThru
+    Write-Host "`n=== PART C: HANGING wsl.exe MUST NOT DELAY WINDOW TRACKING ==="
+    Stop-Process -Id $kairosd.Id -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+
+    # Build a slow fake wsl.exe (sleeps 10s, logs invocation) next to a copy of kairosd.exe
+    $hangDir = Join-Path $env:RUNNER_TEMP 'kairos-hang-bin'
+    $hangData = Join-Path $env:RUNNER_TEMP 'kairos-hang-data'
+    New-Item -ItemType Directory -Force -Path $hangDir, $hangData | Out-Null
+    Copy-Item $binNew (Join-Path $hangDir 'kairosd.exe')
+    $hangLog = Join-Path $hangDir 'slow_wsl.log'
+    $csPath = Join-Path $hangDir 'slow_wsl.cs'
+    $csCode = @"
+using System;
+using System.IO;
+using System.Threading;
+class SlowWsl {
+    static void Main(string[] args) {
+        File.AppendAllText(@"$hangLog", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + " " + string.Join(" ", args) + Environment.NewLine);
+        Thread.Sleep(10000);
+    }
+}
+"@
+    Set-Content -Path $csPath -Value $csCode
+    $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    & $csc /nologo /out:(Join-Path $hangDir 'wsl.exe') $csPath
+    if ($LASTEXITCODE -ne 0) { throw "csc failed to compile slow wsl.exe" }
+
+    # Pre-launch Notepad so switching to it is an instant SetForegroundWindow call.
+    $np2 = Start-Process notepad.exe -PassThru
     Start-Sleep -Seconds 2
-    try { Stop-Process -Id $modelProc.Id -Force -ErrorAction SilentlyContinue } catch {}
-    $newWsl = @(Get-Process wsl, wslhost -ErrorAction SilentlyContinue | Where-Object { $beforeWsl -notcontains $_.Id })
-    foreach ($p in $newWsl) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
-    & wsl.exe -d $distro -u root -e pkill -f 'codex app-server|fake_model' 2>$null
-    # Check if distro idles out while kairosd stays running on notepad (wait up to 40s)
-    $idledOut = $false
-    $t0 = Get-Date
-    for ($s = 0; $s -lt 20; $s++) {
-        $running = ((& wsl.exe --list --running --quiet 2>$null) -join ',').Trim()
-        $el = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
-        Write-Host "  t=${el}s running=[$running]"
-        if ($running -notmatch [regex]::Escape($distro)) { $idledOut = $true; break }
-        Start-Sleep -Seconds 2
-    }
-    if ($idledOut) {
-        Write-Host "PASS [Check 7: distro idled out cleanly while kairosd kept running]"
-    } else {
-        Write-Host "NOTE [Check 7: distro still running at 40s - check if existing wsl::Readers (60s refresh) kept \\wsl$ open]"
-    }
+    Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '0')
+    Start-Sleep -Seconds 1
+    $env:KAIROS_DIR = $hangData
+    $kairosd = Start-Process -FilePath (Join-Path $hangDir 'kairosd.exe') -PassThru
+    Start-Sleep -Seconds 2
 
-    Write-Host "`n=== ALL 7 REAL-WINDOW WSL2 CHECKS PASSED ==="
-    Write-Host "Full focus event log:"
-    Read-FocusEvents | ForEach-Object { Write-Host "  ts=$($_.ts) class=$($_.class) project=$($_.project)" }
+    # Switch to Tab 1 (✳ Claude Code) after kairosd starts so ActiveTabs narrows to 1 tab and triggers the slow probe.
+    Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '1')
+
+    # Wait until slow wsl.exe is invoked with '-e' (probe is actively hanging!)
+    $sawProbe = $false
+    $waitLog = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $waitLog) {
+        if ((Test-Path $hangLog) -and ((Get-Content $hangLog -Raw) -match '-e /bin/sh')) {
+            $sawProbe = $true; break
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    if (-not $sawProbe) {
+        $txt = if (Test-Path $hangLog) { Get-Content $hangLog -Raw } else { "(no log)" }
+        throw "C FAILED: slow wsl.exe probe was never invoked! log=[$txt]"
+    }
+    Write-Host "  Slow wsl.exe probe is actively hanging: $((Get-Content $hangLog | Select-Object -Last 1))"
+    # Wait briefly for kairosd to record the titled Claude tab (agent_terminal) while the probe hangs.
+    $null = Wait-Focus $hangData "C1: titled Claude tab counted while probe hangs" 0 "agent_terminal" "" 3
+
+    # While probe is still hanging (it sleeps 10s, timeout is 2s), IMMEDIATELY focus Notepad and time the switch!
+    $beforeHang = @(Read-FocusEvents $hangData).Count
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    [WinUi]::SetForegroundWindow($np2.MainWindowHandle) | Out-Null
+    $deadline = (Get-Date).AddSeconds(8)
+    $switchedMs = -1
+    while ((Get-Date) -lt $deadline) {
+        $evts = @(Read-FocusEvents $hangData)
+        for ($i = $beforeHang; $i -lt $evts.Count; $i++) {
+            if ($evts[$i].class -eq 'other' -and ($null -eq $evts[$i].project -or $evts[$i].project -eq '')) {
+                $sw.Stop()
+                $switchedMs = [Math]::Round($sw.Elapsed.TotalMilliseconds, 0)
+                break
+            }
+        }
+        if ($switchedMs -ge 0) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($np2 -and -not $np2.HasExited) { Stop-Process -Id $np2.Id -Force -ErrorAction SilentlyContinue }
+    Write-Host "  Window switch to Notepad during hanging wsl.exe recorded in ${switchedMs}ms (probe timeout is 2000ms)"
+    if ($switchedMs -lt 0 -or $switchedMs -ge 1800) {
+        Write-Host "  Events during hang test:"
+        Read-FocusEvents $hangData | ForEach-Object { Write-Host "    ts=$($_.ts) class=$($_.class) project=$($_.project)" }
+        throw "C FAILED: window tracking was delayed (${switchedMs}ms >= 1800ms) while wsl.exe hung!"
+    }
+    Write-Host "PASS [C: window tracking stayed fast (${switchedMs}ms) while wsl.exe probe hung]"
+    Write-Host "`n=== ALL PROOF & COMPARISON CHECKS PASSED ==="
 } finally {
-    if ($notepad -and -not $notepad.HasExited) { Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue }
     if ($modelProc -and -not $modelProc.HasExited) { Stop-Process -Id $modelProc.Id -Force -ErrorAction SilentlyContinue }
     if ($kairosd -and -not $kairosd.HasExited) { Stop-Process -Id $kairosd.Id -Force -ErrorAction SilentlyContinue }
     $newWsl = @(Get-Process wsl, wslhost -ErrorAction SilentlyContinue | Where-Object { $beforeWsl -notcontains $_.Id })
