@@ -220,6 +220,8 @@ fn remote_urls_normalize_to_owner_repo() {
         "git@github.com:hackclub/hackatime.git",
         "ssh://git@github.com:22/hackclub/hackatime.git",
         "ssh://git@github.com/hackclub/hackatime.git",
+        "https://github.com/hackclub/hackatime.git?token=abc/def",
+        "https://me:p#ss?word@github.com/hackclub/hackatime#main",
     ] {
         assert_eq!(normalize_remote(url).as_deref(), Some("hackclub/hackatime"), "{url}");
     }
