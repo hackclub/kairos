@@ -4,19 +4,28 @@ on:
     branches: [lab-wsl-windows]
 permissions:
   contents: read
+  actions: read
 jobs:
-  probe:
+  prove:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           ref: lab-wsl-windows
+      - name: download kairosd from wsl-windows CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh run download 51620078108 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+          ls -la dist
       - name: set up WSL2
         uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
-      - name: run WSL probe
+          additional-packages: git
+      - name: prove WSL focus classification in real window
         shell: pwsh
-        run: ./probe-wsl.ps1
+        run: ./prove-wsl.ps1
