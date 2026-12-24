@@ -13,17 +13,41 @@ pub struct LibProc {
 
 impl LibProc {
     pub fn scan() -> LibProc {
+        let mut procs: Vec<Proc> = all_pids()
+            .into_iter()
+            .filter_map(short_info)
+            .map(|i| Proc { pid: i.pbsi_pid, parent: i.pbsi_ppid, uid: i.pbsi_uid, name: c_string(&i.pbsi_comm) })
+            .collect();
+        adopt_iterm_servers(&mut procs);
         let mut tree = Tree::default();
-        for pid in all_pids() {
-            if let Some(info) = short_info(pid) {
-                tree.insert(info.pbsi_pid, info.pbsi_ppid);
-            }
+        for p in &procs {
+            tree.insert(p.pid, p.parent);
         }
         LibProc { tree }
     }
 
     pub fn show(&mut self, owner: u32, pids: &[u32]) {
         self.tree.show(owner, pids);
+    }
+}
+
+struct Proc {
+    pid: u32,
+    parent: u32,
+    uid: u32,
+    name: String,
+}
+
+/// iTerm2's shells run under its `iTermServer`, which outlives it when it crashes, updates or quits. launchd is its parent
+/// from then on, also once the next iTerm2 shows its tabs again.
+fn adopt_iterm_servers(procs: &mut [Proc]) {
+    let iterms: Vec<(u32, u32)> = procs.iter().filter(|p| p.name == "iTerm2").map(|p| (p.uid, p.pid)).collect();
+    for p in procs.iter_mut().filter(|p| p.parent == 1 && p.name.starts_with("iTermServer")) {
+        let mut own = iterms.iter().filter(|(uid, _)| *uid == p.uid);
+        // Of two iTerm2s running, which one shows its tabs can't be told.
+        if let (Some(&(_, iterm)), None) = (own.next(), own.next()) {
+            p.parent = iterm;
+        }
     }
 }
 
@@ -234,6 +258,23 @@ mod tests {
     #[test]
     fn a_tty_read_is_seen_and_its_process_named() {
         crate::platform::ttys::check_a_real_terminal(tty_atime, |pid| LibProc::scan().tty(pid));
+    }
+
+    #[test]
+    fn a_server_iterm2_left_behind_belongs_to_the_next_iterm2() {
+        let parents = |list: &[(u32, u32, u32, &str)]| -> Vec<u32> {
+            let mut procs: Vec<Proc> =
+                list.iter().map(|&(pid, parent, uid, name)| Proc { pid, parent, uid, name: name.into() }).collect();
+            adopt_iterm_servers(&mut procs);
+            procs.iter().filter(|p| p.pid >= 30).map(|p| p.parent).collect()
+        };
+        let left = (30, 1, 501, "iTermServer-3.7.");
+        let shell = (32, 30, 501, "zsh");
+        assert_eq!(parents(&[left, shell, (20, 1, 501, "iTerm2")]), [20, 30]);
+        assert_eq!(parents(&[left, shell]), [1, 30], "no iTerm2 is running");
+        assert_eq!(parents(&[left, shell, (20, 1, 502, "iTerm2")]), [1, 30], "another user's iTerm2");
+        assert_eq!(parents(&[left, shell, (20, 1, 501, "iTerm2"), (21, 1, 501, "iTerm2")]), [1, 30], "either could show it");
+        assert_eq!(parents(&[(31, 20, 501, "iTermServer-3.7."), (20, 1, 501, "iTerm2"), (21, 1, 501, "iTerm2")]), [20]);
     }
 
     #[test]
