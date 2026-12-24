@@ -454,12 +454,13 @@ fn jetbrains_layout(ide: &JetBrains, home: &Path) -> (PathBuf, impl Fn(&str) -> 
 fn jetbrains_dirs(ide: &JetBrains, home: &Path) -> Vec<PathBuf> {
     let (config, plugins) = jetbrains_layout(ide, home);
     let Ok(dir) = fs::read_dir(&config) else { return Vec::new() };
-    let mut found: Vec<(String, String)> = dir
+    let mut found: Vec<(Vec<u32>, String)> = dir
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter_map(|name| {
             let version = ide.codes.iter().find_map(|c| name.strip_prefix(c).filter(|v| v.starts_with(|ch: char| ch.is_ascii_digit())))?;
-            Some((version.to_string(), name))
+            let version = version.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+            Some((version, name))
         })
         .collect();
     found.sort();
@@ -752,14 +753,14 @@ mod tests {
         let home = &t.0;
         let studio = JETBRAINS.iter().find(|i| i.name == "Android Studio").unwrap();
         let (config, plugins) = jetbrains_layout(studio, home);
-        for name in ["AndroidStudio2025.1.1", "AndroidStudioPreview2026.1.1", "AndroidStudioX", "IntelliJIdea2025.1"] {
+        for name in ["AndroidStudio2025.1.1", "AndroidStudioPreview2026.1.1", "AndroidStudio4.2", "AndroidStudioX", "IntelliJIdea2025.1"] {
             fs::create_dir_all(config.join(name)).unwrap();
         }
         fs::create_dir_all(home.join(if cfg!(target_os = "macos") { "Library/Application Support/JetBrains/IdeaIC2025.1" } else { ".config/JetBrains/IdeaIC2025.1" })).unwrap();
         let dirs = jetbrains_dirs(studio, home);
-        assert_eq!(dirs, vec![plugins("AndroidStudio2025.1.1"), plugins("AndroidStudioPreview2026.1.1")]);
-        let linux = home.join(".local/share/Google/AndroidStudio2025.1.1");
-        let mac = home.join("Library/Application Support/Google/AndroidStudio2025.1.1/plugins");
+        assert_eq!(dirs, vec![plugins("AndroidStudio4.2"), plugins("AndroidStudio2025.1.1"), plugins("AndroidStudioPreview2026.1.1")]);
+        let linux = home.join(".local/share/Google/AndroidStudio4.2");
+        let mac = home.join("Library/Application Support/Google/AndroidStudio4.2/plugins");
         assert_eq!(dirs[0], if cfg!(target_os = "macos") { mac } else { linux });
         assert!(jetbrains_dirs(&JETBRAINS[0], home).iter().all(|d| d.to_string_lossy().contains("JetBrains")), "IntelliJ stays under JetBrains");
     }
