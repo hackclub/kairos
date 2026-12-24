@@ -1702,13 +1702,17 @@ fn borrow_projects(mut credits: Vec<Credit>, anchors: &[(f64, &str)]) -> Vec<Cre
 
 fn pause_windows(ev: &[&Event], v7: bool) -> Vec<Interval> {
     let mut out = Vec::new();
-    for (i, e) in ev.iter().enumerate() {
-        if let Kind::Pause { until } = e.kind {
-            let resumed = ev[i + 1..].iter().find(|r| matches!(r.kind, Kind::Resume {})).map_or(f64::MAX, |r| r.ts);
-            let end = if v7 { until.min(resumed).min(e.ts + PAUSE_MAX_SECS) } else { until.min(resumed) };
-            if end > e.ts {
-                out.push((e.ts, end));
+    let mut resumed = f64::MAX;
+    for e in ev.iter().rev() {
+        match e.kind {
+            Kind::Pause { until } => {
+                let end = if v7 { until.min(resumed).min(e.ts + PAUSE_MAX_SECS) } else { until.min(resumed) };
+                if end > e.ts {
+                    out.push((e.ts, end));
+                }
             }
+            Kind::Resume {} => resumed = e.ts,
+            _ => {}
         }
     }
     union(out)
@@ -2550,6 +2554,61 @@ mod parity {
             for &m in &masks {
                 let presents = vec![(EPOCH + 100.0 + frac - PRESENT_SECS, EPOCH + 100.0 + frac, Some(m))];
                 assert_eq!(ibits(&typing_base(&presents, &presence)), ibits(&typing_base_reference(&presents, &presence)), "mask {m:#x} frac {frac}");
+            }
+        }
+    }
+
+    fn pause_windows_reference(ev: &[&Event], v7: bool) -> Vec<Interval> {
+        let mut out = Vec::new();
+        for (i, e) in ev.iter().enumerate() {
+            if let Kind::Pause { until } = e.kind {
+                let resumed = ev[i + 1..].iter().find(|r| matches!(r.kind, Kind::Resume {})).map_or(f64::MAX, |r| r.ts);
+                let end = if v7 { until.min(resumed).min(e.ts + PAUSE_MAX_SECS) } else { until.min(resumed) };
+                if end > e.ts {
+                    out.push((e.ts, end));
+                }
+            }
+        }
+        union(out)
+    }
+
+    #[test]
+    fn pause_windows_matches_reference() {
+        for seed in 0..40_000u64 {
+            let mut rng = Rng::new(seed);
+            let base = bases()[seed as usize % 2];
+            let n = rng.below(50);
+            let p = pool(&mut rng, base, n.max(4));
+            let mut events: Vec<Event> = (0..n)
+                .map(|_| {
+                    let ts = rng.pick(&p);
+                    let kind = match rng.below(10) {
+                        0..=3 => {
+                            let until = match rng.below(9) {
+                                0 => ts - 10.0,
+                                1 => ts,
+                                2 => ts + 1e-7,
+                                3 => ts + PAUSE_MAX_SECS,
+                                4 => f64::MAX,
+                                5 => f64::INFINITY,
+                                6 => f64::NAN,
+                                7 => rng.pick(&p),
+                                _ => ts + rng.below(200_000) as f64,
+                            };
+                            Kind::Pause { until }
+                        }
+                        4..=6 => Kind::Resume {},
+                        _ => Kind::Idle {},
+                    };
+                    Event::new(ts, None, kind)
+                })
+                .collect();
+            if rng.chance(0.5) {
+                events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            }
+            let ev: Vec<&Event> = events.iter().collect();
+            for v7 in [false, true] {
+                assert_eq!(ibits(&pause_windows(&ev, v7)), ibits(&pause_windows_reference(&ev, v7)), "seed {seed} v7 {v7}");
             }
         }
     }

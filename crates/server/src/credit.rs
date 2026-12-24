@@ -294,11 +294,7 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
         let last_prompt = events.iter().filter(|e| matches!(e.kind, Kind::Prompt { .. }) && e.ts.is_finite()).map(|e| e.ts).fold(f64::NEG_INFINITY, f64::max);
         (credits, agents, agent_cut, last_prompt)
     };
-    let (credits, agents, agent_cut, last_prompt) = if n_events > 2000 {
-        tokio::task::spawn_blocking(compute).await?
-    } else {
-        compute()
-    };
+    let (credits, agents, agent_cut, last_prompt) = tokio::task::spawn_blocking(compute).await?;
 
     phases.mark("rule");
     // A prompt's label can depend on edits after it, so the tool days reach every prompt loaded.
