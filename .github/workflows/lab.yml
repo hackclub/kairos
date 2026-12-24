@@ -126,7 +126,7 @@ jobs:
         uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
-          wsl-version: 1
+          wsl-version: 2
           additional-packages: git openssh-server
       # Each run happens in a terminal window in front, where Kairos has to find the agent.
       - name: every version (Windows)

@@ -1103,7 +1103,7 @@ rm -rf "$1"/*
 tar -xzf "$2" -C "$1" antigravity
 mv "$1/antigravity" "$1/agy"
 chmod +x "$1/agy"
-"$1/agy" --version || true"#;
+"$1/agy" --version"#;
         let init = r#"set -eu
 rm -rf "$2/.gemini/antigravity-cli"
 mkdir -p "$2/.gemini/antigravity-cli" "$1"
