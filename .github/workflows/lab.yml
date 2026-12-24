@@ -18,7 +18,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh run download 51637632886 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+          gh run download 51642888291 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
           curl -fsSL -o dist64.tgz https://github.com/hackclub/kairos/releases/download/v0.1.64/kairos-dist-0.1.64.tar.gz
           mkdir -p dist64
           tar -xzf dist64.tgz -C dist64
@@ -28,6 +28,6 @@ jobs:
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
-      - name: isolate what kept Ubuntu awake after logs-wsl stopped polling
+      - name: prove fix/wsl-awake against 0.1.64
         shell: pwsh
-        run: ./probe-watch.ps1
+        run: ./prove-awake.ps1
