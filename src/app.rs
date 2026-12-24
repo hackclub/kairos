@@ -1393,8 +1393,11 @@ impl Page {
     fn paste_image(&mut self, person: &Person, image: &Path) -> Result<()> {
         const SHOWN: &str = "document.querySelectorAll('img').length";
         let before = self.eval(SHOWN)?.as_u64();
+        let run = image.parent().context("the image is in no folder")?;
         // A Mac's first paste often does nothing.
         for _ in 0..3 {
+            // The app's other keys come through the page, this one from the system, whose dialogs would take it.
+            mac_allow(run);
             person.paste_image(image)?;
             let until = Instant::now() + Duration::from_secs(8);
             while Instant::now() < until {
@@ -1406,6 +1409,7 @@ impl Page {
                 sleep(Duration::from_millis(300));
             }
         }
+        screenshot(&run.join("paste.png"));
         bail!("the pasted image never showed. Page:\n{}", self.text()?)
     }
 
