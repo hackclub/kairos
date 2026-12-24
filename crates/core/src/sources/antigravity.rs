@@ -237,14 +237,41 @@ pub(crate) fn workspace(root: &Path, id: &str) -> Option<PathBuf> {
     summary(root, id).and_then(|s| s.workspace).or_else(|| workspace_from_cache(root, id)).or_else(|| workspace_from_history(root, id))
 }
 
-// `agy -p` runs never reach the CLI's prompt history; prompts typed into the TUI land there within a second or two.
-fn typed(root: &Path, ts: f64) -> bool {
-    if root.as_os_str().is_empty() || !root.join("history.jsonl").is_file() {
-        return true;
+// The transcript cuts the middle out of a long prompt and drops a byte order mark the history keeps.
+fn same_text(req: &str, line: &str) -> bool {
+    let clean = |s: &str| s.replace('\u{feff}', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = clean(line);
+    clean(req) == line || req.split_once("\n<truncated ").is_some_and(|(head, _)| !head.trim().is_empty() && line.starts_with(&clean(head)))
+}
+
+// `agy -p` runs never reach the CLI's prompt history; prompts typed into the TUI land there within a second or two. One
+// typed while the agent works waits in agy's queue, so its line can be much older than the transcript's. Such a line has
+// to name the conversation and have the same text, and be newer than the first one that vouched there.
+// Each line vouches for one prompt. One that names no conversation began a new one, and `firsts` has those already used,
+// with whether the text was the same. Returns when the line was written, in milliseconds.
+fn typed(c: &Conv, ts: f64, req: &str, firsts: &mut HashMap<i64, bool>) -> Option<i64> {
+    let mut best: Option<((bool, bool), i64, bool)> = None;
+    for row in history(&c.root)? {
+        let Some(at) = row.get("timestamp").and_then(Value::as_f64) else { continue };
+        let named = row.get("conversationId").and_then(Value::as_str);
+        let (ms, late) = (at as i64, ts - at / 1000.0);
+        let near = late.abs() <= HISTORY_SLACK;
+        let queued = late > 0.0 && named.is_some() && c.vouched.first().is_some_and(|first| ms > *first);
+        if named.is_some_and(|id| id != c.id) || c.vouched.contains(&ms) || !(near || queued) {
+            continue;
+        }
+        let same = same_text(req, row.get("display").and_then(Value::as_str).unwrap_or(""));
+        let used = named.is_none() && firsts.get(&ms).is_some_and(|exact| *exact || !same);
+        let rank = (same, near);
+        if !used && (same || near) && best.is_none_or(|(r, ..)| rank > r) {
+            best = Some((rank, ms, named.is_none()));
+        }
     }
-    history(root).into_iter().flatten().any(|row| {
-        row.get("timestamp").and_then(Value::as_f64).is_some_and(|t| (t / 1000.0 - ts).abs() <= HISTORY_SLACK)
-    })
+    let ((same, _), ms, first) = best?;
+    if first {
+        firsts.insert(ms, same);
+    }
+    Some(ms)
 }
 
 // Each run logs "Language server version: X" near its top to cli.log (a link to its newest run's log). The apps run agy
@@ -304,6 +331,8 @@ struct Conv {
     // the steps it takes then belong to that turn, from the message that woke it.
     resumable: bool,
     woke: Option<f64>,
+    // The history lines that vouched for its prompts, by when they were written.
+    vouched: BTreeSet<i64>,
 }
 
 impl Conv {
@@ -312,6 +341,7 @@ impl Conv {
             "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
             "writes": self.writes, "waiting": self.waiting, "t3_prompt": self.t3_prompt, "resumable": self.resumable, "woke": self.woke,
+            "vouched": self.vouched,
         })
     }
 
@@ -340,6 +370,7 @@ impl Conv {
             t3_prompt: v.get("t3_prompt").and_then(Value::as_f64),
             resumable: v.get("resumable").and_then(Value::as_bool).unwrap_or(false),
             woke: v.get("woke").and_then(Value::as_f64),
+            vouched: v.get("vouched").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect(),
             ..Conv::default()
         }
     }
@@ -518,7 +549,7 @@ fn created(c: &mut Conv, rest: &str, ts: f64, out: &mut Vec<Found>) {
     }
 }
 
-fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) {
+fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, firsts: &mut HashMap<i64, bool>, out: &mut Vec<Found>) {
     let Some(created) = ts(e) else { return };
     let source = e.get("source").and_then(Value::as_str).unwrap_or("");
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -548,10 +579,13 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
             return;
         }
         let desktop = t3.is_none() && c.root.ends_with("antigravity") && desktop_log().is_some_and(|p| from_desktop(&p, &c.id, ts));
-        if !desktop && !typed(&c.root, ts) {
-            return;
-        }
         let mut req = request(content);
+        let mut sent = None;
+        if !desktop && c.root.join("history.jsonl").is_file() {
+            let Some(ms) = typed(c, ts, req, firsts) else { return };
+            c.vouched.insert(ms);
+            sent = Some(ms as f64 / 1000.0).filter(|at| *at < ts - HISTORY_SLACK);
+        }
         if let Some(t3) = t3 {
             req = t3code::unwrap_prompt(req);
             if t3code::woke_thread(req) {
@@ -585,7 +619,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
             cwd: c.cwd.clone(),
             kind: Kind::Prompt {
                 words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root),
-                via: desktop.then_some(App::AntigravityApp), permissions: None, text_hash: prompt_hash(&c.id, req), sent: None,
+                via: desktop.then_some(App::AntigravityApp), permissions: None, text_hash: prompt_hash(&c.id, req), sent,
                 sent_from: None,
             },
         });
@@ -663,6 +697,7 @@ pub struct Antigravity {
     tail: Tail,
     convs: HashMap<PathBuf, Conv>,
     models: HashMap<PathBuf, String>,
+    firsts: HashMap<i64, bool>,
     watching: bool,
     t3: Option<T3Code>,
     /// How many milliseconds the clock the transcripts go by is ahead of this device's.
@@ -675,13 +710,13 @@ impl Antigravity {
     }
 
     pub fn on_remote(roots: Vec<PathBuf>, ahead: Arc<AtomicI64>) -> Antigravity {
-        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false, t3: None, ahead }
+        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), firsts: HashMap::new(), watching: false, t3: None, ahead }
     }
 
     /// Antigravity run by T3 Code, whose store says which prompts a person typed.
     pub fn t3code(roots: Vec<PathBuf>, dbs: Vec<PathBuf>) -> Antigravity {
         let tail = Tail::with(roots, t3code::list_antigravity, t3code::wants_antigravity);
-        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)), ahead: Arc::default() }
+        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), firsts: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)), ahead: Arc::default() }
     }
 
     fn poll_at(&mut self, now: f64) -> Vec<Found> {
@@ -718,7 +753,7 @@ impl Antigravity {
             let n = c.pending.iter().position(|e| ts(e).is_some_and(|t| t > ready)).unwrap_or(c.pending.len());
             let steps: Vec<Value> = c.pending.drain(..n).collect();
             for e in &steps {
-                feed(c, e, t3.as_mut(), &mut out);
+                feed(c, e, t3.as_mut(), &mut self.firsts, &mut out);
             }
             if let Some(m) = &c.model {
                 self.models.insert(path.clone(), m.clone());
@@ -803,7 +838,7 @@ mod tests {
         let mut c = Conv { id: "c1".into(), cwd: Some(PathBuf::from("/w/p")), ..Conv::default() };
         let mut out = Vec::new();
         for l in lines {
-            feed(&mut c, &serde_json::from_str(l).unwrap(), None, &mut out);
+            feed(&mut c, &serde_json::from_str(l).unwrap(), None, &mut HashMap::new(), &mut out);
         }
         out
     }
@@ -1009,6 +1044,112 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn at(sec: u32) -> String {
+        format!("2026-11-19T10:{:02}:{:02}Z", sec / 60, sec % 60)
+    }
+
+    fn asked(idx: u32, sec: u32, text: &str) -> String {
+        json!({ "step_index": idx, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": at(sec),
+            "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>") })
+        .to_string()
+    }
+
+    fn answered(idx: u32, sec: u32) -> String {
+        DONE.replace(r#""step_index":4"#, &format!(r#""step_index":{idx}"#)).replace("2026-11-19T10:01:00Z", &at(sec))
+    }
+
+    const TEN: i64 = 1_795_082_400;
+
+    fn line(sec: i64, id: Option<&str>, text: &str) -> String {
+        let mut row = json!({ "display": text, "timestamp": (TEN + sec) * 1000 + 400, "workspace": "/w/p" });
+        if let Some(id) = id {
+            row["conversationId"] = json!(id);
+        }
+        row.to_string()
+    }
+
+    // Each prompt counted, by its conversation, when agy handed it over and when it was sent if that was long before.
+    // With `restart`, kairosd restarts after every transcript line.
+    fn counted(history: &[String], convs: &[(&str, Vec<String>)], restart: bool) -> Vec<(String, i64, Option<i64>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("antigravity-cli");
+        write(&root.join("history.jsonl"), &(history.join("\n") + "\n"));
+        let path = |id: &str| root.join("brain").join(id).join(TRANSCRIPT);
+        convs.iter().for_each(|(id, _)| write(&path(id), ""));
+        let mut src = Antigravity::new(vec![root.clone()]);
+        assert!(src.poll().is_empty());
+        let mut out = Vec::new();
+        for (id, lines) in convs {
+            for n in 1..=lines.len() {
+                write(&path(id), &(lines[..n].join("\n") + "\n"));
+                out.extend(src.poll());
+                if restart {
+                    let state = src.state();
+                    src = Antigravity::new(vec![root.clone()]);
+                    src.restore(&state);
+                }
+            }
+        }
+        out.iter()
+            .filter_map(|f| match &f.kind {
+                Kind::Prompt { session, sent, .. } => Some((session.clone(), f.ts as i64 - TEN, sent.map(|s| s as i64 - TEN))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn c1(ts: i64, sent: Option<i64>) -> (String, i64, Option<i64>) {
+        ("c1".to_string(), ts, sent)
+    }
+
+    #[test]
+    fn a_prompt_that_waited_in_agys_queue_counts_from_when_it_was_sent() {
+        let long = "word ".repeat(900);
+        let cut = format!("{}\n<truncated 2600 bytes>\n{}", &long[..1000], &long[3600..]);
+        // The last one was sent past the queue, before the one typed ahead of it.
+        let history = [line(0, None, "fix it"), line(20, Some("c1"), "and the docs"), line(30, Some("c1"), &long), line(210, Some("c1"), "then lint"), line(220, Some("c1"), "stop")];
+        let steps = vec![
+            asked(0, 0, "fix it"), answered(1, 100), asked(2, 133, "and the docs"), answered(3, 150), asked(4, 151, &cut), answered(5, 215),
+            asked(6, 220, "stop"), answered(7, 240), asked(8, 241, "then lint"), answered(9, 250),
+        ];
+        let want = [c1(0, None), c1(133, Some(20)), c1(151, Some(30)), c1(220, None), c1(241, Some(210))];
+        for restart in [false, true] {
+            assert_eq!(counted(&history, &[("c1", steps.clone())], restart), want, "restart {restart}");
+        }
+    }
+
+    #[test]
+    fn an_old_history_line_never_vouches_for_a_programs_prompt() {
+        let history = [
+            line(-900, Some("c1"), "continue"), line(0, None, "fix it"), line(20, Some("c1"), "continue"), line(30, Some("c1"), "and the docs"),
+        ];
+        let c = vec![
+            asked(0, 0, "fix it"), answered(1, 50), asked(2, 51, "continue"), answered(3, 80), asked(4, 81, "continue"), answered(5, 90),
+            asked(6, 91, "check the build"), answered(7, 100),
+        ];
+        // In a conversation nobody typed in, and in one that only has an older line.
+        let other = vec![asked(0, 60, "and the docs"), answered(1, 70)];
+        for restart in [false, true] {
+            let got = counted(&history, &[("c1", c.clone()), ("h1", other.clone())], restart);
+            assert_eq!(got, [c1(0, None), c1(51, Some(20))], "restart {restart}");
+        }
+        assert!(counted(&[line(-900, Some("c1"), "continue")], &[("c1", vec![asked(0, 0, "continue")])], false).is_empty());
+    }
+
+    #[test]
+    fn a_history_line_vouches_for_one_prompt() {
+        let run = |history: &[String], convs: &[(&str, Vec<String>)]| counted(history, convs, false);
+        // `agy -p` in the same seconds as a prompt typed in another conversation.
+        let named = [line(0, Some("c1"), "hi")];
+        assert_eq!(run(&named, &[("h1", vec![asked(0, 1, "hi")]), ("c1", vec![asked(4, 0, "hi")])]), [c1(0, None)]);
+        let first = [line(0, None, "hi")];
+        assert_eq!(run(&first, &[("c1", vec![asked(0, 0, "hi")]), ("h1", vec![asked(0, 1, "hi")])]), [c1(0, None)]);
+        assert_eq!(run(&first, &[("c1", vec![asked(0, 0, "hi")]), ("h1", vec![asked(0, 1, "check the build")])]), [c1(0, None)]);
+        assert_eq!(run(&first, &[("c1", vec![asked(0, 0, "hi"), asked(1, 1, "hi")])]), [c1(0, None)]);
+        // A command agy turns into other words still counts.
+        assert_eq!(run(&[line(0, None, "/review")], &[("c1", vec![asked(0, 0, "look at every change")])]), [c1(0, None)]);
+    }
+
     #[test]
     fn t3_code_threads_count_only_what_was_typed_in_the_app_without_t3s_wrapper() {
         let dir = std::env::temp_dir().join(format!("kairos-agy-t3-{}", std::process::id()));
@@ -1071,7 +1212,7 @@ mod tests {
         assert_eq!(request(content), "what does </USER_REQUEST> mean");
         let mut c = Conv { id: "s1".into(), sub: true, ..Conv::default() };
         let mut out = Vec::new();
-        feed(&mut c, &serde_json::from_str(USER).unwrap(), None, &mut out);
+        feed(&mut c, &serde_json::from_str(USER).unwrap(), None, &mut HashMap::new(), &mut out);
         assert!(out.is_empty());
         assert_eq!(c.model.as_deref(), Some("Gemini 3.8 Flash (High)"));
     }
@@ -1482,7 +1623,7 @@ mod tests {
         let mut c = Conv { id: "sub1".into(), cwd: Some(PathBuf::from("/w/p")), sub: true, ..Conv::default() };
         let mut out = Vec::new();
         for l in [diff_step(3, "replace_file_content", "/w/p/a.rs", "@@ -1 +1 @@\n-a\n+b\n")] {
-            feed(&mut c, &serde_json::from_str(&l).unwrap(), None, &mut out);
+            feed(&mut c, &serde_json::from_str(&l).unwrap(), None, &mut HashMap::new(), &mut out);
         }
         assert_eq!(work(&out), ["sub1 /w/p/a.rs +1 -1"]);
     }
