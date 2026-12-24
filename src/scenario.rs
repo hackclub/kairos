@@ -54,7 +54,7 @@ pub struct Turn {
     pub fork: bool,
     /// The app gets a second account before this turn, which starts a thread on it (T3 Code).
     pub account: bool,
-    /// An image pasted into the message box and sent with nothing typed.
+    /// An image is pasted into the message box before the prompt is typed.
     pub image: bool,
 }
 
@@ -481,7 +481,7 @@ pub fn before_account() -> Scenario {
     }
 }
 
-/// A screenshot sent without a word, between prompts that are typed.
+/// A screenshot sent without a word, then one with a question, between prompts that are only typed.
 pub fn image() -> Scenario {
     Scenario {
         name: "image",
@@ -497,10 +497,13 @@ pub fn image() -> Scenario {
                 say: "The picture is a plain red square with nothing else in it, no text and no border. If it is meant to be an icon it will look fine at any size, since there is nothing in it that could blur.",
                 ..Turn::default()
             },
+            Turn { prompt: "is this one any different from the first?", image: true, say: "No, it is the same red square.", ..Turn::default() },
+            // kairosd writes down what it saw once a minute, and the restart after this turn drops the minute before it.
             Turn {
                 prompt: "put that red in a module called colors please",
                 acts: vec![Act::Write { path: "colors.py", content: "RED = \"#d02020\"\n" }],
                 say: "Wrote colors.py.",
+                wait: 65,
                 ..Turn::default()
             },
             Turn {

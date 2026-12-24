@@ -1325,17 +1325,20 @@ impl Page {
     fn paste_image(&mut self, person: &Person, image: &Path) -> Result<()> {
         const SHOWN: &str = "document.querySelectorAll('img').length";
         let before = self.eval(SHOWN)?.as_u64();
-        person.paste_image(image)?;
-        let until = Instant::now() + Duration::from_secs(20);
-        while self.eval(SHOWN)?.as_u64() <= before {
-            if Instant::now() > until {
-                bail!("the pasted image never showed. Page:\n{}", self.text()?);
+        // A Mac's first paste often does nothing.
+        for _ in 0..3 {
+            person.paste_image(image)?;
+            let until = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < until {
+                if self.eval(SHOWN)?.as_u64() > before {
+                    // It may still be on its way to the app's server.
+                    sleep(Duration::from_secs(2));
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(300));
             }
-            sleep(Duration::from_millis(300));
         }
-        // It may still be on its way to the app's server.
-        sleep(Duration::from_secs(2));
-        Ok(())
+        bail!("the pasted image never showed. Page:\n{}", self.text()?)
     }
 
     fn key(&mut self, key: &str) -> Result<()> {
@@ -1458,7 +1461,7 @@ impl Turns<'_> {
             sleep(Duration::from_millis(200));
         }
         self.person.busy(true);
-        sleep(Duration::from_secs(if turn.image { 10 } else { 4 }));
+        sleep(Duration::from_secs(if turn.image && turn.prompt.is_empty() { 10 } else { 4 }));
         Ok(())
     }
 }
