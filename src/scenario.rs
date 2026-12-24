@@ -16,7 +16,7 @@ pub enum Act {
 
 /// Who sends a turn's prompt, in the `remote` scenario.
 #[derive(Clone, Copy, Default, PartialEq)]
-pub enum From {
+pub enum Sender {
     /// Typed in the app's own window.
     #[default]
     Here,
@@ -49,7 +49,7 @@ pub struct Turn {
     /// Typed and sent while the turn before it is still working, so the harness queues it. The queued prompts of a turn are
     /// answered together, by the script of the last of them.
     pub queued: bool,
-    pub from: From,
+    pub from: Sender,
     /// The session is forked before this turn, which goes to the fork (OpenCode).
     pub fork: bool,
     /// The app gets a second account before this turn, which starts a thread on it (T3 Code).
@@ -405,26 +405,26 @@ pub fn remote() -> Scenario {
                 prompt: "i am on the bus now, put the names in a module called names please",
                 acts: vec![Act::Write { path: "names.py", content: "NAMES = [\"kairos\", \"lab\"]\n" }],
                 say: "The names are in names.py now.",
-                from: From::Phone,
+                from: Sender::Phone,
                 ..Turn::default()
             },
             Turn {
                 prompt: "start a second thread and have it tell the first one to stage its files",
                 acts: vec![Act::Send { message: FOR_THE_OTHER, thread: "" }],
                 say: "I told the other thread.",
-                from: From::PhoneThread,
+                from: Sender::PhoneThread,
                 ..Turn::default()
             },
-            Turn { prompt: FOR_THE_OTHER, acts: vec![Act::Shell { cmd: "git add -A" }], say: "Everything is staged.", from: From::Agent, ..Turn::default() },
+            Turn { prompt: FOR_THE_OTHER, acts: vec![Act::Shell { cmd: "git add -A" }], say: "Everything is staged.", from: Sender::Agent, ..Turn::default() },
             Turn {
                 prompt: "nightly check, look at what is staged and say so",
                 acts: vec![Act::Shell { cmd: "git status --short" }],
                 say: "Only names.py is staged.",
-                from: From::Schedule,
+                from: Sender::Schedule,
                 ..Turn::default()
             },
-            Turn { prompt: "still on my phone, what does hello.py print when it runs?", say: "It greets the world on one line.", from: From::Phone, ..Turn::default() },
-            Turn { prompt: "now from the browser on my other laptop, is anything left to commit?", say: "Yes, names.py is staged.", from: From::Web, ..Turn::default() },
+            Turn { prompt: "still on my phone, what does hello.py print when it runs?", say: "It greets the world on one line.", from: Sender::Phone, ..Turn::default() },
+            Turn { prompt: "now from the browser on my other laptop, is anything left to commit?", say: "Yes, names.py is staged.", from: Sender::Web, ..Turn::default() },
             Turn { prompt: "back at my desk, commit that please", acts: vec![Act::Shell { cmd: "git commit -m \"add names\"" }], say: "Committed.", restart: true, ..Turn::default() },
         ],
     }
@@ -432,7 +432,7 @@ pub fn remote() -> Scenario {
 
 /// The same scenario with only the turns a person sent.
 pub fn by_people(all: &Scenario) -> Scenario {
-    let turns = all.turns.iter().filter(|t| !matches!(t.from, From::Agent | From::Schedule));
+    let turns = all.turns.iter().filter(|t| !matches!(t.from, Sender::Agent | Sender::Schedule));
     let turns = turns.map(|t| Turn { prompt: t.prompt, paste: t.paste, acts: t.acts.clone(), say: t.say, from: t.from, ..Turn::default() }).collect();
     Scenario { name: all.name, turns }
 }

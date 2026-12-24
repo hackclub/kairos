@@ -16,7 +16,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 use crate::harness::{output, Harness};
-use crate::scenario::{From, Scenario};
+use crate::scenario::{Scenario, Sender};
 use crate::term::{Term, ENTER};
 use crate::{credit, Args, STRAY_ENV};
 
@@ -207,7 +207,7 @@ pub fn check(kd: &Path, mine: &[Value], scenario: &Scenario, sent: &[Sent], away
     const READ_WPM: f64 = 230.0;
     const READ_SHARE: f64 = 0.2;
     let (mut problems, mut notes) = (Vec::new(), Vec::new());
-    let people: Vec<usize> = (0..scenario.turns.len()).filter(|&i| !matches!(scenario.turns[i].from, From::Agent | From::Schedule)).collect();
+    let people: Vec<usize> = (0..scenario.turns.len()).filter(|&i| !matches!(scenario.turns[i].from, Sender::Agent | Sender::Schedule)).collect();
     let prompts: Vec<&Value> = mine.iter().filter(|e| e["kind"] == "prompt").collect();
     let events = credit::read(kd, &mut problems)?;
     let credits = Rule::CURRENT.apply(&events);
@@ -215,10 +215,10 @@ pub fn check(kd: &Path, mine: &[Value], scenario: &Scenario, sent: &[Sent], away
     for (&i, p) in people.iter().zip(&prompts) {
         let (turn, n) = (&scenario.turns[i], i + 1);
         let ts = p["ts"].as_f64().unwrap_or(0.0);
-        let phone = matches!(turn.from, From::Phone | From::PhoneThread);
+        let phone = matches!(turn.from, Sender::Phone | Sender::PhoneThread);
         let want = if phone { json!([null, "phone"]) } else { json!(["t3_code", null]) };
         let got = json!([p["via"], p["sent_from"]]);
-        if turn.from == From::Web {
+        if turn.from == Sender::Web {
             notes.push(format!("turn {n}, from a browser on another computer: [via, sent_from] is {got}"));
         } else if got != want {
             problems.push(format!("turn {n}: [via, sent_from] is {got}, the prompt was sent from {want}"));
@@ -253,8 +253,8 @@ pub fn check(kd: &Path, mine: &[Value], scenario: &Scenario, sent: &[Sent], away
             problems.push(format!("{over:.1} s of {} credit at +{:.0} s, while nobody was at the computer", c.class.as_str(), c.start - first));
         }
     }
-    for (i, t) in scenario.turns.iter().enumerate().filter(|(_, t)| matches!(t.from, From::Agent | From::Schedule)) {
-        let who = if t.from == From::Agent { "another agent" } else { "a schedule" };
+    for (i, t) in scenario.turns.iter().enumerate().filter(|(_, t)| matches!(t.from, Sender::Agent | Sender::Schedule)) {
+        let who = if t.from == Sender::Agent { "another agent" } else { "a schedule" };
         let during: f64 = credits.iter().map(|c| (c.end.min(sent[i].1) - c.start.max(sent[i].0)).max(0.0)).sum();
         notes.push(format!("turn {}, from {who}: {during:.1} s of credit while it ran", i + 1));
     }

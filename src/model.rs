@@ -210,7 +210,7 @@ fn plan(state: &Mutex<State>, lane: Option<usize>, main: bool, answered: &[Strin
     };
     let scenario = s.lanes[lane].scenario.clone();
     match scenario.turns[turn].acts.get(step) {
-        Some(Act::Send { message, .. }) => Plan::Act(format!("lab_{turn}_{step}"), Act::Send { message, thread: s.thread }),
+        Some(Act::Send { message, .. }) => Plan::Act(format!("lab_{turn}_{step}"), Act::Send { message: *message, thread: s.thread }),
         Some(act) => Plan::Act(format!("lab_{turn}_{step}"), *act),
         None if scenario.turns[turn].interrupt => {
             s.lanes[lane].stalled[turn] = true;

@@ -20,7 +20,7 @@ use crate::harness::{self, newest_release, output};
 use crate::model::Model;
 use crate::person::Person;
 use crate::remote::{self, Client, Sent, Thread};
-use crate::scenario::{self, From, Scenario};
+use crate::scenario::{self, Scenario, Sender};
 use crate::term::Term;
 use crate::{credit, Args, STRAY_ENV};
 
@@ -593,13 +593,7 @@ impl Editor {
         if OS == "macos" {
             cmd.arg("--use-mock-keychain");
         }
-        let own = p.home.join("accounts").join("work");
-    if scenario.name == "account" {
-        let _ = fs::remove_dir_all(&own);
-        before_account(h, &cli, &p, &launch.env, &url, &own)?;
-    }
-    let mut elsewhere = None;
-    let log = || OpenOptions::new().create(true).append(true).open(p.run.join("app.log"));
+        let log = || OpenOptions::new().create(true).append(true).open(p.run.join("app.log"));
         cmd.current_dir(&p.project).env("HOME", &p.home).env("USERPROFILE", &p.home).stdin(Stdio::null()).stdout(log()?).stderr(log()?);
         for k in STRAY_ENV {
             cmd.env_remove(k);
@@ -1568,7 +1562,7 @@ fn drive_remote(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &P
     let (mut sent, mut left, mut away): (Vec<Sent>, Option<f64>, Sent) = (Vec::new(), None, (0.0, 0.0));
     let mut phone: Option<(Client, Thread)> = None;
     for (i, turn) in scenario.turns.iter().enumerate() {
-        if turn.from == From::Here {
+        if turn.from == Sender::Here {
             let at = std::cell::Cell::new(0.0);
             let send = |prompt: &str| -> Result<()> {
                 let mut page = page.borrow_mut();
@@ -1595,21 +1589,21 @@ fn drive_remote(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &P
         }
         let (client, thread) = phone.as_mut().context("no phone")?;
         // Long enough for the words and the reply before them to count whole.
-        if turn.from == From::Phone && i > 1 {
+        if turn.from == Sender::Phone && i > 1 {
             sleep(Duration::from_secs(40));
         }
         let mut at = crate::now();
         match turn.from {
-            From::Phone => client.send(thread, turn.prompt)?,
-            From::PhoneThread => client.start(thread, turn.prompt)?,
-            From::Web => Client::pair(exe, home, remote::Kind::Web)?.send(thread, turn.prompt)?,
-            From::Schedule => {
+            Sender::Phone => client.send(thread, turn.prompt)?,
+            Sender::PhoneThread => client.start(thread, turn.prompt)?,
+            Sender::Web => Client::pair(exe, home, remote::Kind::Web)?.send(thread, turn.prompt)?,
+            Sender::Schedule => {
                 let when = page.borrow_mut().eval("new Date(Date.now() + 8000).toISOString()")?;
                 client.schedule(thread, turn.prompt, when.as_str().context("the page has no clock")?)?;
             }
             // Already on its way.
-            From::Agent => at = sent.last().map_or(at, |s| s.1),
-            From::Here => {}
+            Sender::Agent => at = sent.last().map_or(at, |s| s.1),
+            Sender::Here => {}
         }
         let until = Instant::now() + Duration::from_secs(150);
         while !turns.model.said(i) {
@@ -1896,6 +1890,12 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     } else {
         (h.prepare)(&p.home, &p.project, &url, "latest")?
     };
+    let own = p.home.join("accounts").join("work");
+    if scenario.name == "account" {
+        let _ = fs::remove_dir_all(&own);
+        before_account(h, &cli, &p, &launch.env, &url, &own)?;
+    }
+    let mut elsewhere = None;
     let log = || OpenOptions::new().create(true).append(true).open(p.run.join("app.log"));
     match app.drive {
         // The Codex app opens a new thread in the folder after --open-project.
