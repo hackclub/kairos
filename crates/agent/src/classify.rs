@@ -249,7 +249,18 @@ fn is_agent_app(name: &str, wclass: &str) -> bool {
     !is_editor_app(name, wclass) && (is_one_of(AGENT_APPS, name) || is_one_of(AGENT_APPS, wclass) || wclass == "claude" || is_amp_app(name, wclass))
 }
 
+fn console_title(title: &str) -> &str {
+    let mut s = title.trim();
+    for prefix in ["Select ", "Administrator:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+        }
+    }
+    s
+}
+
 pub fn is_agent_title(title: &str) -> bool {
+    let title = console_title(title);
     let lower = title.to_lowercase();
     // Pi titles its terminal "π - <folder>"; "pi", "amp" and "fx" are inside too many words to look for.
     title.starts_with(|c: char| c == '✳' || ('\u{2800}'..='\u{28ff}').contains(&c))
@@ -455,6 +466,18 @@ pub trait Procs {
     /// The ssh-agent in the process's environment, where the system can tell.
     fn agent_socket(&self, _pid: u32) -> Option<String> {
         None
+    }
+    fn env_var(&self, _pid: u32, _name: &str) -> Option<String> {
+        None
+    }
+    fn created_ms(&self, _pid: u32) -> Option<i64> {
+        None
+    }
+    fn wsl_distros(&self) -> Distros {
+        wsl::installed()
+    }
+    fn wsl(&self, target: &wsl::Target) -> Option<wsl::Shown> {
+        wsl::inspect(target)
     }
     /// Whether the last keystroke went to the terminal device, where the system can tell.
     #[cfg(unix)]
@@ -681,7 +704,7 @@ fn terminal_tree<P: Procs>(p: &P, pid: u32, console: bool) -> Vec<(u32, usize)> 
 
 /// The folder `ada@host: ~/app` names, the title bash and zsh give the window at each prompt in most distros.
 pub fn prompt_folder(title: &str) -> Option<(&str, String)> {
-    let (user, rest) = title.trim().split_once('@')?;
+    let (user, rest) = console_title(title).split_once('@')?;
     let (host, path) = rest.split_once(':')?;
     let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-$".contains(&b));
     if !name(user) || !name(host) {
@@ -699,8 +722,87 @@ pub fn prompt_folder(title: &str) -> Option<(&str, String)> {
     Some((host, folder))
 }
 
-/// The distro, host and Linux folder of a WSL shell in this terminal. Kairos can't see the processes inside WSL, so the
-/// folder comes from the title the shell sets.
+#[derive(Default)]
+struct WslArgs {
+    user: Option<String>,
+}
+
+fn parse_wsl_args(cmdline: &[String]) -> Option<WslArgs> {
+    let mut out = WslArgs::default();
+    let mut i = 1;
+    while i < cmdline.len() {
+        let a = cmdline[i].as_str();
+        if matches!(a, "--" | "-e" | "--exec") || !a.starts_with('-') {
+            return Some(out);
+        }
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (a, None),
+        };
+        let next = |i: &mut usize| -> Option<String> {
+            if let Some(v) = inline {
+                return Some(v.to_string());
+            }
+            *i += 1;
+            cmdline.get(*i).cloned()
+        };
+        match flag {
+            "-d" | "--distribution" | "--distribution-id" | "--cd" | "--shell-type" => {
+                let _ = next(&mut i);
+            }
+            "-u" | "--user" => out.user = next(&mut i),
+            "--system" | "--raw" | "--debug-shell" | "--no-launch" => {}
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn is_wsl_management<P: Procs>(p: &P, pid: u32) -> bool {
+    if p.name(pid) != "wsl" {
+        return false;
+    }
+    let cmd = p.cmdline(pid);
+    !cmd.is_empty() && parse_wsl_args(&cmd).is_none()
+}
+
+fn wsl_targets<P: Procs>(p: &P, desc: &[(u32, usize)], distros: &Distros) -> Vec<wsl::Target> {
+    let mut out = Vec::new();
+    for &(c, _) in desc {
+        if p.name(c) != "wslhost" {
+            continue;
+        }
+        let Some(distro) = p
+            .cmdline(c)
+            .windows(2)
+            .find(|w| w[0] == "--distro-id")
+            .and_then(|w| distros.by_id(&w[1]))
+            .map(String::from)
+        else {
+            continue;
+        };
+        let mut user = None;
+        let mut wt_session = p.env_var(c, "WT_SESSION");
+        let mut cur = p.tree().parent(c);
+        for _ in 0..8 {
+            let Some(up) = cur else { break };
+            if p.name(up) == "wsl" {
+                if user.is_none() {
+                    user = parse_wsl_args(&p.cmdline(up)).and_then(|a| a.user);
+                }
+                if wt_session.is_none() {
+                    wt_session = p.env_var(up, "WT_SESSION");
+                }
+            }
+            cur = p.tree().parent(up);
+        }
+        out.push(wsl::Target { distro, user, wt_session, created_ms: p.created_ms(c) });
+    }
+    out
+}
+
+/// The distro, host and Linux folder of a WSL shell in this terminal from the title the shell sets.
 fn wsl_shell<'a, P: Procs>(p: &P, desc: &[(u32, usize)], title: &'a str, distros: &Distros) -> Option<(String, &'a str, String)> {
     let arg = |pid: u32, flags: &[&str]| p.cmdline(pid).windows(2).find(|w| flags.contains(&w[0].as_str())).map(|w| w[1].clone());
     let of = |name: &'static str| desc.iter().filter(move |&&(c, _)| p.name(c) == name).map(|&(c, _)| c);
@@ -718,8 +820,8 @@ fn wsl_shell<'a, P: Procs>(p: &P, desc: &[(u32, usize)], title: &'a str, distros
     Some((distro.to_string(), host, folder))
 }
 
-fn wsl_folder<P: Procs>(p: &P, desc: &[(u32, usize)], title: &str) -> Option<PathBuf> {
-    let (distro, host, folder) = wsl_shell(p, desc, title, &wsl::installed())?;
+fn wsl_folder<P: Procs>(p: &P, desc: &[(u32, usize)], title: &str, distros: &Distros) -> Option<PathBuf> {
+    let (distro, host, folder) = wsl_shell(p, desc, title, distros)?;
     let root = distro_root(&distro);
     wsl::own_host(&root, host).then(|| windows_path(&root, &folder)).flatten().filter(|f| f.is_dir())
 }
@@ -763,14 +865,29 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     if let Some(got) = sessions.max_by_key(|(class, project)| (*class == Class::AgentTerminal, project.is_some())) {
         return got;
     }
+    let has_wsl = desc.iter().any(|&(c, _)| p.name(c) == "wslhost" || (p.name(c) == "wsl" && !is_wsl_management(p, c)));
+    if has_wsl {
+        let distros = p.wsl_distros();
+        let targets = wsl_targets(p, &desc, &distros);
+        if targets.len() > 1 {
+            return (Class::Other, None);
+        }
+        if let [target] = targets.as_slice() {
+            if let Some(shown) = p.wsl(target).filter(|s| !s.is_empty()) {
+                return classify_terminal(&shown, wsl::ROOT, false, "", g);
+            }
+        }
+        if titled_agent {
+            return (Class::AgentTerminal, None);
+        }
+        if let Some(proj) = wsl_folder(p, &desc, title, &distros).and_then(|f| g.project(&f)) {
+            return (Class::Terminal, Some(proj));
+        }
+        return (Class::Other, None);
+    }
     let deepest = desc.iter().max_by_key(|(c, d)| (*d, *c)).map(|&(c, _)| c);
     if titled_agent {
         return (Class::AgentTerminal, deepest.and_then(|d| p.cwd(d)).and_then(|c| g.project(&c)));
-    }
-    if desc.iter().any(|&(c, _)| matches!(p.name(c).as_str(), "wsl" | "wslhost")) {
-        if let Some(proj) = wsl_folder(p, &desc, title).and_then(|f| g.project(&f)) {
-            return (Class::Terminal, Some(proj));
-        }
     }
     let Some(deep) = deepest else {
         return (Class::Other, None);
@@ -962,6 +1079,10 @@ mod tests {
         tree: Tree,
         procs: HashMap<u32, (&'static str, Option<PathBuf>, Vec<String>)>,
         exes: HashMap<u32, PathBuf>,
+        envs: HashMap<(u32, &'static str), String>,
+        created: HashMap<u32, i64>,
+        distros: Distros,
+        wsl_shown: HashMap<String, wsl::Shown>,
         // Terminal devices are unix-only.
         #[cfg_attr(windows, allow(dead_code))]
         ttys: HashMap<u32, u64>,
@@ -971,7 +1092,17 @@ mod tests {
 
     impl Fake {
         fn new(list: &[(u32, u32, &'static str)]) -> Fake {
-            let mut f = Fake { tree: Tree::default(), procs: HashMap::new(), exes: HashMap::new(), ttys: HashMap::new(), untyped: Vec::new() };
+            let mut f = Fake {
+                tree: Tree::default(),
+                procs: HashMap::new(),
+                exes: HashMap::new(),
+                envs: HashMap::new(),
+                created: HashMap::new(),
+                distros: Distros::default(),
+                wsl_shown: HashMap::new(),
+                ttys: HashMap::new(),
+                untyped: Vec::new(),
+            };
             for &(pid, ppid, name) in list {
                 f.tree.insert(pid, ppid);
                 f.procs.insert(pid, (name, None, Vec::new()));
@@ -986,6 +1117,26 @@ mod tests {
 
         fn exe(mut self, pid: u32, file: &Path) -> Fake {
             self.exes.insert(pid, file.to_path_buf());
+            self
+        }
+
+        fn env(mut self, pid: u32, key: &'static str, val: &str) -> Fake {
+            self.envs.insert((pid, key), val.to_string());
+            self
+        }
+
+        fn created_ms(mut self, pid: u32, ms: i64) -> Fake {
+            self.created.insert(pid, ms);
+            self
+        }
+
+        fn distros(mut self, d: Distros) -> Fake {
+            self.distros = d;
+            self
+        }
+
+        fn wsl(mut self, key: &str, shown: wsl::Shown) -> Fake {
+            self.wsl_shown.insert(key.to_string(), shown);
             self
         }
 
@@ -1022,6 +1173,23 @@ mod tests {
 
         fn cmdline(&self, pid: u32) -> Vec<String> {
             self.procs.get(&pid).map(|p| p.2.clone()).unwrap_or_default()
+        }
+
+        fn env_var(&self, pid: u32, name: &str) -> Option<String> {
+            self.envs.iter().find(|((p, k), _)| *p == pid && *k == name).map(|(_, v)| v.clone())
+        }
+
+        fn created_ms(&self, pid: u32) -> Option<i64> {
+            self.created.get(&pid).copied()
+        }
+
+        fn wsl_distros(&self) -> Distros {
+            self.distros.clone()
+        }
+
+        fn wsl(&self, target: &wsl::Target) -> Option<wsl::Shown> {
+            let key = target.wt_session.as_deref().unwrap_or(&target.distro);
+            self.wsl_shown.get(key).cloned()
         }
 
         #[cfg(unix)]
@@ -1360,6 +1528,100 @@ mod tests {
         let both = tab().args(2, &["wsl.exe", "-d", "Debian"]).args(3, &["wslhost.exe", "--distro-id", "{0A1B}", "--vm-id", "{9}"]);
         assert_eq!(shell(both, title), want("Ubuntu-24.04"), "the distro that runs the shell");
         assert_eq!(shell(tab(), "nano notes.txt"), None);
+    }
+
+    #[test]
+    fn a_wsl_tab_is_classified_from_its_linux_processes() {
+        let base = scratch().join(format!("kairos-classify-wsl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let linux_proj = base.join("home").join("ada").join("app");
+        let win_proj = base.join("win-other");
+        std::fs::create_dir_all(linux_proj.join(".git")).unwrap();
+        std::fs::create_dir_all(win_proj.join(".git")).unwrap();
+
+        let map = |p: &str| Some(base.join(p.trim_start_matches('/')));
+        let distros = Distros {
+            all: vec![("{0A1B}".into(), "Ubuntu-24.04".into())],
+            default: Some("{0A1B}".into()),
+        };
+        let codex_idle = wsl::Shown::parse_with(
+            "402\t401\tbash\t/usr/bin/bash\t/home/ada/app\t-bash\n\
+             510\t402\tcodex\t/home/ada/.local/bin/codex\t/home/ada/app\tcodex\n",
+            map,
+        )
+        .unwrap();
+        let agy = wsl::Shown::parse_with(
+            "402\t401\tbash\t/usr/bin/bash\t/home/ada/app\t-bash\n\
+             520\t402\tagy\t/home/ada/.local/bin/agy\t/home/ada/app\tagy\n",
+            map,
+        )
+        .unwrap();
+        let plain_shell = wsl::Shown::parse_with("402\t401\tbash\t/usr/bin/bash\t/home/ada/app\t-bash\n", map).unwrap();
+
+        let wt = |wt_id: &str| {
+            Fake::new(&[(10, 1, "WindowsTerminal.exe"), (11, 10, "wsl.exe"), (12, 11, "wslhost.exe")])
+                .cwd(11, &win_proj)
+                .cwd(12, &win_proj)
+                .args(11, &["wsl.exe", "-d", "Ubuntu-24.04", "-u", "ada"])
+                .args(12, &["wslhost.exe", "--distro-id", "{0A1B}", "--vm-id", "{9}"])
+                .env(12, "WT_SESSION", wt_id)
+                .created_ms(12, 1_700_000_000_000)
+                .distros(distros.clone())
+        };
+
+        assert_eq!(
+            wsl_targets(&wt("tab-1"), &[(11, 1), (12, 2)], &distros),
+            [wsl::Target {
+                distro: "Ubuntu-24.04".into(),
+                user: Some("ada".into()),
+                wt_session: Some("tab-1".into()),
+                created_ms: Some(1_700_000_000_000),
+            }]
+        );
+
+        // Idle Codex (title is only folder basename) and agy (title stays wsl.exe) both count in the Linux project.
+        let c = classify_with(&wt("tab-1").wsl("tab-1", codex_idle.clone()), 10, "", "app");
+        assert_eq!((c.class, c.project.map(|p| p.root)), (Class::AgentTerminal, Some(linux_proj.clone())));
+        let c = classify_with(&wt("tab-2").wsl("tab-2", agy), 10, "", r"C:\Windows\system32\wsl.exe");
+        assert_eq!((c.class, c.project.map(|p| p.root)), (Class::AgentTerminal, Some(linux_proj.clone())));
+
+        // Plain shell in the same project is Terminal in that project, not win_proj.
+        let c = classify_with(&wt("tab-3").wsl("tab-3", plain_shell), 10, "", "Ubuntu-24.04");
+        assert_eq!((c.class, c.project.map(|p| p.root)), (Class::Terminal, Some(linux_proj.clone())));
+
+        // When two WSL tabs are in the same window and can't be told apart, say nothing rather than guess.
+        let two_tabs = Fake::new(&[
+            (10, 1, "WindowsTerminal.exe"),
+            (11, 10, "wsl.exe"),
+            (12, 11, "wslhost.exe"),
+            (21, 10, "wsl.exe"),
+            (22, 21, "wslhost.exe"),
+        ])
+        .args(12, &["wslhost.exe", "--distro-id", "{0A1B}"])
+        .args(22, &["wslhost.exe", "--distro-id", "{0A1B}"])
+        .env(12, "WT_SESSION", "tab-1")
+        .env(22, "WT_SESSION", "tab-2")
+        .distros(distros.clone())
+        .wsl("tab-1", codex_idle.clone());
+        let c = classify_with(&two_tabs, 10, "", "⠙ working | app");
+        assert_eq!((c.class, c.project), (Class::Other, None));
+
+        // When inspection fails, never borrow wsl.exe's stale Windows cwd as the project.
+        let c = classify_with(&wt("missing"), 10, "", "Administrator: ⠙ Fix | app");
+        assert_eq!((c.class, c.project), (Class::AgentTerminal, None));
+        let c = classify_with(&wt("missing"), 10, "", "Ubuntu-24.04");
+        assert_eq!((c.class, c.project), (Class::Other, None));
+
+        // wsl --status is a management command in PowerShell, not a WSL shell.
+        let mgmt = Fake::new(&[(10, 1, "WindowsTerminal.exe"), (11, 10, "pwsh.exe"), (12, 11, "wsl.exe")])
+            .cwd(11, &win_proj)
+            .cwd(12, &win_proj)
+            .args(12, &["wsl.exe", "--status"])
+            .distros(distros);
+        let c = classify_with(&mgmt, 10, "", "PowerShell");
+        assert_eq!((c.class, c.project.map(|p| p.root)), (Class::Terminal, Some(win_proj)));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
