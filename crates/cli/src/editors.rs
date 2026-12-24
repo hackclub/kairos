@@ -36,7 +36,7 @@ struct Code {
     ext_dir: Option<&'static str>,
 }
 
-const CODE: [Code; 7] = [
+const CODE: [Code; 9] = [
     Code { name: "VS Code", cli: "code", mac_app: "Visual Studio Code", win_folder: "Microsoft VS Code", ext_dir: Some(".vscode") },
     Code { name: "Cursor", cli: "cursor", mac_app: "Cursor", win_folder: "cursor", ext_dir: Some(".cursor") },
     Code { name: "Windsurf", cli: "windsurf", mac_app: "Windsurf", win_folder: "Windsurf", ext_dir: Some(".windsurf") },
@@ -44,6 +44,9 @@ const CODE: [Code; 7] = [
     Code { name: "Antigravity IDE", cli: "antigravity-ide", mac_app: "Antigravity IDE", win_folder: "Antigravity IDE", ext_dir: None },
     Code { name: "VSCodium", cli: "codium", mac_app: "VSCodium", win_folder: "VSCodium", ext_dir: Some(".vscode-oss") },
     Code { name: "Trae", cli: "trae", mac_app: "Trae", win_folder: "Trae", ext_dir: Some(".trae") },
+    // A Flatpak's launcher takes the editor's own arguments, and its extensions are its own.
+    Code { name: "VS Code (Flatpak)", cli: "com.visualstudio.code", mac_app: "", win_folder: "", ext_dir: Some(".var/app/com.visualstudio.code/data/vscode") },
+    Code { name: "VSCodium (Flatpak)", cli: "com.vscodium.codium", mac_app: "", win_folder: "", ext_dir: Some(".var/app/com.vscodium.codium/data/codium") },
 ];
 
 struct JetBrains {
@@ -117,6 +120,9 @@ impl Missing {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Backfill {
     done: bool,
+    /// Also for Flatpaks, which came after 0.1.64.
+    #[serde(default)]
+    flatpaks: bool,
     /// Failed runs per editor (its plugins folder, or its name). An open IDE uses none.
     tries: BTreeMap<String, u32>,
 }
@@ -146,7 +152,7 @@ pub fn backfill() -> bool {
     let data = paths::data_dir();
     let file = data.join(BACKFILL);
     let mut state: Backfill = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let Some(home) = dirs::home_dir().filter(|_| !state.done) else { return true };
+    let Some(home) = dirs::home_dir().filter(|_| !state.done || !state.flatpaks) else { return true };
     // `kairos wakatime off`: no plugins wanted.
     if kairos_core::wakatime::state(&data).is_none() {
         return true;
@@ -154,6 +160,7 @@ pub fn backfill() -> bool {
     let before = load(&data);
     let missing: Vec<Missing> = missing(&home)
         .into_iter()
+        .filter(|m| !state.done || m.name.ends_with("(Flatpak)"))
         .filter(|m| !added_before(m, &before) && state.tries.get(&m.key()).is_none_or(|&n| n < BACKFILL_TRIES))
         .collect();
     let keys: Vec<String> = missing.iter().map(Missing::key).collect();
@@ -171,11 +178,13 @@ pub fn backfill() -> bool {
         Err(e) if e.is::<Open>() => Went::Open,
         Err(_) => Went::Failed,
     });
-    state.done = settle(&mut state.tries, keys.into_iter().zip(went));
+    let settled = settle(&mut state.tries, keys.into_iter().zip(went));
+    state.done |= settled;
+    state.flatpaks = settled;
     if let Ok(json) = serde_json::to_string(&state) {
         let _ = fs::write(&file, json);
     }
-    state.done
+    settled
 }
 
 /// A JetBrains IDE that's open turns its launcher away. It takes the plugin once it's closed.
@@ -487,7 +496,10 @@ fn code_fallbacks(c: &Code, home: &Path) -> Vec<PathBuf> {
         let app = format!("Applications/{}.app/Contents/Resources/app/bin/{}", c.mac_app, c.cli);
         vec![Path::new("/").join(&app), home.join(&app)]
     } else {
-        vec![PathBuf::from("/snap/bin").join(c.cli), home.join(".local/bin").join(c.cli)]
+        ["/snap/bin".into(), home.join(".local/bin"), "/var/lib/flatpak/exports/bin".into(), home.join(".local/share/flatpak/exports/bin")]
+            .into_iter()
+            .map(|d: PathBuf| d.join(c.cli))
+            .collect()
     }
 }
 
@@ -694,6 +706,21 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         script(&cli, "exit 0");
         assert!(add_extension("Antigravity", &cli).is_err(), "it ended well and added nothing");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flatpak_editor_is_found_by_its_launcher() {
+        let t = Temp::new("flatpak");
+        let bin = t.0.join(".local/share/flatpak/exports/bin");
+        fs::create_dir_all(&bin).unwrap();
+        script(&bin.join("com.vscodium.codium"), "echo rust-lang.rust-analyzer");
+        let flatpak = |home: &Path| missing(home).into_iter().find(|m| m.name == "VSCodium (Flatpak)").map(|m| m.cli);
+        assert_eq!(flatpak(&t.0), Some(bin.join("com.vscodium.codium")));
+        let own = t.0.join(".var/app/com.vscodium.codium/data/codium/extensions");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("extensions.json"), format!(r#"[{{"identifier":{{"id":"{EXTENSION}"}}}}]"#)).unwrap();
+        assert_eq!(flatpak(&t.0), None);
     }
 
     #[cfg(target_os = "linux")]
