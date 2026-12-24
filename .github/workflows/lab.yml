@@ -4,45 +4,16 @@ on:
     branches: [lab-wsl-held]
 permissions:
   contents: read
-  actions: read
 jobs:
-  idle:
+  gitshare:
     runs-on: windows-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        try: [1, 2, 3, 4]
-        build: [{ name: reviewed, run: 51649179143 }, { name: first, run: 51679190631 }, { name: fixed, run: 51681236199 }]
-        exclude:
-          - { try: 3, build: { name: reviewed, run: 51649179143 } }
-          - { try: 4, build: { name: reviewed, run: 51649179143 } }
-          - { try: 4, build: { name: first, run: 51679190631 } }
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: gh run download ${{ matrix.build.run }} -R hackclub/kairos -n kairos-windows-x86_64 -D dist
-      - uses: Vampire/setup-wsl@v7.2.0
-        with:
-          distribution: Ubuntu-24.04
-          wsl-version: 2
-      - shell: pwsh
-        run: ./prove-awake.ps1
-  elevated:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: gh run download 51681236199 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
       - uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
           additional-packages: git
       - shell: pwsh
-        run: ./held.ps1 -Case elevated -Exe dist/kairosd.exe -Label after
+        run: ./gitshare.ps1
