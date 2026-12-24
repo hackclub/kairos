@@ -847,6 +847,26 @@ fn a_phone_prompt_is_not_typed_in_the_window_in_front_here() {
 }
 
 #[test]
+fn a_prompt_to_amps_cloud_is_typed_in_its_app_only_with_input_there() {
+    // kairosd can't tell a phone from Amp's app on this computer, so the window decides.
+    let sent = |app: App, last_input: f64| {
+        let mut prompt = sent_from(1000.0, 35, SentFrom::Other);
+        let Kind::Prompt { via, .. } = &mut prompt.kind else { unreachable!() };
+        *via = Some(App::AmpApp);
+        let focus = Kind::Focus { class: Class::AgentApp, app: Some(app), testing: None };
+        let input = |ts: f64| Kind::Present { input: Some(input_bits(ts, &[ts - 58.0, last_input])), keys: None, injected: None };
+        let events = [ev(900.0, None, focus), ev(960.0, None, input(960.0)), ev(1020.0, None, input(1020.0)), prompt, reply(1100.0, 10)];
+        let secs = |class: CreditClass| credit_v18(&events, &[]).iter().filter(|c| c.class == class).map(|c| c.end - c.start).sum::<f64>();
+        (secs(CreditClass::Typing), secs(CreditClass::Remote))
+    };
+    assert_eq!(sent(App::AmpApp, 998.0), (60.0, 0.0));
+    let (typing, remote) = sent(App::AmpApp, 980.0);
+    assert!(typing == 0.0 && remote > 0.0, "nobody typed there right before: {typing} {remote}");
+    let (typing, remote) = sent(App::ClaudeDesktop, 998.0);
+    assert!(typing == 0.0 && remote > 0.0, "another app: {typing} {remote}");
+}
+
+#[test]
 fn a_paused_kairos_estimates_nothing() {
     let events = [ev(100.0, None, Kind::Pause { until: 50000.0 }), sent_from(1000.0, 35, SentFrom::Phone)];
     assert!(remote_secs(&events).is_empty());

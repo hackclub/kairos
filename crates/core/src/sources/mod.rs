@@ -1,4 +1,5 @@
 pub mod amp;
+pub mod amp_cloud;
 pub mod antigravity;
 pub mod claude;
 mod claude_history;

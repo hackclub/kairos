@@ -207,7 +207,7 @@ fn execute(cmd: Command, cli: &Path) -> Result<()> {
 }
 
 /// Starts `cmd` with no window, no input and nothing on stderr.
-fn start(mut cmd: Command, stdout: Stdio) -> std::io::Result<Child> {
+pub(crate) fn start(mut cmd: Command, stdout: Stdio) -> std::io::Result<Child> {
     cmd.stdin(Stdio::null()).stdout(stdout).stderr(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
@@ -215,7 +215,7 @@ fn start(mut cmd: Command, stdout: Stdio) -> std::io::Result<Child> {
 }
 
 /// Waits for `child`, stopping it after `max`. Its exit code, `None` if it was stopped.
-fn finish(child: &mut Child, max: Duration) -> Result<Option<i32>> {
+pub(crate) fn finish(child: &mut Child, max: Duration) -> Result<Option<i32>> {
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {

@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod amp_cloud;
 mod api;
 mod blocked;
 mod browser;
@@ -167,6 +168,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     frames::init(&dir);
     logs::spawn(tx.clone(), wtx.clone(), dir.join("sources.json"), excluded.clone(), sessions.clone(), shadow.clone(), status.clone());
     late::spawn(dir.clone(), tx.clone());
+    amp_cloud::spawn(dir.clone(), status.clone(), excluded.clone(), tx.clone());
     upload::spawn(dir.clone(), status.clone(), tx.clone());
     machine::spawn(tx.clone());
     exclusions::report(excluded.clone(), tx.clone());
