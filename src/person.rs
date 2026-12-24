@@ -94,6 +94,12 @@ impl Person {
         Ok(())
     }
 
+    pub fn down(&self) -> Result<()> {
+        keys(Key::Down)?;
+        self.log.lock().unwrap().inputs.push(crate::now());
+        Ok(())
+    }
+
     /// Puts the image on the system's clipboard and pastes it into the window in front.
     pub fn paste_image(&self, png: &Path) -> Result<()> {
         copy_image(png)?;
@@ -201,6 +207,7 @@ enum Key {
     Char(char),
     Enter,
     Tab,
+    Down,
     Paste,
 }
 
@@ -233,6 +240,7 @@ fn keys(k: Key) -> Result<()> {
         Key::Char(c) => xdotool.args(["type", "--delay", "0", "--"]).arg(c.to_string()),
         Key::Enter => xdotool.args(["key", "Return"]),
         Key::Tab => xdotool.args(["key", "Tab"]),
+        Key::Down => xdotool.args(["key", "Down"]),
         Key::Paste => xdotool.args(["key", "ctrl+v"]),
     };
     anyhow::ensure!(xdotool.status().map_err(|e| anyhow::anyhow!("xdotool: {e}"))?.success(), "xdotool could not type");
@@ -261,6 +269,7 @@ fn keys(k: Key) -> Result<()> {
         Key::Char(c) => (0, c.encode_utf16(&mut units)),
         Key::Enter => (36, &[]),
         Key::Tab => (48, &[]),
+        Key::Down => (125, &[]),
         Key::Paste => (9, &[]),
     };
     const COMMAND: u64 = 0x0010_0000;
@@ -318,7 +327,7 @@ fn go_to_folder() -> Result<()> {
 #[cfg(windows)]
 fn keys(k: Key) -> Result<()> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_CONTROL, VK_RETURN, VK_TAB,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_CONTROL, VK_DOWN, VK_RETURN, VK_TAB,
     };
     let key = |vk: u16, scan: u16, flags: u32| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -336,6 +345,10 @@ fn keys(k: Key) -> Result<()> {
         Key::Paste => {
             const V: u16 = 0x56;
             events.extend([key(VK_CONTROL, 0, 0), key(V, 0, 0), key(V, 0, KEYEVENTF_KEYUP), key(VK_CONTROL, 0, KEYEVENTF_KEYUP)]);
+        }
+        Key::Down => {
+            events.push(key(VK_DOWN, 0, KEYEVENTF_EXTENDEDKEY));
+            events.push(key(VK_DOWN, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
         }
         Key::Enter | Key::Tab => {
             let vk = if matches!(k, Key::Enter) { VK_RETURN } else { VK_TAB };

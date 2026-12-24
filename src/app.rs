@@ -190,7 +190,7 @@ pub const ALL: &[App] = &[
         id: "claude-desktop",
         source: Source::Claude,
         harness: "claude-code",
-        state: &[".claude", ".claude.json", ".config/Claude-3p"],
+        state: &[".claude", ".claude.json", ".config/Claude-3p", "AppData/Local/Claude-3p"],
         stores: &[".claude/projects"],
         exe: |name| name == "claude-desktop" || name.eq_ignore_ascii_case("claude.exe"),
         drive: Drive::Keys(|p| format!("claude://code/new?folder={}", p.display())),
@@ -721,6 +721,10 @@ fn claude_desktop(want: &str) -> Result<(String, String)> {
         }
         _ => {
             let base = "https://downloads.claude.ai/releases/win32/x64";
+            // The list names only the newest, older packages stay up.
+            if want != "latest" {
+                return Ok((want.to_string(), format!("{base}/AnthropicClaude-{want}-full.nupkg")));
+            }
             let list = get(&format!("{base}/RELEASES"))?;
             let name = list.lines().filter_map(|l| l.split_whitespace().nth(1)).filter(|n| n.ends_with("-full.nupkg")).last().context("no full package in the Windows list")?;
             let version = name.strip_prefix("AnthropicClaude-").and_then(|n| n.strip_suffix("-full.nupkg")).context("no version in the Windows package's name")?;
@@ -790,7 +794,8 @@ fn claude_policy_off() {
 
 /// Claude desktop's first run: a welcome saying the organization set it up, then the link again (the first one came
 /// before it was ready) and its question whether to trust the folder. Each time the button wanted is the second one.
-fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path) -> Result<()> {
+/// From 20 it asks what kind of work the person does after the welcome, and takes no link until that's answered.
+fn claude_start(person: &Person, exe: &Path, version: &str, link: &str, home: &Path, run: &Path) -> Result<()> {
     // The keys go in blind, so what each one landed on is kept.
     mac_allow(run);
     screenshot(&run.join("start0.png"));
@@ -798,6 +803,24 @@ fn claude_start(person: &Person, exe: &Path, link: &str, home: &Path, run: &Path
     person.enter()?;
     sleep(Duration::from_secs(5));
     screenshot(&run.join("start1.png"));
+    if !crate::older(version, "20") {
+        mac_allow(run);
+        person.tab()?;
+        person.enter()?;
+        sleep(Duration::from_secs(1));
+        for _ in 0..2 {
+            person.down()?;
+            sleep(Duration::from_millis(300));
+        }
+        screenshot(&run.join("role0.png"));
+        person.enter()?;
+        sleep(Duration::from_secs(1));
+        screenshot(&run.join("role1.png"));
+        person.tab()?;
+        person.enter()?;
+        sleep(Duration::from_secs(5));
+        screenshot(&run.join("role2.png"));
+    }
     open_link(exe, link, home, run)?;
     sleep(Duration::from_secs(6));
     mac_allow(run);
@@ -2034,6 +2057,12 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             std::os::unix::fs::symlink(&real, &mine)?;
         }
     }
+    // Claude desktop too, and a second go would open past the welcome.
+    #[cfg(target_os = "macos")]
+    if app.id == "claude-desktop" && std::env::var_os("CI").is_some() {
+        let own = PathBuf::from(std::env::var_os("HOME").context("no HOME")?);
+        let _ = fs::remove_dir_all(own.join("Library/Application Support/Claude-3p"));
+    }
     if scenario.name == "account" {
         // Made while kairosd looks, its README would count as a file saved.
         crate::repo(&p.run.join("oldproj"))?;
@@ -2193,7 +2222,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             r
         }),
         Drive::Keys(link) => type_in(&scenario, &p.kd, &mut turns, || match app.id {
-            "claude-desktop" => claude_start(&person, &exe, &link(&p.project), &p.home, &p.run),
+            "claude-desktop" => claude_start(&person, &exe, &version, &link(&p.project), &p.home, &p.run),
             "opencode-desktop" => opencode_tab(&p.kd, || rune_names(&p.home, &p.project), || {
                 // Older releases can open their default tab over the linked project during startup.
                 if crate::older(&version, "2.4.3") {
