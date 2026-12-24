@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use walkdir::WalkDir;
 
-use super::t3code::{woke_thread, T3Code};
+use super::t3code::{woke_thread, Accounts, T3Code};
 use super::tail::now;
 use super::{string_words, uri_path, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind};
@@ -569,6 +569,7 @@ pub struct Codex {
     listed: bool,
     roots: Vec<PathBuf>,
     archived: Vec<PathBuf>,
+    accounts: Accounts,
     t3: T3Code,
     t3_prompts: HashMap<String, f64>,
 }
@@ -578,7 +579,7 @@ const READ_KEPT: f64 = 365.0 * 86400.0;
 
 impl Codex {
     pub fn new(roots: Vec<PathBuf>) -> Codex {
-        Codex::with_t3(roots, T3Code::new(super::t3code::default_dbs()))
+        Codex { accounts: Accounts::new("codex"), ..Codex::with_t3(roots, T3Code::new(super::t3code::default_dbs())) }
     }
 
     /// Codex inside WSL: T3 Code on Windows starts its sessions on Windows.
@@ -589,12 +590,18 @@ impl Codex {
     fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Codex {
         let archived = roots.iter().filter_map(|r| Some(r.parent()?.join("archived_sessions"))).collect();
         let tail = Tail::new(roots.clone(), "jsonl", |_| false);
-        Codex { tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, t3, t3_prompts: HashMap::new() }
+        Codex { tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, accounts: Accounts::none(), t3, t3_prompts: HashMap::new() }
     }
 
     fn rollouts(&self) -> Vec<PathBuf> {
-        let all = self.roots.iter().chain(&self.archived).flat_map(|d| WalkDir::new(d).into_iter().filter_map(Result::ok));
-        all.filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect()
+        rollouts_in(self.roots.iter().chain(&self.archived))
+    }
+
+    fn add_home(&mut self, sessions: PathBuf) -> [PathBuf; 2] {
+        let archived = sessions.with_file_name("archived_sessions");
+        self.roots.push(sessions.clone());
+        self.archived.push(archived.clone());
+        [sessions, archived]
     }
 
     fn seed(&mut self, files: impl IntoIterator<Item = PathBuf>, at: f64) {
@@ -604,6 +611,11 @@ impl Codex {
             }
         }
     }
+}
+
+fn rollouts_in<'a>(dirs: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    let all = dirs.into_iter().flat_map(|d| WalkDir::new(d).into_iter().filter_map(Result::ok));
+    all.filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect()
 }
 
 // rollout-<time>-<thread>.jsonl (.zst once compressed), or rollout-<time>-<thread>_<rollout>.jsonl for a reverted thread.
@@ -627,6 +639,13 @@ impl Source for Codex {
             self.listed = true;
             // The first listing skips every rollout there, so what they hold is never read, and must stay unread if one is rewritten.
             self.seed(self.rollouts(), now());
+        }
+        for home in self.accounts.changed() {
+            let sessions = home.join("sessions");
+            if self.tail.join(sessions.clone()) {
+                let dirs = self.add_home(sessions);
+                self.seed(rollouts_in(&dirs), now());
+            }
         }
         let floor = self.floor;
         let (turns, read, t3, t3_prompts) = (&mut self.turns, &mut self.read, &mut self.t3, &mut self.t3_prompts);
@@ -696,6 +715,9 @@ impl Source for Codex {
 
     fn restore(&mut self, state: &Value) {
         self.tail.restore(state);
+        for sessions in self.tail.joined().to_vec() {
+            self.add_home(sessions);
+        }
         for (p, t) in state.get("turns").and_then(Value::as_object).into_iter().flatten() {
             let path = PathBuf::from(p);
             let turn = Turn::load(&path, t);
@@ -1499,5 +1521,36 @@ mod tests {
         std::fs::write(&f, &body).unwrap();
         assert_eq!(names(&third.poll()), ["prompt", "agent_start", "reply_done"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_account_added_in_t3_code_is_read_from_then_on() {
+        let home = std::env::temp_dir().join(format!("kairos-codex-account-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (usual, t3) = (home.join("usual/sessions"), home.join("t3"));
+        let logs = home.join("work/sessions/2026/11/19");
+        for d in [&usual, &t3.join("userdata"), &logs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let write = |name: &str| {
+            let lines = [META, START, CTX, USER].join("\n").replace("\"s1\"", &format!("\"{}\"", thread_of(Path::new(name)).unwrap()));
+            std::fs::write(logs.join(name), lines + "\n").unwrap()
+        };
+        write("rollout-2026-11-19T10-00-01-0199aaaa-0000-7000-8000-000000000001.jsonl");
+        let new = || Codex { accounts: Accounts::in_homes("codex", vec![t3.clone()]), ..Codex::with_t3(vec![usual.clone()], T3Code::new(Vec::new())) };
+        let prompts = |src: &mut Codex| src.poll().iter().filter(|f| matches!(f.kind, Kind::Prompt { .. })).count();
+        let mut src = new();
+        assert_eq!(prompts(&mut src), 0);
+        let settings = json!({ "providerInstances": { "work": { "driver": "codex", "config": { "homePath": home.join("work") } } } });
+        std::fs::write(t3.join("userdata/settings.json"), settings.to_string()).unwrap();
+        assert_eq!(prompts(&mut src), 0, "what it already held is history");
+        write("rollout-2026-11-19T10-00-02-0199aaaa-0000-7000-8000-000000000002.jsonl");
+        assert_eq!(prompts(&mut src), 1);
+        let state = src.state();
+        write("rollout-2026-11-19T10-00-03-0199aaaa-0000-7000-8000-000000000003.jsonl");
+        let mut again = new();
+        again.restore(&state);
+        assert_eq!(prompts(&mut again), 1, "written while kairosd was off");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

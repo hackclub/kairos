@@ -358,7 +358,8 @@ pub fn origin_url(config: &str) -> Option<String> {
 pub fn normalize_remote(url: &str) -> Option<String> {
     let url = url.trim();
     let path = match url.split_once("://") {
-        Some((_, rest)) => rest.split_once('/').map(|(_, p)| p)?,
+        // A token can sit in the query.
+        Some((_, rest)) => rest.split_once('/')?.1.split(['?', '#']).next()?,
         None => match url.split_once(':') {
             Some((_, p)) => p,
             None => url,

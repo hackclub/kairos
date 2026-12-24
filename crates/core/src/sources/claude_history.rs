@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -40,6 +40,10 @@ impl History {
             .map(|d| d.join("history.jsonl"))
             .collect();
         History { files, offsets: HashMap::new(), entries: VecDeque::new() }
+    }
+
+    pub fn join(&mut self, config: &Path) {
+        self.files.push(config.join("history.jsonl"));
     }
 
     pub fn refresh(&mut self) {

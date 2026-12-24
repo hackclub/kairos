@@ -5,8 +5,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+use serde_json::Value;
 
 use super::antigravity;
+use super::tail::real;
 use crate::event::{App, Kind};
 
 // T3 Code runs Claude Code, Codex, Pi and Antigravity, so the transcript shows one kind of prompt whether a
@@ -30,6 +32,68 @@ fn distinct(mut homes: Vec<PathBuf>) -> Vec<PathBuf> {
 
 pub fn default_dbs() -> Vec<PathBuf> {
     homes().into_iter().map(|h| h.join("userdata").join("statev2.sqlite")).collect()
+}
+
+/// The config folders T3 Code's settings give its own Claude or Codex accounts, like `~/.codex-work`. Codex's
+/// `shadowHomePath` is left out: it only links back to the shared home, so its logs would be read twice.
+pub(crate) struct Accounts {
+    driver: &'static str,
+    settings: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+impl Accounts {
+    pub fn new(driver: &'static str) -> Accounts {
+        Accounts::in_homes(driver, homes())
+    }
+
+    pub fn none() -> Accounts {
+        Accounts::in_homes("", Vec::new())
+    }
+
+    pub(crate) fn in_homes(driver: &'static str, homes: Vec<PathBuf>) -> Accounts {
+        Accounts { driver, settings: homes.into_iter().map(|h| (h.join("userdata").join("settings.json"), None)).collect() }
+    }
+
+    /// The folders in every settings file that changed since the last call.
+    pub fn changed(&mut self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for (path, read) in &mut self.settings {
+            let Ok(at) = fs::metadata(&*path).and_then(|m| m.modified()) else { continue };
+            if *read == Some(at) {
+                continue;
+            }
+            // Half written: read again at the next call.
+            let Some(v) = fs::read(&*path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+            *read = Some(at);
+            let accounts = v.get("providerInstances").and_then(Value::as_object).into_iter().flat_map(|m| m.values());
+            out.extend(
+                accounts
+                    .filter(|a| a.get("driver").and_then(Value::as_str) == Some(self.driver))
+                    .filter_map(|a| a.pointer("/config/homePath").and_then(Value::as_str))
+                    .filter_map(full_path),
+            );
+        }
+        out
+    }
+}
+
+/// `roots` and `folder` in each account's own config folder.
+pub fn with_accounts(mut roots: Vec<PathBuf>, driver: &'static str, folder: &str) -> Vec<PathBuf> {
+    for root in Accounts::new(driver).changed().into_iter().map(|h| h.join(folder)) {
+        if !roots.iter().any(|r| real(r) == real(&root)) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+fn full_path(p: &str) -> Option<PathBuf> {
+    let p = p.trim();
+    let path = match p.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => dirs::home_dir()?.join(rest.trim_start_matches(['/', '\\'])),
+        _ => PathBuf::from(p),
+    };
+    path.is_absolute().then_some(path)
 }
 
 /// One of the app's projects.
@@ -140,6 +204,8 @@ const FRESH_SECS: f64 = 15.0;
 struct Item {
     at: f64,
     typed: Option<bool>,
+    /// Another agent, a schedule or T3 Code itself sent it.
+    agent: bool,
     /// When the person sent it. One sent while the agent works waits in T3 Code's queue until `at`.
     sent: Option<f64>,
 }
@@ -173,6 +239,23 @@ impl T3Code {
             return false;
         }
         self.dbs.iter().any(|db| matches!(items(db, session), Ok(Some(_))))
+    }
+
+    /// Whether T3 Code's store shows that no person sent the prompt an agent got at `ts`. A prompt it has no message for was
+    /// typed somewhere else, and one that could be a person's or an agent's is taken as the person's.
+    pub fn sent_by_agent(&mut self, session: &str, after: Option<f64>, ts: f64) -> bool {
+        let wait = self.running();
+        let Some(items) = self.items(session, ts, wait) else { return false };
+        let sent: Vec<&Item> = items.iter().filter(|i| i.at <= ts && ts - i.at <= SENT_WITHIN && after.is_none_or(|a| i.at > a)).collect();
+        let sent = if after.is_none() { &sent[sent.len().saturating_sub(1)..] } else { &sent[..] };
+        !sent.is_empty() && sent.iter().all(|i| i.agent)
+    }
+
+    fn running(&self) -> bool {
+        self.dbs.iter().any(|db| {
+            let wal = db.with_extension("sqlite-wal");
+            [db, &wal].iter().any(|p| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < RUNNING)))
+        })
     }
 
     fn check(&mut self, session: &str, after: Option<f64>, ts: f64, wait: bool) -> Option<bool> {
@@ -224,17 +307,10 @@ impl FromApp {
         FromApp { t3: T3Code::new(dbs), used: HashMap::new() }
     }
 
-    fn running(&self) -> bool {
-        self.t3.dbs.iter().any(|db| {
-            let wal = db.with_extension("sqlite-wal");
-            [db, &wal].iter().any(|p| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < RUNNING)))
-        })
-    }
-
     /// `thread` is what T3 Code's store calls the session, when that isn't its id.
     pub fn note(&mut self, ts: f64, kind: &mut Kind, thread: Option<&str>) {
         let Kind::Prompt { session, via: via @ None, sent, .. } = kind else { return };
-        let wait = self.running();
+        let wait = self.t3.running();
         let Some(items) = self.t3.items(thread.unwrap_or(session), ts, wait) else { return };
         // Antigravity's times are whole seconds.
         let Some(item) = items.iter().rfind(|i| i.at <= ts + 1.0).filter(|i| ts - i.at <= SENT_WITHIN) else { return };
@@ -271,7 +347,8 @@ fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
             (Some(by), Some(source)) => Some(by == "user" && source == "web" && other.is_none()),
             _ => None,
         };
-        out.push(Item { at, typed, sent });
+        let agent = by.as_deref().is_some_and(|by| by != "user") || other.is_some();
+        out.push(Item { at, typed, agent, sent });
     }
     out.sort_by(|a, b| a.at.total_cmp(&b.at));
     Ok(known.then_some(out))
@@ -667,5 +744,55 @@ pub(crate) mod tests {
         assert_eq!(t3.typed_now("s1", None, secs(11)), Some(true));
         assert_eq!(t3.typed_now("old", None, secs(11)), None);
         assert!(t3.unknown.contains("old"));
+    }
+
+    #[test]
+    fn accounts_are_the_folders_t3_code_gives_a_driver() {
+        let home = scratch("accounts");
+        let settings = home.join("userdata/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let mut accounts = Accounts::in_homes("codex", vec![home.clone()]);
+        assert!(accounts.changed().is_empty(), "no settings yet");
+        fs::write(&settings, r#"{"providerInstances": {"codex": {"dri"#).unwrap();
+        assert!(accounts.changed().is_empty());
+        let work = home.join("codex-work");
+        let all = serde_json::json!({ "providerInstances": {
+            "codex": { "driver": "codex", "config": { "homePath": "" } },
+            "codex_work": { "driver": "codex", "config": { "homePath": work, "shadowHomePath": home.join("shadow") } },
+            "codex_home": { "driver": "codex", "config": { "homePath": "~/.codex-home" } },
+            "codex_odd": { "driver": "codex", "config": { "homePath": "relative/path" } },
+            "claude_work": { "driver": "claudeAgent", "config": { "homePath": home.join("claude-work") } },
+        } });
+        fs::write(&settings, all.to_string()).unwrap();
+        let mut got = accounts.changed();
+        got.sort();
+        let mut want = vec![work, dirs::home_dir().unwrap().join(".codex-home")];
+        want.sort();
+        assert_eq!(got, want, "read again once it's whole");
+        assert!(accounts.changed().is_empty(), "nothing new");
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_prompt_is_an_agents_only_when_the_store_shows_no_person_could_have_sent_it() {
+        let mut s = store("by-agent");
+        s.thread_for("p1", "opencode", "ses_1");
+        s.message("p1", 10, "user", "web", "");
+        s.message("p1", 100, "agent", "mcp", "");
+        s.message("p1", 200, "user", "mobile", "");
+        s.message("p1", 300, "user", "web", "");
+        s.message("p1", 310, "agent", "mcp", "");
+        s.message("p1", 400, "user", "web", r#","scheduledTaskId":"t1""#);
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        let mut agent = |session: &str, after: Option<u32>, at: u32| t3.sent_by_agent(session, after.map(secs), secs(at));
+        assert!(!agent("ses_1", None, 11));
+        assert!(agent("ses_1", Some(11), 101));
+        assert!(agent("ses_1", None, 101), "the first one read");
+        assert!(!agent("ses_1", Some(101), 150), "typed in a terminal after it");
+        assert!(!agent("ses_1", Some(101), 201), "from a phone");
+        assert!(!agent("ses_1", Some(201), 320), "a person's and an agent's both waited");
+        assert!(agent("ses_1", Some(320), 401), "scheduled");
+        assert!(!agent("ses_1", Some(320), 401 + 3600));
+        assert!(!agent("ses_2", None, 101), "not one of T3 Code's");
     }
 }

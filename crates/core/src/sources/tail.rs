@@ -45,6 +45,8 @@ pub struct Tail {
     list: Box<dyn Fn(&Path, &mut Vec<PathBuf>) + Send>,
     // Whether a path under a root is one `list` would give.
     wants: Wants,
+    // Roots added by `join`.
+    joined: Vec<PathBuf>,
     offsets: HashMap<PathBuf, u64>,
     // When every root was last listed. A file not known by then and older than that was already there.
     since: Option<f64>,
@@ -161,6 +163,11 @@ impl Watch {
     }
 }
 
+// Where `p` really is. One that isn't there yet goes by its folder.
+pub(crate) fn real(p: &Path) -> PathBuf {
+    p.canonicalize().ok().or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))).unwrap_or_else(|| p.to_path_buf())
+}
+
 fn mtime(p: &Path) -> f64 {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
@@ -201,6 +208,7 @@ impl Tail {
             roots,
             list: Box::new(list),
             wants: Box::new(wants),
+            joined: Vec::new(),
             offsets: HashMap::new(),
             since: None,
             polled: None,
@@ -216,6 +224,36 @@ impl Tail {
     pub(crate) fn unwatched(mut self) -> Tail {
         self.watching = false;
         self
+    }
+
+    /// Adds a root found after the start and says whether it's new. What it holds by now is history, so it's skipped.
+    pub fn join(&mut self, root: PathBuf) -> bool {
+        if !self.add(root.clone()) {
+            return false;
+        }
+        let mut files = Vec::new();
+        (self.list)(&root, &mut files);
+        for f in files {
+            if let Ok(m) = std::fs::metadata(&f) {
+                self.offsets.entry(f).or_insert(m.len());
+            }
+        }
+        true
+    }
+
+    /// The roots `join` added, in this run or one before it.
+    pub fn joined(&self) -> &[PathBuf] {
+        &self.joined
+    }
+
+    fn add(&mut self, root: PathBuf) -> bool {
+        if self.roots.iter().any(|r| real(r) == real(&root)) {
+            return false;
+        }
+        self.watching &= !on_share(std::slice::from_ref(&root));
+        self.joined.push(root.clone());
+        self.roots.push(root);
+        true
     }
 
     pub fn walked(&self) -> bool {
@@ -363,7 +401,7 @@ impl Tail {
     pub fn state(&self) -> Value {
         let files: Map<String, Value> =
             self.offsets.iter().map(|(p, o)| (p.to_string_lossy().into_owned(), json!(o))).collect();
-        json!({ "since": self.since, "files": files })
+        json!({ "since": self.since, "files": files, "joined": self.joined.iter().map(|r| r.to_string_lossy()).collect::<Vec<_>>() })
     }
 
     /// Files changed after `t` are read from their start on the first poll, the rest are skipped.
@@ -372,6 +410,9 @@ impl Tail {
     }
 
     pub fn restore(&mut self, state: &Value) {
+        for root in state.get("joined").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            self.add(PathBuf::from(root));
+        }
         if let Some(files) = state.get("files").and_then(Value::as_object) {
             for (p, o) in files {
                 if let Some(o) = o.as_u64() {
@@ -577,5 +618,45 @@ mod tests {
         assert!(!tail.walked());
         assert_eq!(got, ["{\"new\":1}"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_root_joined_later_skips_what_it_holds_and_is_kept_over_a_restart() {
+        let (first, second) = (fresh("join-a"), fresh("join-b"));
+        std::fs::write(second.join("old.jsonl"), "{\"old\":1}\n").unwrap();
+        let new = || Tail::new(vec![first.clone()], "jsonl", |_| false);
+        let read = |tail: &mut Tail| {
+            let mut got = Vec::new();
+            tail.poll(|_, l| got.push(l.to_string()));
+            got
+        };
+        let mut tail = new();
+        assert!(read(&mut tail).is_empty());
+        assert!(tail.join(second.clone()));
+        assert!(!tail.join(second.clone()));
+        assert!(!tail.join(first.join("../").join(first.file_name().unwrap())), "the first root under another name");
+        assert!(read(&mut tail).is_empty(), "history");
+        append(&second.join("old.jsonl"), "{\"a\":1}\n");
+        std::fs::write(second.join("new.jsonl"), "{\"b\":1}\n").unwrap();
+        let mut got = read(&mut tail);
+        got.sort();
+        assert_eq!(got, ["{\"a\":1}", "{\"b\":1}"]);
+
+        let state = tail.state();
+        append(&second.join("old.jsonl"), "{\"c\":1}\n");
+        let mut again = new();
+        again.restore(&state);
+        assert_eq!(again.joined(), [second.clone()]);
+        assert!(!again.join(second.clone()), "still known");
+        assert_eq!(read(&mut again), ["{\"c\":1}"], "written while kairosd was off");
+
+        let later = first.with_extension("later");
+        assert!(again.join(later.clone()), "not there yet");
+        std::fs::create_dir_all(&later).unwrap();
+        std::fs::write(later.join("s.jsonl"), "{\"d\":1}\n").unwrap();
+        assert_eq!(read(&mut again), ["{\"d\":1}"]);
+        for d in [first, second, later] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 }

@@ -194,6 +194,10 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
             if d.get("agentMode").and_then(Value::as_str) == Some("shell") {
                 return;
             }
+            // Loaded skills and scheduled prompts name their source. A person's have none, or `command-<id>`.
+            if d.get("source").and_then(Value::as_str).is_some_and(|s| !s.starts_with("command-")) {
+                return;
+            }
             let (words, pasted) = prompt_stats(text);
             if words == 0 {
                 return;
@@ -550,5 +554,14 @@ mod tests {
             feed(&mut s, &serde_json::from_str(&l).unwrap(), &mut out);
         }
         assert_eq!(work(&out), ["cli-1 commit abc1234 in /w/p"]);
+    }
+
+    #[test]
+    fn a_loaded_skill_or_a_scheduled_prompt_is_not_one_and_leaves_the_turn_open() {
+        let from = |source: &str| USER.replace(r#""agentMode""#, &format!(r#""source":"{source}","agentMode""#));
+        for source in ["skill-pdf", "schedule-3", "system"] {
+            assert_eq!(names(&run(&[START, USER, ASK, TOOL, DONE_TOOL, &from(source), FINAL])), ["prompt", "agent_start", "reply_done"], "{source}");
+        }
+        assert_eq!(names(&run(&[START, &from("command-review")])), ["prompt"]);
     }
 }

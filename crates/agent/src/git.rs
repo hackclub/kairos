@@ -319,6 +319,8 @@ impl Git {
         let mut cmd = Command::new(&self.program);
         scrub(&mut cmd, std::env::vars_os().map(|(k, _)| k));
         cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
+        // A partial clone fetches what it's missing, with the ssh command its own config names.
+        cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "");
         // fsmonitor is a repo-config command git would run on our behalf.
         cmd.args(["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false"]);
         if let Some(root) = root {
@@ -476,7 +478,20 @@ impl Git {
             .finish())
     }
 
+    // `git diff` runs a clean filter over changed files. One from the person's own config (Git LFS) is theirs, one in the
+    // repo's config came with the folder.
+    fn repo_filters(&self, root: &Path) -> bool {
+        let set = |scope: &[&str]| {
+            let args = [&["config", "--includes"], scope, &["--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$"]].concat();
+            self.run(Some(root), &args, Buf::default()).is_ok_and(|b| !b.data.is_empty())
+        };
+        set(&[]) && (set(&["--local"]) || set(&["--worktree"]))
+    }
+
     fn uncommitted(&self, root: &Path) -> Result<Stat, Fail> {
+        if self.repo_filters(root) {
+            return Err(Fail::Exit);
+        }
         let mut tally = self.numstat(
             root,
             &[
@@ -1629,6 +1644,31 @@ mod tests {
             stat.changes,
             [change("a.txt", 1, 0), change("bin.dat", 0, 0), change("dir/inner.txt", 2, 0), change("empty.txt", 0, 0), change("full.txt", 1, 0), change("new.txt", 3, 0)]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_in_the_repos_own_config_never_runs() {
+        let f = fixture("filter");
+        let root = repo(&f.dir, "r");
+        fs::write(root.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        commit(&root, "a.txt", "1\n");
+        let ran = f.dir.join("ran");
+        let filter = format!("touch '{}'; cat", ran.display());
+        fs::write(root.join("a.txt"), "1\n2\n").unwrap();
+        for scope in ["--local", "--worktree"] {
+            git(&root, &["config", "extensions.worktreeConfig", "true"]);
+            git(&root, &["config", scope, "filter.x.clean", &filter]);
+            assert!(Git::default().uncommitted(&root).is_err(), "{scope}");
+            assert!(!ran.exists(), "{scope}");
+            git(&root, &["config", scope, "--unset", "filter.x.clean"]);
+        }
+        fs::write(f.dir.join("more"), format!("[filter \"x\"]\n\tclean = \"{filter}\"\n")).unwrap();
+        git(&root, &["config", "include.path", f.dir.join("more").to_str().unwrap()]);
+        assert!(Git::default().uncommitted(&root).is_err());
+        assert!(!ran.exists());
+        git(&root, &["config", "--unset", "include.path"]);
+        assert!(Git::default().uncommitted(&root).is_ok());
     }
 
     #[test]

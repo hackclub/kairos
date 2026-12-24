@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use super::claude_history::History;
-use super::t3code::{woke_thread, T3Code};
+use super::t3code::{woke_thread, Accounts, T3Code};
 use super::wsl::windows_path;
 use super::{string_words, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind, Permissions};
@@ -255,6 +255,7 @@ pub struct Claude {
     // A log's lines from an sdk prompt on, until history.jsonl shows whether a person typed it.
     held: HashMap<PathBuf, VecDeque<Value>>,
     history: History,
+    accounts: Accounts,
     t3: T3Code,
     seen: Seen,
     here: Option<Here>,
@@ -264,7 +265,7 @@ pub struct Claude {
 
 impl Claude {
     pub fn new(roots: Vec<PathBuf>) -> Claude {
-        Claude::with_t3(roots, T3Code::new(super::t3code::default_dbs()))
+        Claude { accounts: Accounts::new("claudeAgent"), ..Claude::with_t3(roots, T3Code::new(super::t3code::default_dbs())) }
     }
 
     /// Claude Code inside the WSL distro at `distro`: T3 Code on Windows starts its sessions on Windows.
@@ -287,6 +288,7 @@ impl Claude {
             tail: Tail::new(roots, "jsonl", skip),
             turns: HashMap::new(),
             held: HashMap::new(),
+            accounts: Accounts::none(),
             t3,
             seen: Seen::default(),
             here: None,
@@ -296,6 +298,11 @@ impl Claude {
 
     fn poll_at(&mut self, now: f64) -> Vec<Found> {
         let mut out = Vec::new();
+        for home in self.accounts.changed() {
+            if self.tail.join(home.join("projects")) {
+                self.history.join(&home);
+            }
+        }
         let (turns, held, t3, seen, here) = (&mut self.turns, &mut self.held, &mut self.t3, &mut self.seen, &self.here);
         self.tail.poll(|path, line| {
             let Ok(e) = serde_json::from_str::<Value>(line) else { return };
@@ -773,6 +780,9 @@ impl Source for Claude {
 
     fn restore(&mut self, state: &Value) {
         self.tail.restore(state);
+        for config in self.tail.joined().iter().filter_map(|r| r.parent()) {
+            self.history.join(config);
+        }
         for id in state.get("seen").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             self.seen.add(id);
         }
@@ -1944,5 +1954,33 @@ mod tests {
             feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
         }
         assert!(out.is_empty(), "a prompt the store doesn't show typed is no wake-up and ends them: {:?}", at(&out));
+    }
+
+    #[test]
+    fn a_second_account_added_in_t3_code_is_read_from_then_on() {
+        let home = std::env::temp_dir().join(format!("kairos-claude-account-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (usual, t3) = (home.join("usual/projects"), home.join("t3"));
+        let logs = home.join("work/projects/-w-p");
+        for d in [&usual, &t3.join("userdata"), &logs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let write = |name: &str| std::fs::write(logs.join(name), [P, TOOL].join("\n") + "\n").unwrap();
+        write("old.jsonl");
+        let new = || Claude { accounts: Accounts::in_homes("claudeAgent", vec![t3.clone()]), ..Claude::with_t3(vec![usual.clone()], T3Code::new(Vec::new())) };
+        let prompts = |src: &mut Claude| src.poll().iter().filter(|f| matches!(f.kind, Kind::Prompt { .. })).count();
+        let mut src = new();
+        assert_eq!(prompts(&mut src), 0);
+        let settings = json!({ "providerInstances": { "work": { "driver": "claudeAgent", "config": { "homePath": home.join("work") } } } });
+        std::fs::write(t3.join("userdata/settings.json"), settings.to_string()).unwrap();
+        assert_eq!(prompts(&mut src), 0, "what it already held is history");
+        write("one.jsonl");
+        assert_eq!(prompts(&mut src), 1);
+        let state = src.state();
+        write("two.jsonl");
+        let mut again = new();
+        again.restore(&state);
+        assert_eq!(prompts(&mut again), 1, "written while kairosd was off");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
