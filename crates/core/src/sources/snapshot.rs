@@ -10,7 +10,7 @@ use crate::secret::digest_hash;
 use crate::shape::Shape;
 
 // Turns older than this are never emitted, so per-session progress can be forgotten after it.
-const KEEP: f64 = 14.0 * 86400.0;
+pub(crate) const KEEP: f64 = 14.0 * 86400.0;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Turn {

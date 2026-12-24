@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::snapshot::{now, Snapshots, Turn};
+use super::snapshot::{now, Snapshots, Turn, KEEP};
 use super::{words, Found, Source};
 use crate::secret::digest;
 use crate::{prompt_shape, prompt_stats};
@@ -81,6 +81,12 @@ fn spawns(msgs: &[Value]) -> Vec<f64> {
         .filter(|m| tool_json(m).is_some_and(|t| s(&t, "tool") == "newTask"))
         .filter_map(|m| m.get("ts").and_then(Value::as_f64).map(|t| t / 1000.0))
         .collect()
+}
+
+// Newer versions keep a task's parent in a file next to its messages, written just after them.
+fn has_parent(messages: &Path) -> bool {
+    let item = fs::read_to_string(messages.with_file_name("history_item.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    item.is_some_and(|i| !s(&i, "parentTaskId").is_empty())
 }
 
 fn turns(msgs: &[Value], cwd: Option<&Path>) -> Vec<Turn> {
@@ -194,26 +200,32 @@ impl Source for Cline {
             let cwd = cwd_of(&msgs);
             let ts = turns(&msgs, cwd.as_deref());
             let first = msgs.first().and_then(|m| m.get("ts")).and_then(Value::as_f64).map(|t| t / 1000.0);
-            tasks.push((id, cwd, ts, first));
+            tasks.push((id, cwd, ts, first, has_parent(&path)));
         }
         let mut out = Vec::new();
-        for (id, cwd, ts, first) in tasks {
-            if first.is_some_and(|f| self.spawned.iter().any(|&s| f >= s && f - s <= SPAWN_WINDOW)) {
-                continue;
+        for (id, cwd, mut ts, first, child) in tasks {
+            // An agent wrote a subtask's first message. A person can answer in it later.
+            if child || first.is_some_and(|f| self.spawned.iter().any(|&s| f >= s && f - s <= SPAWN_WINDOW)) {
+                ts.retain(|t| Some(t.ts) != first);
             }
             self.snaps.emit(&id, cwd.as_deref(), &ts, &mut out);
         }
-        self.spawned.retain(|&s| started - s < 3600.0);
+        self.spawned.sort_by(f64::total_cmp);
+        self.spawned.dedup();
+        self.spawned.retain(|&s| started - s < KEEP);
         self.snaps.finish(started);
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
     }
 
     fn state(&self) -> Value {
-        self.snaps.state()
+        let mut state = self.snaps.state();
+        state["spawned"] = json!(self.spawned);
+        state
     }
 
     fn restore(&mut self, state: &Value) {
+        self.spawned.extend(state.get("spawned").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64));
         self.snaps.restore(state);
     }
 }
@@ -222,7 +234,6 @@ impl Source for Cline {
 mod tests {
     use super::*;
     use crate::event::Kind;
-    use serde_json::json;
 
     fn names(out: &[Found]) -> Vec<&'static str> {
         out.iter().map(|f| f.kind.name()).collect()
@@ -316,6 +327,47 @@ mod tests {
         assert_eq!(names(&out), ["reply_done"]);
         assert!(matches!(&out[0].kind, Kind::ReplyDone { tools: 3, files_changed: 1, .. }));
         assert!(again.poll().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_subtask_never_counts_as_typed_but_an_answer_in_it_does() {
+        let dir = std::env::temp_dir().join(format!("kairos-cline-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tasks = dir.join("kilocode.kilo-code/tasks");
+        let new = || Cline::new("kilo_code", "kilo", &["kilocode.kilo-code"], vec![dir.clone()]);
+        let write = |id: &str, msgs: &[Value]| {
+            fs::create_dir_all(tasks.join(id)).unwrap();
+            fs::write(tasks.join(id).join("ui_messages.json"), Value::Array(msgs.to_vec()).to_string()).unwrap();
+        };
+        let t0 = (now() - 7200.0).floor();
+        let mut src = new();
+        src.restore(&json!({ "since": t0 - 10.0, "sessions": {} }));
+        write("t1", &[msg(t0, "say", "text", "please fix the failing parser test now"), msg(t0 + 7.0, "ask", "tool", &json!({ "tool": "newTask" }).to_string())]);
+        let mut sub = vec![msg(t0 + 8.0, "say", "text", "look into the parser module please"), req(t0 + 9.0)];
+        write("t2", &sub);
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+
+        // Two hours in, in another kairosd.
+        let mut again = new();
+        again.restore(&src.state());
+        sub.push(msg(t0 + 7100.0, "ask", "followup", "Which file?"));
+        write("t2", &sub);
+        assert!(again.poll().is_empty());
+        sub.push(msg(t0 + 7150.0, "say", "user_feedback", "the parser one in src"));
+        write("t2", &sub);
+        let out = again.poll();
+        assert_eq!(names(&out), ["prompt"]);
+        assert_eq!(out[0].ts, t0 + 7150.0);
+
+        // Its parent was never read, but its own history says it has one.
+        let mut late = new();
+        late.restore(&json!({ "since": t0 - 10.0, "sessions": {} }));
+        fs::remove_dir_all(tasks.join("t1")).unwrap();
+        fs::write(tasks.join("t2/history_item.json"), r#"{"id":"t2","parentTaskId":"t1"}"#).unwrap();
+        let out = late.poll();
+        assert_eq!(names(&out), ["prompt"]);
+        assert_eq!(out[0].ts, t0 + 7150.0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
