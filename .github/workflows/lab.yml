@@ -1,7 +1,7 @@
 name: lab
 on:
   push:
-    branches: [lab-next65]
+    branches: [lab-next66]
   # Main starts this every night, since schedules only run from the default branch.
   workflow_call:
     secrets:
@@ -15,7 +15,7 @@ env:
   KAIROS: ""
   # A branch or a ci run, to try its kairosd before it becomes a release. For a branch it's the newest ci run, which can
   # still be building: the lab waits for it.
-  CANDIDATE: "51629047111"
+  CANDIDATE: "51649179143"
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all. intel is an Intel Mac, only for ci/ssh.txt: a Linux VM can't run on the others.
   ONLY: ''
@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: lab-next65
+          ref: lab-next66
       - id: plan
         run: |
           if [ -n "$CANDIDATE" ]; then
@@ -89,7 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: lab-next65
+          ref: lab-next66
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The checks use the credit rule main serves today, not the one the lock file last saw. A candidate's own, which
