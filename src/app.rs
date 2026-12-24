@@ -1882,6 +1882,7 @@ fn stop_app_tree(exe: &Path, app_id: &str, child_pid: u32, cli: &Path, tools: &P
         let _ = Command::new("pkill").arg("-f").arg(folder).status();
         // The agent's server the app started from the harness's own folder, or agy from the run's home.
         let _ = Command::new("pkill").arg("-f").arg(bin_dir).status();
+        let _ = Command::new("pkill").arg("-f").arg(home.join(".codex")).status();
         let _ = Command::new("pkill").arg("-f").arg(home.join(".gemini").join("bin")).status();
         // The Claude Code Claude desktop downloaded for itself.
         let _ = Command::new("pkill").arg("-f").arg("Claude-3p/claude-code").status();
@@ -1926,6 +1927,15 @@ fn drive_t3_resume(
     turns.person.busy(false);
     stop_app_tree(exe, app_id, child_pid, cli, tools, bin_dir, &p.home);
     sleep(Duration::from_secs(3));
+    #[cfg(unix)]
+    if let Ok(o) = Command::new("pgrep").args(["-lf"]).arg(p.home.join(".codex")).output() {
+        let left = String::from_utf8_lossy(&o.stdout);
+        if !left.trim().is_empty() {
+            println!("lab: t3-resume codex still running after stop: {}", left.trim());
+            let _ = Command::new("pkill").args(["-9", "-f"]).arg(p.home.join(".codex")).status();
+            sleep(Duration::from_secs(1));
+        }
+    }
 
     let mut resume_env = env.to_vec();
     resume_env.push(("CODEX_HOME".to_string(), codex_home.to_string_lossy().into_owned()));
