@@ -163,10 +163,13 @@ if [ -n "$WT" ]; then
   done
   if [ -n "$W" ]; then
     R=$(printf '%s\n' "$T" | awk -F'\t' -v w=" $W " '
-      { p[$1] = $2 }
+      { p[$1] = $2; tty[$1] = $3 }
       END {
         n = split(w, a, " ")
-        for (i = 1; i <= n; i++) if (index(w, " " p[a[i]] " ") == 0) o = o (o ? " " : "") a[i]
+        for (i = 1; i <= n; i++) if (tty[a[i]] + 0 > 0) keep = keep " " a[i] " "
+        if (keep == "") exit
+        n = split(keep, a, " ")
+        for (i = 1; i <= n; i++) if (index(keep, " " p[a[i]] " ") == 0 && !seen[a[i]]++) o = o (o ? " " : "") a[i]
         print o
       }
     ')
@@ -178,9 +181,10 @@ if [ -z "$R" ]; then
     END {
       for (i in p) {
         if (index(ex, " " i " ")) continue
+        if (tty[i] + 0 <= 0) continue
         if (has_relay) {
           if (c[p[i]] ~ /^Relay\(/) print i ":" p[i]
-        } else if (c[p[i]] == "init" && tty[i] + 0 > 0 && c[i] != "login" && c[i] != "agetty") {
+        } else if (c[p[i]] == "init" && c[i] != "login" && c[i] != "agetty") {
           print i ":" p[i]
         }
       }

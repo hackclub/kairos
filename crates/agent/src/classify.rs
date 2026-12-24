@@ -507,6 +507,9 @@ fn is_agent_cli<P: Procs>(p: &P, pid: u32) -> bool {
     if (name == "opencode" || comm == "opencode") && p.cmdline(pid).iter().skip(1).take(3).any(|a| a == "--service") {
         return false;
     }
+    if (name == "codex" || comm == "codex") && p.cmdline(pid).iter().skip(1).take(3).any(|a| a == "app-server") {
+        return false;
+    }
     // A JSON viewer is called fx too; Vercel's fx has a folder of its own.
     if name == "fx" || comm == "fx" {
         return kairos_core::sources::fx::home().is_some_and(|h| h.is_dir());
@@ -1588,6 +1591,16 @@ mod tests {
         // Plain shell in the same project is Terminal in that project, not win_proj.
         let c = classify_with(&wt("tab-3").wsl("tab-3", plain_shell), 10, "", "Ubuntu-24.04");
         assert_eq!((c.class, c.project.map(|p| p.root)), (Class::Terminal, Some(linux_proj.clone())));
+
+        // A detached codex app-server daemon left behind is not an interactive agent CLI.
+        let daemon = wsl::Shown::parse_with(
+            "402\t401\tbash\t/usr/bin/bash\t/home/ada/app\t-bash\n\
+             776\t401\tcodex\t/home/ada/.codex/bin/codex\t/home/ada\tcodex\x1fapp-server\x1f--managed-daemon\n",
+            map,
+        )
+        .unwrap();
+        let c = classify_with(&wt("tab-d").wsl("tab-d", daemon), 10, "", "Ubuntu-24.04");
+        assert_ne!(c.class, Class::AgentTerminal);
 
         // When two WSL tabs are in the same window and can't be told apart, say nothing rather than guess.
         let two_tabs = Fake::new(&[
