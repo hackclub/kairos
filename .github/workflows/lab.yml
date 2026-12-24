@@ -15,7 +15,7 @@ env:
   KAIROS: ""
   # A branch or a ci run, to try its kairosd before it becomes a release. For a branch it's the newest ci run, which can
   # still be building: the lab waits for it.
-  CANDIDATE: "51549066155"
+  CANDIDATE: ""
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all. intel is an Intel Mac, only for ci/ssh.txt: a Linux VM can't run on the others.
   ONLY: ' image$'
