@@ -271,6 +271,21 @@ impl T3Code {
         !sent.is_empty() && sent.iter().all(|i| i.agent)
     }
 
+    /// Whether no message T3 Code has is called `id`. `None` when its store can't say.
+    pub fn lacks(&self, id: &str) -> Option<bool> {
+        let known = |db: &PathBuf| -> rusqlite::Result<bool> {
+            let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            conn.busy_timeout(Duration::from_millis(250))?;
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id = ?1)", [id], |r| r.get(0))
+        };
+        for db in self.dbs.iter().filter(|db| db.exists()) {
+            if known(db).ok()? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     fn running(&self) -> bool {
         self.dbs.iter().any(|db| {
             let wal = db.with_extension("sqlite-wal");

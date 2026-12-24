@@ -182,7 +182,7 @@ impl Turn {
         });
     }
 
-    fn t3_typed(&mut self, text: &str, ts: f64, t3: &mut T3Code) -> Option<bool> {
+    fn t3_typed(&mut self, text: &str, id: Option<&str>, ts: f64, t3: &mut T3Code) -> Option<bool> {
         if self.session.is_empty() {
             return None;
         }
@@ -198,6 +198,9 @@ impl Turn {
         } else {
             t3.typed_now(&self.session, self.t3_prompt, ts)
         };
+        // `codex resume` in a terminal: the TUI names each prompt with a plain UUID. T3 Code gives Codex no name or its
+        // own message's, and the ones it makes up itself (`message:...`) are no plain UUID.
+        let res = if res == Some(false) && id.is_some_and(|id| plain_uuid(id) && t3.lacks(id) == Some(true)) { Some(true) } else { res };
         if self.t3 || res.is_some() {
             self.t3 = true;
             self.t3_prompt = Some(ts);
@@ -205,12 +208,12 @@ impl Turn {
         res
     }
 
-    fn prompt(&mut self, ts: f64, text: &str, image: bool, t3: &mut T3Code, out: &mut Vec<Found>) {
+    fn prompt(&mut self, ts: f64, text: &str, image: bool, id: Option<&str>, t3: &mut T3Code, out: &mut Vec<Found>) {
         let text = text.split_once(IDE_REQUEST).map_or(text, |(_, r)| r).trim();
         if INJECTED.iter().any(|p| text.starts_with(p)) || (text.is_empty() && !image) {
             return;
         }
-        if self.t3_typed(text, ts, t3) == Some(false) {
+        if self.t3_typed(text, id, ts, t3) == Some(false) {
             if !(self.task && self.prompted && self.open) {
                 let last = self.last_ts;
                 self.close(last.min(ts), out);
@@ -252,6 +255,10 @@ impl Turn {
         let file = self.cwd.clone().unwrap_or_default().join(path);
         self.files.insert(file.clone()).then_some(file)
     }
+}
+
+fn plain_uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
 fn patch_paths(v: &Value, found: &mut Vec<String>) {
@@ -468,7 +475,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
             (t.task, t.prompted) = (false, false);
         }
         ("event_msg", "user_message") if !t.items => {
-            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, t3, out);
+            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, p.get("client_id").and_then(Value::as_str), t3, out);
         }
         ("event_msg", "item_completed") => {
             let Some(item) = p.get("item") else { return };
@@ -483,7 +490,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
                         .filter_map(|c| c.get("text").and_then(Value::as_str))
                         .collect();
                     let image = content.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("image"));
-                    t.prompt(ts, &text.join("\n"), image, t3, out);
+                    t.prompt(ts, &text.join("\n"), image, item.get("client_id").and_then(Value::as_str), t3, out);
                 }
                 Some("FileChange") if t.open => {
                     t.last_ts = ts;
@@ -1455,6 +1462,37 @@ mod tests {
         s.message("p1", 10, "agent", "mcp", "");
         let resumed = vec![cli_meta, at(START, 10), at(CTX, 10), at(USER, 11), at(TOOL, 12), at(DONE, 15)];
         assert!(feed_all(&resumed, &mut T3Code::new(vec![s.path.clone()])).is_empty());
+    }
+
+    #[test]
+    fn a_t3_code_thread_resumed_in_a_terminal_keeps_counting() {
+        let at = |l: &str, s: u32| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            l.replacen(v["timestamp"].as_str().unwrap(), &format!("2026-11-07T05:{:02}:{:02}Z", s / 60, s % 60), 1)
+        };
+        let named = |s: u32, id: &str| at(&USER.replace(r#""type":"UserMessage""#, &format!(r#""type":"UserMessage","client_id":"{id}""#)), s);
+        let mut s = super::super::t3code::tests::store("codex-terminal");
+        s.thread_for("p1", "codex", "s1");
+        s.message("p1", 10, "user", "web", "");
+        let meta = at(&META.replace(r#""source":"cli","thread_source":"user""#, r#""originator":"T3 Code","source":"vscode""#), 1);
+        let lines = [
+            meta,
+            at(USER, 11),
+            // Typed after `codex resume`.
+            named(100, "98e2f6ec-2d37-476a-bfb2-7244aeb9e202"),
+            named(200, "c2a1c5e1-e3dd-4957-ade4-de16307826d1"),
+            // Sent by T3 Code with no message in its store.
+            at(USER, 300),
+            named(400, "message:restart-continuation:r1"),
+        ];
+        let (mut t, mut out) = (Turn::default(), Vec::new());
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        for l in &lines {
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut t3, &mut out);
+        }
+        let prompts: Vec<f64> = out.iter().filter(|f| f.kind.name() == "prompt").map(|f| f.ts - out[0].ts).collect();
+        assert_eq!(prompts, [0.0, 89.0, 189.0]);
+        assert_eq!((t3.lacks("m1"), t3.lacks("m2")), (Some(false), Some(true)));
     }
 
     #[test]
