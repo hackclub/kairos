@@ -291,9 +291,9 @@ class SlowWsl {
     $kairosd = Start-Process -FilePath (Join-Path $hangDir 'kairosd.exe') -PassThru
     Start-Sleep -Seconds 2
 
-    # Switch to Tab 1 (✳ Claude Code) so ActiveTabs narrows to 1 tab and triggers the slow probe.
+    # Switch to Tab 1 (✳ Claude Code), wait >1s poll, then type so ActiveTabs narrows to 1 tab and triggers the slow probe.
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '1')
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 1500
     [WinUi]::SendText(" ")
 
     # Wait until slow wsl.exe is invoked with '-e' (probe is actively hanging!)
