@@ -1,5 +1,7 @@
-codex-app latest
-codex-app latest
-codex-app latest
-codex-app latest
-codex-app latest
+vscode latest
+vscode latest
+vscode latest
+vscode latest
+claude-code latest vscode
+opencode 2.x vscode
+copilot-cli latest vscode
