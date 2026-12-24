@@ -1,1 +1,3 @@
-opencode-desktop latest
+codex-app latest
+codex-app latest
+codex-app latest
