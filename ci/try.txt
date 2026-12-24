@@ -1,3 +1,0 @@
-opencode 1.x two
-codex-app latest
-opencode 1.x
