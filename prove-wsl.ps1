@@ -272,8 +272,9 @@ using System.IO;
 using System.Threading;
 class SlowWsl {
     static void Main(string[] args) {
-        File.AppendAllText(@"$hangLog", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + " " + string.Join(" ", args) + Environment.NewLine);
-        Thread.Sleep(10000);
+        string line = string.Join(" ", args);
+        File.AppendAllText(@"$hangLog", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + " " + line + Environment.NewLine);
+        if (line.Contains("-e")) Thread.Sleep(10000);
     }
 }
 "@
@@ -283,16 +284,19 @@ class SlowWsl {
     & $csc /nologo "/out:$outExe" $csPath
     if ($LASTEXITCODE -ne 0) { throw "csc failed to compile slow wsl.exe" }
 
-    # Pre-launch Notepad so switching to it is an instant SetForegroundWindow call.
+    # Capture WT HWND while it is in front, then pre-launch Notepad and bring WT back to the front.
+    $wtHwnd = [WinUi]::GetForegroundWindow()
     $np2 = Start-Process notepad.exe -PassThru
     Start-Sleep -Seconds 2
+    [WinUi]::SetForegroundWindow($wtHwnd) | Out-Null
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '0')
     Start-Sleep -Seconds 1
     $env:KAIROS_DIR = $hangData
     $kairosd = Start-Process -FilePath (Join-Path $hangDir 'kairosd.exe') -PassThru
     Start-Sleep -Seconds 2
 
-    # Switch to Tab 1 (✳ Claude Code) after kairosd starts so ActiveTabs narrows to 1 tab and triggers the slow probe.
+    # Switch to Tab 1 (✳ Claude Code) in the foreground WT window so ActiveTabs narrows to 1 tab and triggers the slow probe.
+    [WinUi]::SetForegroundWindow($wtHwnd) | Out-Null
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '1')
 
     # Wait until slow wsl.exe is invoked with '-e' (probe is actively hanging!)
