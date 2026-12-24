@@ -69,7 +69,8 @@ impl Log {
             self.newest = Some(day);
             if rolled {
                 if let Some(mut f) = self.last_focus.clone() {
-                    f.ts = e.ts;
+                    // An event can be about a time before that window was in front.
+                    f.ts = f.ts.max(e.ts);
                     self.write(f)?;
                 }
             }
@@ -155,6 +156,20 @@ mod tests {
         log.append(present(3.0)).unwrap();
         assert_eq!(sent(&dir).len(), 3);
         assert_eq!(a.prev, GENESIS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_day_that_begins_with_an_earlier_event_keeps_the_window_where_it_was() {
+        let dir = tmp("late-day");
+        let mut log = Log::open(&dir).unwrap();
+        let focus = Kind::Focus { class: kairos_core::event::Class::Terminal, app: None, testing: None };
+        log.append(Event::new(500.0, None, focus)).unwrap();
+        log.open.as_mut().unwrap().0 = "2020-01-01".into();
+        log.append(present(100.0)).unwrap();
+        let events: Vec<Event> = sent(&dir).iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let focus: Vec<f64> = events.iter().filter(|e| matches!(e.kind, Kind::Focus { .. })).map(|e| e.ts).collect();
+        assert_eq!(focus, [500.0, 500.0]);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -16,6 +16,8 @@ use crate::{now, Msg};
 
 const PRESENT_EVERY: Duration = Duration::from_secs(60);
 const STATUS_EVERY: Duration = Duration::from_secs(10);
+// A prompt or reply reported this long after it happened was found late, like one from a phone to Amp's cloud.
+const LATE_SECS: f64 = 60.0;
 
 pub struct Recorder {
     log: Log,
@@ -30,6 +32,8 @@ pub struct Recorder {
     keys: Seen,
     injected: Seen,
     paused_until: Option<f64>,
+    /// The pauses that can still cover something found late.
+    pauses: Vec<(f64, f64)>,
     // The newest focus seen while paused, written when tracking resumes so credit starts from the
     // window that is actually in front.
     held_focus: Option<Event>,
@@ -111,10 +115,10 @@ fn midnight(date: NaiveDate) -> f64 {
 
 /// A pause that was still on when kairosd last stopped holds across a restart: the server leaves out everything
 /// until it ends, so recording again would only send what the person asked not to. Today's events come from the same read.
-fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Today) {
+fn load_startup(dir: &Path, date: NaiveDate) -> (Vec<(f64, f64)>, Today) {
     let files = log_files(dir);
     let today_path = paths::log_path(&date.to_string());
-    let mut until = None;
+    let mut pauses: Vec<(f64, f64)> = Vec::new();
     let mut today_events = Vec::new();
     let mut loaded_today = false;
     for path in &files[files.len().saturating_sub(2)..] {
@@ -122,8 +126,8 @@ fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Today) {
         loaded_today |= is_today;
         let _ = load_events_with(path, |e| {
             match e.kind {
-                Kind::Pause { until: u } => until = Some(u),
-                Kind::Resume {} => until = None,
+                Kind::Pause { until } => add_pause(&mut pauses, e.ts, until),
+                Kind::Resume {} => end_pause(&mut pauses, e.ts),
                 _ => {}
             }
             if is_today {
@@ -135,12 +139,32 @@ fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Today) {
         let _ = load_events_with(&today_path, |e| today_events.push(e));
     }
     today_events.shrink_to_fit();
-    (until.filter(|u| *u > now()), Today::from_events(date, today_events))
+    (pauses, Today::from_events(date, today_events))
+}
+
+fn end_pause(pauses: &mut [(f64, f64)], at: f64) {
+    for p in pauses {
+        p.1 = p.1.min(at);
+    }
+}
+
+// A pause set during another one takes its place.
+fn add_pause(pauses: &mut Vec<(f64, f64)>, from: f64, until: f64) {
+    end_pause(pauses, from);
+    pauses.push((from, until));
+}
+
+fn holds(pauses: &[(f64, f64)]) -> Option<f64> {
+    pauses.last().map(|p| p.1).filter(|until| *until > now())
 }
 
 #[cfg(test)]
 fn pending_pause(dir: &Path) -> Option<f64> {
-    load_startup(dir, Local::now().date_naive()).0
+    holds(&load_startup(dir, Local::now().date_naive()).0)
+}
+
+fn found_late(e: &Event) -> bool {
+    matches!(e.kind, Kind::Prompt { .. } | Kind::ReplyDone { .. }) && now() - e.ts > LATE_SECS
 }
 
 fn is_fact(k: &Kind) -> bool {
@@ -190,7 +214,7 @@ fn describe(e: &Event) -> String {
 impl Recorder {
     pub fn open(dir: &Path, status: Shared, hooks: bool) -> Result<Recorder> {
         let log = Log::open(&dir.to_path_buf())?;
-        let (paused_until, today) = load_startup(dir, Local::now().date_naive());
+        let (pauses, today) = load_startup(dir, Local::now().date_naive());
         Ok(Recorder {
             log,
             status,
@@ -201,7 +225,8 @@ impl Recorder {
             input: Seen::default(),
             keys: Seen::default(),
             injected: Seen::default(),
-            paused_until,
+            paused_until: holds(&pauses),
+            pauses,
             held_focus: None,
             work: false,
             left_work: None,
@@ -319,6 +344,7 @@ impl Recorder {
             return;
         }
         self.paused_until = Some(until);
+        add_pause(&mut self.pauses, now(), until);
         self.next_present = None;
         self.write(Event::new(now(), None, Kind::Pause { until }));
         self.publish();
@@ -329,6 +355,7 @@ impl Recorder {
             return;
         }
         self.paused_until = None;
+        end_pause(&mut self.pauses, now());
         if explicit {
             self.write(Event::new(now(), None, Kind::Resume {}));
         }
@@ -347,6 +374,12 @@ impl Recorder {
             Msg::Event(e) | Msg::Hook(e) if self.paused() => {
                 if matches!(e.kind, Kind::Focus { .. }) {
                     self.held_focus = Some(e);
+                }
+            }
+            // On its own, as what `held` has is about now.
+            Msg::Event(e) if found_late(&e) => {
+                if !self.pauses.iter().any(|p| p.0 <= e.ts && e.ts < p.1) {
+                    self.append(e);
                 }
             }
             Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
@@ -704,6 +737,30 @@ mod tests {
         assert_eq!(last_present_input(&rec).as_deref(), Some("000000000000000"));
         let Kind::Present { keys, injected, .. } = &rec.today.events.last().unwrap().kind else { panic!("not a present") };
         assert_eq!((keys.as_deref(), injected.as_deref()), (Some("000000000000000"), Some("000000000000000")));
+    }
+
+    #[test]
+    fn a_prompt_found_late_brings_nothing_held_and_none_from_a_pause_is_written() {
+        let (mut rec, _dir) = recorder("late");
+        let at = now();
+        let prompt = |ts: f64| {
+            let kind = Kind::Prompt { words: 5, pasted: false, model: None, session: "T-1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
+            Msg::Event(Event::new(ts, None, kind))
+        };
+        let backends = Kind::Backends { focus: "x11".into(), idle: "a".into(), focus_error: None, idle_error: None };
+        rec.pauses = vec![(at - 9000.0, at - 8000.0)];
+        rec.held = vec![Event::new(at, None, backends)];
+        rec.handle(prompt(at - 8500.0));
+        rec.handle(prompt(at - 7000.0));
+        let wrote = |rec: &Recorder| rec.today.events.iter().filter(|e| matches!(e.kind, Kind::Prompt { .. } | Kind::Backends { .. })).map(|e| (e.kind.name(), e.ts)).collect::<Vec<_>>();
+        assert_eq!(wrote(&rec), [("prompt", at - 7000.0)]);
+        rec.handle(prompt(at));
+        assert_eq!(wrote(&rec), [("prompt", at - 7000.0), ("backends", at), ("prompt", at)]);
+
+        rec.handle(Msg::Pause(now() + 8.0 * 3600.0));
+        rec.handle(Msg::Pause(now() + 3600.0));
+        rec.handle(Msg::Resume);
+        assert!(rec.pauses.iter().all(|p| p.1 <= now()), "{:?}", rec.pauses);
     }
 
     #[test]
