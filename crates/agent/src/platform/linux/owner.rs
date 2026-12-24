@@ -456,8 +456,16 @@ struct Known {
     owner: Option<(u32, f64)>,
     /// The terminals it can be a window of, kept once one is learned in case that was wrong.
     terminals: Vec<u32>,
+    /// Read once for each window: with many apps installed it's hundreds of files.
+    launcher: Option<Launcher>,
     tries: u32,
     next: Option<Instant>,
+}
+
+impl Known {
+    fn launcher(&mut self, folders: &[PathBuf]) -> &Launcher {
+        self.launcher.get_or_insert_with(|| launcher(&self.app_id, folders))
+    }
 }
 
 /// The terminals' devices, with the terminal and the top processes of each.
@@ -561,10 +569,10 @@ impl Owners {
             let owned = self.owned(w.id);
             let opened = self.known.get(&w.id).and_then(|k| k.opened);
             let through_x = if x_runs && Some(w.id) == front { self.ask_x(&w) } else { None };
-            let owner = through_x.filter(|pid| all.iter().any(|p| p.pid == *pid)).map(Owner::Is).unwrap_or_else(|| {
-                owner_of(&w.app_id, &launcher(&w.app_id, &self.folders), &all, clients.as_ref(), &owned, opened)
-            });
             let Some(k) = self.known.get_mut(&w.id) else { continue };
+            let owner = through_x.filter(|pid| all.iter().any(|p| p.pid == *pid)).map(Owner::Is).unwrap_or_else(|| {
+                owner_of(&w.app_id, k.launcher(&self.folders), &all, clients.as_ref(), &owned, opened)
+            });
             k.tries += 1;
             k.terminals.clear();
             let quick = k.tries < QUICK_TRIES;
@@ -886,6 +894,18 @@ mod tests {
         let (tx, rx) = channel();
         thread::spawn(move || tx.send(flatpak_app(&pipe)));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None), "a pipe nobody writes to");
+    }
+
+    #[test]
+    fn a_windows_launcher_file_is_read_once() {
+        let dir = Folder::new("launcher");
+        let file = dir.0.join("org.example.Thing.desktop");
+        fs::write(&file, "[Desktop Entry]\nExec=/opt/thing/thing-bin\n").unwrap();
+        let mut k = Known { app_id: "org.example.Thing".into(), ..Known::default() };
+        let folders = [dir.0.clone()];
+        assert_eq!(k.launcher(&folders).name.as_deref(), Some("thing-bin"));
+        fs::remove_file(&file).unwrap();
+        assert_eq!(k.launcher(&folders).name.as_deref(), Some("thing-bin"));
     }
 
     #[test]
