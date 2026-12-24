@@ -500,6 +500,7 @@ fn vscode_setup(data: &Path, model_url: &str) -> Result<()> {
         "workbench.startupEditor": "none",
         "security.workspace.trust.enabled": false,
         "chat.agentHost.byokModels.enabled": true,
+        "chat.agentHost.byokModels.directEndpoints.enabled": true,
         "chat.tools.global.autoApprove": true,
         "chat.tools.global.autoApprove.optIn": true,
     });
@@ -961,6 +962,28 @@ fn ax_lines(page: &mut Page, to: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn front_title() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+    let mut buf = [0u16; 256];
+    let n = unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return String::new();
+        }
+        GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+    };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+#[cfg(not(windows))]
+fn front_title() -> String {
+    String::new()
+}
+
 /// A person adds a project to the Codex app's empty list: "Choose project" opens a dialog that asks for a name and a folder
 /// on this computer, which the system's folder panel picks (there "/" opens the field for a path).
 fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<String> {
@@ -973,7 +996,7 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
             }
             sleep(Duration::from_millis(500));
         }
-        Ok(false)
+        Ok(false);
     };
     let mut log = String::new();
     let clicked = page.ax_click(&["button"], "Choose project")?;
@@ -986,47 +1009,68 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     page.type_text(project)?;
     sleep(Duration::from_secs(1));
     ax_lines(page, &run.join("ax-dialog.txt"));
-    let add = page.ax_click(&["button"], "Add")?;
-    sleep(Duration::from_secs(4));
-    if let Some(list) = std::env::var_os("WINDOWS") {
-        if let Ok(o) = Command::new(list).output() {
-            let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+    let added = format!("Remove {project}");
+    let mut ok = false;
+    for attempt in 1..=3 {
+        let add = page.ax_click(&["button"], "Add")?;
+        if OS == "windows" {
+            // The folder picker is the system's: a path in its name field and Enter go into the folder, a second Enter picks it.
+            let until = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < until && front_title() != "Select Project Root" {
+                sleep(Duration::from_millis(250));
+            }
+            sleep(Duration::from_millis(500));
+            screenshot(&run.join("picker0.png"));
+            person.type_text(&folder.to_string_lossy())?;
+            sleep(Duration::from_secs(1));
+            screenshot(&run.join("picker1.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(3));
+            screenshot(&run.join("picker2.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(3));
+            screenshot(&run.join("picker3.png"));
+        } else {
+            sleep(Duration::from_secs(4));
+            if let Some(list) = std::env::var_os("WINDOWS") {
+                if let Ok(o) = Command::new(list).output() {
+                    let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+                }
+            }
+            screenshot(&run.join("picker0.png"));
+            mac_allow(run);
+            screenshot(&run.join("picker1.png"));
+            person.go_to_folder()?;
+            sleep(Duration::from_secs(2));
+            screenshot(&run.join("picker-goto.png"));
+            person.type_text(&folder.to_string_lossy())?;
+            sleep(Duration::from_secs(1));
+            screenshot(&run.join("picker2.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(2));
+            screenshot(&run.join("picker3.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(3));
+            screenshot(&run.join("picker4.png"));
         }
-    }
-    if OS == "windows" {
-        // The folder picker is the system's: a path in its name field and Enter go into the folder, a second Enter picks it.
-        screenshot(&run.join("picker0.png"));
-        person.type_text(&folder.to_string_lossy())?;
+        ax_lines(page, &run.join("ax-folder.txt"));
+        ok = wait(page, "button", &added, 5)?;
+        log += &format!("try {attempt}: Add clicked {add}, folder added: {ok}\n");
+        if ok || !has(page, "button", "Add")? {
+            break;
+        }
         sleep(Duration::from_secs(1));
-        screenshot(&run.join("picker1.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(3));
-        screenshot(&run.join("picker2.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(3));
-        screenshot(&run.join("picker3.png"));
-    } else {
-        screenshot(&run.join("picker0.png"));
-        mac_allow(run);
-        screenshot(&run.join("picker1.png"));
-        person.go_to_folder()?;
-        sleep(Duration::from_secs(2));
-        screenshot(&run.join("picker-goto.png"));
-        person.type_text(&folder.to_string_lossy())?;
-        sleep(Duration::from_secs(1));
-        screenshot(&run.join("picker2.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(2));
-        screenshot(&run.join("picker3.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(3));
-        screenshot(&run.join("picker4.png"));
     }
-    ax_lines(page, &run.join("ax-folder.txt"));
+    if !ok {
+        bail!("the Codex app never added {}:\n{log}", folder.display());
+    }
     let create = page.ax_click(&["button"], "Create project")?;
-    log += &format!("Add clicked {add}, Create project clicked {create}\n");
+    log += &format!("Create project clicked {create}\n");
     sleep(Duration::from_secs(3));
     ax_lines(page, &run.join("ax-after-add.txt"));
+    if let Some((_, shown, _)) = page.ax()?.into_iter().find(|(r, n, _)| r == "StaticText" && n.contains("ChatGPT") && (n.starts_with('/') || n.contains(":\\"))) {
+        bail!("the Codex app used {shown} instead of {}:\n{log}", folder.display());
+    }
     // It asks whether to trust the folder.
     let trusted = page.ax_click(&["button"], "Trust folder")?;
     log += &format!("Trust folder clicked {trusted}\n");
@@ -1109,7 +1153,16 @@ fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, fold
                 // 26.1209 on macOS opens on an empty project list whatever --open-project said.
                 log += &codex_add_project(page, run, project, person, folder)?;
                 fs::write(run.join("steps.txt"), &log)?;
-                if !page.ax_click(&["button"], &new)? {
+                let until = Instant::now() + Duration::from_secs(15);
+                let mut started = false;
+                while Instant::now() < until {
+                    if page.ax_click(&["button"], &new)? {
+                        started = true;
+                        break;
+                    }
+                    sleep(Duration::from_millis(500));
+                }
+                if !started {
                     bail!("the Codex app lists no {project}:\n{log}");
                 }
             }

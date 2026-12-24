@@ -4,4 +4,9 @@ codex-app latest
 codex-app latest
 codex-app latest
 vscode latest
-vscode 1.150.0
+claude-code latest vscode
+opencode 2.x vscode
+codex latest vscode
+antigravity latest vscode
+copilot-cli latest vscode
+claude-code latest vscode-plain
