@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -16,6 +17,8 @@ use crate::{now, Msg};
 
 const PRESENT_EVERY: Duration = Duration::from_secs(60);
 const STATUS_EVERY: Duration = Duration::from_secs(10);
+/// Days of events; past it the oldest go.
+const MAX_UNWRITTEN: usize = 20_000;
 
 pub struct Recorder {
     log: Log,
@@ -38,6 +41,8 @@ pub struct Recorder {
     // Facts about the computer and kairosd from outside a session, the newest of each (counts added up). They go out
     // with the next event that does, at its time, so they never say when the computer was on.
     held: Vec<Event>,
+    /// What the log couldn't take (a full disk), in order. The readers have moved past it, so it's tried again from here.
+    unwritten: VecDeque<Event>,
     today: Today,
     next_status: Instant,
 }
@@ -206,6 +211,7 @@ impl Recorder {
             work: false,
             left_work: None,
             held: Vec::new(),
+            unwritten: VecDeque::new(),
             today,
             next_status: Instant::now(),
         })
@@ -220,13 +226,24 @@ impl Recorder {
     }
 
     fn append(&mut self, e: Event) {
-        match self.log.append(e) {
-            Ok(written) => {
-                diag!("kairosd: {}", describe(&written));
-                self.today.push(written);
-            }
-            Err(err) => diag!("kairosd: write failed: {err}"),
+        let stuck = !self.unwritten.is_empty();
+        self.unwritten.push_back(e);
+        if self.unwritten.len() > MAX_UNWRITTEN {
+            self.unwritten.pop_front();
         }
+        if let (Err(err), false) = (self.flush(), stuck) {
+            diag!("kairosd: write failed, trying again until it works: {err}");
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        while let Some(e) = self.unwritten.front() {
+            let written = self.log.append(e.clone())?;
+            self.unwritten.pop_front();
+            diag!("kairosd: {}", describe(&written));
+            self.today.push(written);
+        }
+        Ok(())
     }
 
     /// Presence goes out only in a coding session: while a coding window is in front and for BRIDGE_MAX_SECS after it
@@ -403,6 +420,7 @@ impl Recorder {
             Msg::Backends(b) => self.set_backends(&b),
             Msg::Stop(done) => {
                 self.stop();
+                let _ = self.flush();
                 let _ = done.send(());
             }
         }
@@ -431,6 +449,7 @@ impl Recorder {
             }
         }
         if Instant::now() >= self.next_status {
+            let _ = self.flush();
             self.publish();
         }
     }
@@ -632,6 +651,32 @@ mod tests {
         rec.handle(Msg::Pause(now() + 1000.0));
         assert_eq!(rec.today.events.last().map(|e| e.kind.name()), Some("pause"));
         assert!(!rec.today.events.iter().any(|e| matches!(e.kind, Kind::Present { .. })), "nothing vouches for the start of the first minute");
+    }
+
+    #[test]
+    fn events_the_log_could_not_take_are_written_in_order_once_it_can() {
+        let dir = std::env::temp_dir().join(format!("kairos-recorder-{}-full", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rec = Recorder::open(&dir, status::shared(), false).unwrap();
+        let _dir = TestDir(dir.clone());
+        // A folder where the day's log goes: no write to it works.
+        let blocked: Vec<_> = (0..2).map(|d| dir.join(format!("events-{}.jsonl", Local::now().date_naive() + chrono::Duration::days(d)))).collect();
+        blocked.iter().for_each(|p| std::fs::create_dir(p).unwrap());
+        let commit = |sha: &str| Event::new(900.0, None, Kind::AgentCommit { session: "s".into(), sha: Some(sha.into()) });
+        rec.handle(Msg::Event(commit("a")));
+        rec.handle(Msg::Event(commit("b")));
+        assert!(rec.today.events.is_empty());
+        blocked.iter().for_each(|p| std::fs::remove_dir(p).unwrap());
+        rec.next_status = Instant::now();
+        rec.tick();
+        rec.handle(Msg::Event(commit("c")));
+        let mut lines = Vec::new();
+        for f in log_files(&dir) {
+            load_events_with(&f, |e| lines.push(e)).unwrap();
+        }
+        let shas: Vec<&str> = lines.iter().filter_map(|e| match &e.kind { Kind::AgentCommit { sha, .. } => sha.as_deref(), _ => None }).collect();
+        assert_eq!(shas, ["a", "b", "c"]);
+        assert_eq!((lines[1].prev.clone(), lines[2].prev.clone()), (lines[0].hash.clone(), lines[1].hash.clone()));
     }
 
     #[test]
