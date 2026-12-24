@@ -183,21 +183,21 @@ pub async fn t3_turns(c: &(impl GenericClient + Sync), device_id: i64, hosts: &[
     Ok(out)
 }
 
-/// The events that decide a device's credit after `cut`, and those of the devices whose agents it showed in T3 Code.
-pub async fn load(c: &(impl GenericClient + Sync), device_id: i64, user_id: i64, cut: f64) -> Result<(Vec<Event>, Vec<Vec<Event>>)> {
+/// The events before `until` that decide a device's credit after `cut`, and those of the devices whose agents it showed in T3 Code.
+pub async fn load(c: &(impl GenericClient + Sync), device_id: i64, user_id: i64, cut: f64, until: f64) -> Result<(Vec<Event>, Vec<Vec<Event>>)> {
     // An agent turn that runs at the cut is rewritten from its start (below), and where it ends depends on every event
     // up to TURN_MAX after it.
     let ctx = cut - CONTEXT.max(TURN_MAX_SECS);
     let hosts = t3_hosts(c, device_id, user_id, cut - JOIN_CONTEXT).await?;
     let ctx = if hosts.is_empty() { ctx } else { cut - JOIN_CONTEXT };
-    let params: [&(dyn ToSql + Sync); 5] = [&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS), &(ctx - EDIT_CONTEXT)];
+    let params: [&(dyn ToSql + Sync); 6] = [&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS), &(ctx - EDIT_CONTEXT), &until];
     let rows = c
         .query_raw(
             "(SELECT seq, body FROM events WHERE device_id = $1 AND ts < $2 AND kind = 'focus' ORDER BY ts DESC, seq DESC LIMIT 1)
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $4 AND ts < $2 AND kind IN ('pause', 'resume'))
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $3 AND ts < $2 AND kind IN ('agent_start', 'prompt', 'reply_done'))
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $5 AND ts < $2 AND kind = 'agent_edit')
-             UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $2)",
+             UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $2 AND ts < $6)",
             params.iter().map(|p| *p as &dyn ToSql),
         )
         .await?;
@@ -212,7 +212,7 @@ pub async fn load(c: &(impl GenericClient + Sync), device_id: i64, user_id: i64,
     events.sort_by_key(|e| e.0);
     let events: Vec<Event> = events.into_iter().map(|(_, e)| e).collect();
     let shows_t3 = events.iter().any(|e| matches!(e.kind, Kind::Focus { app: Some(App::T3Code), .. }));
-    let elsewhere = if shows_t3 { t3_turns(c, device_id, &hosts, ctx, f64::INFINITY).await? } else { Vec::new() }
+    let elsewhere = if shows_t3 { t3_turns(c, device_id, &hosts, ctx, until).await? } else { Vec::new() }
         .into_iter()
         .map(|(_, events)| events.into_iter().map(|(_, e)| e).collect())
         .collect();
@@ -242,7 +242,7 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
     let (label_cut, label_agent) = unsettled(tx, device_id, from).await?;
     phases.mark("unsettled");
     let cut = (from - SETTLE).min(label_cut);
-    let (mut events, elsewhere) = load(tx, device_id, user_id, cut).await?;
+    let (mut events, elsewhere) = load(tx, device_id, user_id, cut, f64::INFINITY).await?;
     kairos_core::credit::with_late(&mut events, &approved(tx, device_id, cut).await?);
     let n_events = events.len() + elsewhere.iter().map(Vec::len).sum::<usize>();
     phases.mark("load_events");
@@ -384,13 +384,13 @@ pub async fn recount_later(st: &crate::St) -> Result<usize> {
     }
 }
 
-/// Has the devices with newly decided late prompts counted again from the first of them.
+/// Has the devices with newly decided late prompts counted again from the first of them, or the reply before it.
 async fn decided_late(pool: &deadpool_postgres::Pool) -> Result<()> {
     pool.get()
         .await?
         .execute(
             "WITH done AS (UPDATE late_prompts SET counted = true WHERE NOT counted RETURNING device_id, seq),
-             since AS (SELECT device_id, min((e.body->>'at')::float8) AS at FROM done JOIN events e USING (device_id, seq)
+             since AS (SELECT device_id, min(LEAST((e.body->>'at')::float8, CASE WHEN jsonb_typeof(e.body->'reply_at') = 'number' THEN (e.body->>'reply_at')::float8 END)) AS at FROM done JOIN events e USING (device_id, seq)
                        WHERE jsonb_typeof(e.body->'at') = 'number' GROUP BY device_id)
              UPDATE devices d SET recount_from = LEAST(d.recount_from, s.at) FROM since s WHERE d.id = s.device_id",
             &[],

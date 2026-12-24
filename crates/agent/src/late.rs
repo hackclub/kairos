@@ -34,6 +34,7 @@ struct Logged {
     first: Option<f64>,
     // Each session's prompts and whether where they were sent from is known.
     prompts: HashMap<String, Vec<(f64, bool)>>,
+    paused: Vec<(f64, f64)>,
 }
 
 impl Logged {
@@ -48,11 +49,22 @@ impl Logged {
                 match e.kind {
                     Kind::Prompt { session, sent_from, .. } => out.prompts.entry(session).or_default().push((e.ts, sent_from.is_some())),
                     Kind::LatePrompt { session, at, .. } => out.prompts.entry(session).or_default().push((at, true)),
+                    Kind::Pause { until } => out.paused.push((e.ts, until)),
+                    Kind::Resume {} => {
+                        if let Some(p) = out.paused.last_mut() {
+                            p.1 = p.1.min(e.ts);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         out
+    }
+
+    /// When the pause that covers `at` began.
+    fn paused(&self, at: f64) -> Option<f64> {
+        self.paused.iter().find(|p| p.0 <= at && at < p.1).map(|p| p.0)
     }
 
     fn settled(&self, session: &str, at: f64) -> bool {
@@ -62,7 +74,7 @@ impl Logged {
 
 fn scan(logged: &Logged, srcs: Vec<Box<dyn Source>>, t3: &mut FromApp, until: f64, ex: &Exclusions) -> Vec<Event> {
     let Some(first) = logged.first else { return Vec::new() };
-    let mut out = Vec::new();
+    let mut out: Vec<Event> = Vec::new();
     t3.read_all();
     let mut projects = Lookups::new();
     // Nobody listens: a project last worked in weeks ago needs no watching.
@@ -70,6 +82,8 @@ fn scan(logged: &Logged, srcs: Vec<Box<dyn Source>>, t3: &mut FromApp, until: f6
     for mut s in srcs {
         s.start_at(first);
         let mut replies: HashMap<String, (f64, usize)> = HashMap::new();
+        // The last prompt found in each session, by its place in `out`, until its turn ends.
+        let mut open: HashMap<String, usize> = HashMap::new();
         for _ in 0..POLLS {
             let found = s.poll();
             // A big log is read in parts, and one can hold nothing to report.
@@ -81,15 +95,26 @@ fn scan(logged: &Logged, srcs: Vec<Box<dyn Source>>, t3: &mut FromApp, until: f6
                 t3.note(f.ts, &mut f.kind, thread.as_deref());
                 match &f.kind {
                     Kind::ReplyDone { session, reply_words, .. } => {
-                        replies.insert(session.clone(), (f.ts, *reply_words));
+                        // Nothing said during a pause is sent, only that the turn was over.
+                        let (at, words) = logged.paused(f.ts).map_or((f.ts, *reply_words), |from| (from, 0));
+                        if let Some(i) = open.remove(session) {
+                            if let Kind::LatePrompt { done_at, done_words, .. } = &mut out[i].kind {
+                                (*done_at, *done_words) = (Some(at), Some(words));
+                            }
+                        }
+                        if at == f.ts {
+                            replies.insert(session.clone(), (at, words));
+                        }
                         continue;
                     }
-                    Kind::Prompt { .. } => {}
+                    Kind::Prompt { session, .. } => {
+                        open.remove(session);
+                    }
                     _ => continue,
                 }
                 let (at, harness) = (f.ts, s.harness_of(&f));
                 let reply = f.kind.session().and_then(|id| replies.remove(id));
-                if at < first || at >= until {
+                if at < first || at >= until || logged.paused(at).is_some() {
                     continue;
                 }
                 if !matches!(&f.kind, Kind::Prompt { session, sent_from: Some(_), .. } if !logged.settled(session, at)) {
@@ -98,7 +123,8 @@ fn scan(logged: &Logged, srcs: Vec<Box<dyn Source>>, t3: &mut FromApp, until: f6
                 let Some(e) = event_of(f, harness, ex, &mut projects, &watch) else { continue };
                 let Kind::Prompt { session, words, pasted, sent, sent_from: Some(sent_from), .. } = e.kind else { continue };
                 let (reply_at, reply_words) = reply.unzip();
-                let kind = Kind::LatePrompt { at, session, words, pasted, sent, sent_from, reply_at, reply_words };
+                open.insert(session.clone(), out.len());
+                let kind = Kind::LatePrompt { at, session, words, pasted, sent, sent_from, reply_at, reply_words, done_at: None, done_words: None };
                 let late = Event::new(now(), e.project, kind);
                 out.push(Event { harness: e.harness, ..late });
             }
@@ -179,14 +205,16 @@ mod tests {
         };
         let away = r#","queueSkipSlashCommands":true"#;
         let write = |name: &str, lines: &[String]| fs::write(logs.join("p").join(name), lines.join("\n") + "\n").unwrap();
-        write("s1.jsonl", &[user(1, "s1", away), done(3), user(10, "s1", ""), done(12), user(20, "s1", away), done(22), user(30, "s1", away)]);
+        write("s1.jsonl", &[user(1, "s1", away), done(3), user(10, "s1", ""), done(12), user(20, "s1", away), done(22), user(30, "s1", away), done(31), user(40, "s1", away), done(41), user(43, "s1", away), done(47)]);
         write("s2.jsonl", &[user(25, "s2", away), done(26), user(55, "s2", away)]);
 
         let recorded = |ts: f64, sent_from: Option<SentFrom>| {
             let kind = Kind::Prompt { words: 7, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from };
             serde_json::to_string(&Event::new(ts, Some("o/r".into()), kind)).unwrap()
         };
-        let events = [recorded(time(5), None), recorded(time(20), None), "not json".into(), recorded(time(30), Some(SentFrom::Other))];
+        let events = [recorded(time(5), None), recorded(time(20), None), "not json".into(), recorded(time(30), Some(SentFrom::Other)),
+            serde_json::to_string(&Event::new(time(39), None, Kind::Pause { until: time(59) })).unwrap(), serde_json::to_string(&Event::new(time(42), None, Kind::Resume {})).unwrap(),
+            serde_json::to_string(&Event::new(time(45), None, Kind::Pause { until: time(49) })).unwrap()];
         fs::write(data.join("events-2026-12-24.jsonl"), events.join("\n") + "\n").unwrap();
 
         let find = || {
@@ -199,12 +227,18 @@ mod tests {
         let got: Vec<_> = late
             .iter()
             .map(|e| match &e.kind {
-                Kind::LatePrompt { at, session, words, reply_at, reply_words, .. } => (*at, session.as_str(), *words, *reply_at, *reply_words),
+                Kind::LatePrompt { at, session, words, reply_at, reply_words, done_at, done_words, .. } => (*at, session.as_str(), *words, reply_at.zip(*reply_words), done_at.zip(*done_words)),
                 k => panic!("{k:?}"),
             })
             .collect();
-        // Before Kairos was here, typed at the computer, recorded with where it came from, and after the search began: none of these.
-        assert_eq!(got, [(time(20), "s1", 7, Some(time(12)), Some(4)), (time(25), "s2", 7, None, None)]);
+        // Before Kairos was here, typed at the computer, recorded with where it came from, during a pause, and after the search
+        // began: none of these.
+        let want = [
+            (time(20), "s1", 7, Some((time(12), 4)), Some((time(22), 4))),
+            (time(25), "s2", 7, None, Some((time(26), 4))),
+            (time(43), "s1", 7, None, Some((time(45), 0))),
+        ];
+        assert_eq!(got, want);
 
         let mut text = fs::read_to_string(data.join("events-2026-12-24.jsonl")).unwrap();
         late.iter().for_each(|e| text.push_str(&(serde_json::to_string(e).unwrap() + "\n")));

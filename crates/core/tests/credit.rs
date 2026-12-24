@@ -2495,7 +2495,7 @@ fn late_prompts_add_what_they_would_have_added_when_recorded() {
         p
     };
     let late = |at: f64, reply_at: f64| {
-        let kind = Kind::LatePrompt { at, session: "s".into(), words: 40, pasted: false, sent: None, sent_from: SentFrom::Phone, reply_at: Some(reply_at), reply_words: Some(400) };
+        let kind = Kind::LatePrompt { at, session: "s".into(), words: 40, pasted: false, sent: None, sent_from: SentFrom::Phone, reply_at: Some(reply_at), reply_words: Some(400), done_at: None, done_words: None };
         ev(1e6, Some("o/r"), kind)
     };
     let live = [reply(1000.0, 400), from_phone(2000.0), agent_start(2001.0), reply(3000.0, 400), from_phone(4000.0)];
@@ -2520,4 +2520,24 @@ fn late_prompts_add_what_they_would_have_added_when_recorded() {
     let mut twice = old.clone();
     with_late(&mut twice, &[held.clone(), held].concat());
     assert_eq!(credit_v18(&twice, &[]), expected, "sent twice, counted once");
+}
+
+#[test]
+fn an_approved_late_prompt_takes_no_measured_time_away() {
+    // Testing in the terminal an hour after it, watching the output for 20 minutes.
+    let quiet = "0".repeat(15);
+    let mut old = vec![focus(7600.0, Class::Terminal, Some("o/r")), present_with(7660.0, &input_bits(7660.0, &active(7600.0, 30)))];
+    old.extend((2..22).map(|i| present_with(7600.0 + 60.0 * f64::from(i), &quiet)));
+    let done = |done_at: Option<f64>| {
+        let kind = Kind::LatePrompt { at: 4000.0, session: "s".into(), words: 40, pasted: false, sent: None, sent_from: SentFrom::Phone, reply_at: None, reply_words: None, done_at, done_words: done_at.map(|_| 400) };
+        let mut all = old.clone();
+        with_late(&mut all, &[ev(1e6, Some("o/r"), kind)]);
+        all.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        credit_v18(&all, &[])
+    };
+    let after = |c: &[Credit]| c.iter().filter(|c| c.start >= 7000.0).map(|c| c.end - c.start).sum::<f64>();
+    let before = after(&credit_v18(&old, &[]));
+    assert!(before > 600.0, "{before}");
+    assert_eq!(after(&done(Some(4100.0))), before);
+    assert!(after(&done(None)) < before, "a turn with no end runs on");
 }

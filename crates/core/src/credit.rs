@@ -618,7 +618,7 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
 }
 
 /// Puts prompts found later among `events` as if they had been recorded right away: one that was recorded gets where it was
-/// sent from, one that wasn't is added with the reply before it.
+/// sent from, one that wasn't is added with the reply before it and the one that ended its turn.
 pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
     if late.is_empty() {
         return;
@@ -630,7 +630,7 @@ pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
         }
     }
     for l in late {
-        let Kind::LatePrompt { at, session, words, pasted, sent, sent_from, reply_at, reply_words } = &l.kind else { continue };
+        let Kind::LatePrompt { at, session, words, pasted, sent, sent_from, reply_at, reply_words, done_at, done_words } = &l.kind else { continue };
         if !at.is_finite() || *at >= l.ts {
             continue;
         }
@@ -645,12 +645,14 @@ pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
             continue;
         }
         let reply = reply_at.filter(|t| t < at && find(false, *t).is_none()).zip(*reply_words);
+        let done = done_at.filter(|t| t > at && *t < l.ts && find(false, *t).is_none());
         let mut add = |ts: f64, kind: Kind| {
             known.entry((matches!(kind, Kind::Prompt { .. }), session.clone())).or_default().push((ts, events.len()));
             events.push(Event { harness: l.harness.clone(), ..Event::new(ts, l.project.clone(), kind) });
         };
-        if let Some((ts, reply_words)) = reply {
-            add(ts, Kind::ReplyDone { session: session.clone(), reply_words, tools: 0, files_changed: 0, model: None });
+        let replied = |reply_words: usize| Kind::ReplyDone { session: session.clone(), reply_words, tools: 0, files_changed: 0, model: None };
+        if let Some((ts, words)) = reply {
+            add(ts, replied(words));
         }
         add(
             *at,
@@ -668,6 +670,10 @@ pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
                 sent_from: Some(*sent_from),
             },
         );
+        // Left open, the turn would look like it's running for hours and take away time measured after it.
+        if let Some(ts) = done {
+            add(ts, replied(done_words.unwrap_or(0)));
+        }
     }
 }
 

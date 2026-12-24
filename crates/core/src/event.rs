@@ -424,8 +424,8 @@ pub enum Kind {
         to: String,
     },
     /// A prompt an older kairosd recorded without saying it came from another device, or not at all, found in the agent's
-    /// log later. `at` is the `ts` it has or would have had, `reply_at` and `reply_words` the reply before it. Adds no
-    /// time on its own, only through `credit::with_late` once it is approved.
+    /// log later. `at` is the `ts` it has or would have had, `reply_at` and `reply_words` the reply before it, `done_at` and
+    /// `done_words` the one that ended its turn. Adds no time on its own, only through `credit::with_late` once it is approved.
     LatePrompt {
         at: f64,
         session: String,
@@ -438,6 +438,10 @@ pub enum Kind {
         reply_at: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_words: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        done_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        done_words: Option<usize>,
     },
     #[serde(other)]
     Unknown,

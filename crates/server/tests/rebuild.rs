@@ -52,7 +52,7 @@ fn bodies() -> Vec<String> {
         r#""kind":"frame_deleted","picture":"abcd","at":1773100700.5"#,
         r#""kind":"frame_project","pictures":["abcd","ef01"],"at":1773100700.5,"to":"ada/ship""#,
         r#""kind":"frame","app":"krita""#,
-        r#""kind":"late_prompt","at":1773100700.5,"session":"s1","words":12,"pasted":false,"sent_from":"watch","reply_at":1773100600.25,"reply_words":80"#,
+        r#""kind":"late_prompt","at":1773100700.5,"session":"s1","words":12,"pasted":false,"sent_from":"watch","reply_at":1773100600.25,"reply_words":80,"done_at":1773100790.5,"done_words":12"#,
         r#""kind":"prompt","words":12,"pasted":false,"session":"s1","shape":{"lines":2,"marked":{"pastes":1,"words":40},"new_metric":7},"via":"codex_app","permissions":"something_new","text_hash":"ab""#,
         r#""kind":"focus","class":"editor","app":"claude_desktop","testing":"localhost""#,
         r#""kind":"focus","class":"spreadsheet","app":"new_app","testing":"new_testing""#,
