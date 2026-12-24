@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{work, words, Found, Source, Tail};
+use super::{save_models, saved_models, work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::parse::timestamp;
 use crate::secret::prompt_hash;
@@ -345,11 +345,14 @@ impl Source for CopilotCli {
     }
 
     fn state(&self) -> Value {
-        self.tail.state()
+        let mut state = self.tail.state();
+        save_models(&mut state, self.sessions.iter().map(|(p, s)| (p, &s.model)));
+        state
     }
 
     fn restore(&mut self, state: &Value) {
         self.tail.restore(state);
+        self.sessions.extend(saved_models(state).map(|(p, model)| (p, Sess { model, ..Sess::default() })));
     }
 }
 
@@ -467,20 +470,22 @@ mod tests {
         let mut src = CopilotCli::new(vec![dir.clone()]);
         assert!(src.poll().is_empty());
         let half = &FINAL[..30];
-        fs::write(&f, format!("{START}\n{MODEL}\n{USER}\n{ASK}\n{TOOL}\n{half}")).unwrap();
+        let ask = ASK.replace(r#""messageId""#, r#""model":"gpt-y","messageId""#);
+        fs::write(&f, format!("{START}\n{MODEL}\n{USER}\n{ask}\n{TOOL}\n{half}")).unwrap();
         let out = src.poll();
         assert_eq!(names(&out), ["prompt", "agent_start"]);
         assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/w/p")));
         assert!(matches!(&out[0].kind, Kind::Prompt { session, .. } if session == "cli-1"));
-        fs::write(&f, format!("{START}\n{MODEL}\n{USER}\n{ASK}\n{TOOL}\n{FINAL}\n")).unwrap();
+        fs::write(&f, format!("{START}\n{MODEL}\n{USER}\n{ask}\n{TOOL}\n{FINAL}\n")).unwrap();
         assert_eq!(names(&src.poll()), ["reply_done"]);
 
         let mut again = CopilotCli::new(vec![dir.clone()]);
         again.restore(&src.state());
         let next = USER.replace("10:00:00", "10:05:00");
-        fs::write(&f, format!("{START}\n{MODEL}\n{USER}\n{ASK}\n{TOOL}\n{FINAL}\n{next}\n")).unwrap();
+        fs::write(&f, format!("{START}\n{MODEL}\n{USER}\n{ask}\n{TOOL}\n{FINAL}\n{next}\n")).unwrap();
         let out = again.poll();
         assert_eq!(names(&out), ["prompt"]);
+        assert!(matches!(&out[0].kind, Kind::Prompt { model: Some(m), .. } if m == "gpt-y"));
         assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/w/p")));
         let _ = fs::remove_dir_all(&dir);
     }

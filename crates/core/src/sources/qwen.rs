@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{work, words, Found, Source, Tail};
+use super::{save_models, saved_models, work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::parse::timestamp;
 use crate::secret::prompt_hash;
@@ -274,11 +274,14 @@ impl Source for Qwen {
     }
 
     fn state(&self) -> Value {
-        self.tail.state()
+        let mut state = self.tail.state();
+        save_models(&mut state, self.turns.iter().map(|(p, t)| (p, &t.model)));
+        state
     }
 
     fn restore(&mut self, state: &Value) {
         self.tail.restore(state);
+        self.turns.extend(saved_models(state).map(|(p, model)| (p, Turn { model, ..Turn::default() })));
     }
 }
 
@@ -355,6 +358,7 @@ mod tests {
         let out = again.poll();
         assert_eq!(names(&out), ["prompt"]);
         assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/w/p")));
+        assert!(matches!(&out[0].kind, Kind::Prompt { model: Some(m), .. } if m == "qwen3-coder"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

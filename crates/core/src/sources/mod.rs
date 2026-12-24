@@ -92,6 +92,15 @@ pub fn all() -> Vec<Box<dyn Source>> {
     ]
 }
 
+/// The model each log last named. A prompt carries the one before it, which a restart would otherwise forget.
+fn save_models<'a>(state: &mut Value, logs: impl Iterator<Item = (&'a PathBuf, &'a Option<String>)>) {
+    state["models"] = logs.filter_map(|(p, m)| Some((p.to_string_lossy().into_owned(), Value::from(m.as_deref()?)))).collect::<serde_json::Map<_, _>>().into();
+}
+
+fn saved_models(state: &Value) -> impl Iterator<Item = (PathBuf, Option<String>)> + '_ {
+    state.get("models").and_then(Value::as_object).into_iter().flatten().map(|(p, m)| (PathBuf::from(p), m.as_str().map(str::to_string)))
+}
+
 pub(crate) fn words(s: &str) -> usize {
     s.split_whitespace().count()
 }

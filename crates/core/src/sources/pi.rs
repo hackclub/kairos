@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::t3code::{woke_thread, T3Code};
-use super::{snapshot, uri_path, work, words, Found, Source, Tail};
+use super::{save_models, saved_models, snapshot, uri_path, work, words, Found, Source, Tail};
 use crate::event::Kind;
 use crate::parse::timestamp;
 use crate::secret::prompt_hash;
@@ -419,6 +419,7 @@ impl Source for Pi {
         if !self.t3_prompts.is_empty() {
             state["t3_prompts"] = json!(self.t3_prompts);
         }
+        save_models(&mut state, self.turns.iter().map(|(p, t)| (p, &t.model)));
         state
     }
 
@@ -427,6 +428,7 @@ impl Source for Pi {
         if let Some(prompts) = state.get("t3_prompts").and_then(Value::as_object) {
             self.t3_prompts.extend(prompts.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))));
         }
+        self.turns.extend(saved_models(state).map(|(p, model)| (p, Turn { model, ..Turn::default() })));
     }
 }
 
@@ -662,6 +664,16 @@ mod tests {
             Kind::Prompt { session, model, .. } => assert_eq!((session.as_str(), model.as_deref()), ("019a9b2c-4d5e-7f60-8a1b-2c3d4e5f6a7b", None)),
             k => panic!("{k:?}"),
         }
+
+        body.push_str(&format!("{}\n", EDIT.replace("10:15:48.751", "10:20:05.000")));
+        std::fs::write(&f, &body).unwrap();
+        again.poll();
+        let mut third = Pi::new(vec![dir.clone()]);
+        third.restore(&again.state());
+        body.push_str(&format!("{}\n", USER.replace("10:15:41.003", "10:25:00.000")));
+        std::fs::write(&f, &body).unwrap();
+        let out = third.poll();
+        assert!(matches!(&out[..], [Found { kind: Kind::Prompt { session, model: Some(m), .. }, .. }] if m == "fake-model" && session.starts_with("019a9b2c")), "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
