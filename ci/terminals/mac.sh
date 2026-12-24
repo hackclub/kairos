@@ -10,6 +10,7 @@ swiftc -O ci/windows.swift -o "$T/windows"
 keys() { "$T/keys" "$@"; }
 line() { keys type "$1"; sleep 0.5; keys key 36; }
 cmd() { keys key "$1" cmd; }
+window1() { keys key 18 optcmd; sleep 1; }
 
 install() {
   rm -rf /Applications/iTerm.app
@@ -51,8 +52,9 @@ sleep 3
 open /Applications/iTerm.app
 sleep 10
 tree "first start"
+keys deny; keys deny
 line "cd $T/e2e/proj-a && opencode"
-sleep 12
+sleep 12; keys deny
 keys type x
 check "tab 1, opencode" "agent_terminal proj-a"
 cmd 17; sleep 3
@@ -70,7 +72,9 @@ tree "iTerm2 gone"
 open /Applications/iTerm.app
 sleep 15
 tree "iTerm2 back"
-cmd 18; sleep 3; keys type x; sleep 3; keys type x
+keys deny; keys deny
+screencapture -x "$T/shots/back.png"
+window1; cmd 18; sleep 3; keys type x; sleep 3; keys type x
 check "restored tab 1, opencode" "agent_terminal proj-a"
 cmd 19; sleep 3; keys type x; sleep 3; keys type x
 check "restored tab 2, a shell" "terminal proj-b"
