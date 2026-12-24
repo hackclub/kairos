@@ -188,10 +188,10 @@ const ITEMS: &str = "
            json_extract(m.payload_json, '$.creationSource'),
            COALESCE(json_type(m.payload_json, '$.scheduledTaskId'), json_type(i.payload_json, '$.scheduledTaskId'),
                     json_type(m.payload_json, '$.senderThreadId'), json_type(i.payload_json, '$.senderThreadId'),
-                    json_type(m.payload_json, '$.linkedSender'), json_type(i.payload_json, '$.linkedSender'),
-                    json_type(m.payload_json, '$.idleCompaction'), json_type(i.payload_json, '$.idleCompaction')),
+                    json_type(m.payload_json, '$.linkedSender'), json_type(i.payload_json, '$.linkedSender')),
            (julianday(json_extract(m.payload_json, '$.createdAt')) - 2440587.5) * 86400.0,
-           json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+           json_extract(p.payload_json, '$.nativeThreadRef.nativeId'),
+           COALESCE(json_type(m.payload_json, '$.idleCompaction'), json_type(i.payload_json, '$.idleCompaction')) IS NOT NULL
     FROM orchestration_v2_projection_provider_threads p
     LEFT JOIN orchestration_v2_projection_turn_items i ON i.provider_thread_id = p.provider_thread_id AND i.type = 'user_message'
     LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(i.payload_json, '$.messageId')
@@ -388,11 +388,15 @@ fn sessions(db: &Path, session: Option<&str>) -> rusqlite::Result<HashMap<String
     let mut stmt = conn.prepare(ITEMS)?;
     let rows = stmt.query_map([session], |r| {
         let item = (r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<f64>>(4)?);
-        Ok((r.get::<_, Option<String>>(5)?, item))
+        Ok((r.get::<_, Option<String>>(5)?, item, r.get::<_, bool>(6)?))
     })?;
     for row in rows {
-        let (Some(session), (at, by, source, other, sent)) = row? else { continue };
+        let (Some(session), (at, by, source, other, sent), compaction) = row? else { continue };
         let items = out.entry(session).or_default();
+        // T3 Code's own `/compact` before the cache expires or when the person comes back. The agent never logs it as a prompt.
+        if compaction {
+            continue;
+        }
         // A provider thread with no user message yet comes back as one row of nulls.
         let Some(at) = at else { continue };
         let typed = match (by.as_deref(), source.as_deref()) {
@@ -776,6 +780,20 @@ pub(crate) mod tests {
         assert_eq!(s.typed("s1", Some(30), 40), Some(false));
         s.message("p1", 50, "user", "web", "");
         assert_eq!(s.typed("s1", Some(40), 51), Some(true));
+    }
+
+    #[test]
+    fn t3_codes_own_compaction_does_not_hide_the_message_after_it() {
+        let mut s = store("compaction");
+        s.thread("p1", "s1");
+        s.message("p1", 10, "user", "web", "");
+        s.message("p1", 300, "agent", "server", r#","idleCompaction":"beforeCacheExpires""#);
+        s.message("p1", 900, "user", "web", r#","idleCompaction":"onReturn""#);
+        assert_eq!(s.typed("s1", Some(11), 901), Some(false));
+        s.message("p1", 960, "user", "web", "");
+        assert_eq!(s.typed("s1", Some(11), 961), Some(true));
+        s.message("p1", 1000, "agent", "server", "");
+        assert_eq!(s.typed("s1", Some(961), 1001), Some(false));
     }
 
     #[test]
