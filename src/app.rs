@@ -1866,9 +1866,37 @@ fn log_rollout_prompts(path: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn stop_matching(needles: &[String]) {
+    let me = std::process::id();
+    let list = |needles: &[String]| -> Vec<u32> {
+        let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,args="]).output() else { return Vec::new() };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let (pid, args) = line.split_once(char::is_whitespace)?;
+                let pid: u32 = pid.parse().ok()?;
+                (pid != me && needles.iter().any(|n| args.contains(n.as_str()))).then_some(pid)
+            })
+            .collect()
+    };
+    let pids = list(needles);
+    if !pids.is_empty() {
+        let _ = Command::new("kill").args(pids.iter().map(u32::to_string)).status();
+        sleep(Duration::from_secs(1));
+    }
+    let left = list(needles);
+    if !left.is_empty() {
+        let _ = Command::new("kill").arg("-9").args(left.iter().map(u32::to_string)).status();
+    }
+}
+
 fn stop_app_tree(exe: &Path, app_id: &str, child_pid: u32, cli: &Path, tools: &Path, bin_dir: &Path, home: &Path) {
     let Some(folder) = exe.parent() else { return };
-    if cfg!(windows) {
+    let harness = cli.ancestors().find(|a| a.parent() == Some(tools)).unwrap_or(bin_dir);
+    #[cfg(windows)]
+    {
         let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child_pid.to_string()]).output();
         if app_id == "codex-app" {
             // Started by its alias, so the app may not be the lab's own child.
@@ -1876,16 +1904,19 @@ fn stop_app_tree(exe: &Path, app_id: &str, child_pid: u32, cli: &Path, tools: &P
         }
         // What the tree missed, like a helper whose parent quit first. A codex left running holds files in ~/.codex,
         // the real home's on Windows, and the next run there can't clear it.
-        let harness = cli.ancestors().find(|a| a.parent() == Some(tools)).unwrap_or(bin_dir);
         stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), codex_package()]);
-    } else {
-        let _ = Command::new("pkill").arg("-f").arg(folder).status();
-        // The agent's server the app started from the harness's own folder, or agy from the run's home.
-        let _ = Command::new("pkill").arg("-f").arg(bin_dir).status();
-        let _ = Command::new("pkill").arg("-f").arg(home.join(".codex")).status();
-        let _ = Command::new("pkill").arg("-f").arg(home.join(".gemini").join("bin")).status();
-        // The Claude Code Claude desktop downloaded for itself.
-        let _ = Command::new("pkill").arg("-f").arg("Claude-3p/claude-code").status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = app_id;
+        let _ = Command::new("kill").arg(child_pid.to_string()).status();
+        stop_matching(&[
+            folder.to_string_lossy().into_owned(),
+            harness.to_string_lossy().into_owned(),
+            home.join(".codex").to_string_lossy().into_owned(),
+            home.join(".gemini").join("bin").to_string_lossy().into_owned(),
+            "Claude-3p/claude-code".to_string(),
+        ]);
     }
 }
 
