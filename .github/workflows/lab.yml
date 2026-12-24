@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: lab
+          ref: lab-next65
       - id: plan
         run: |
           if [ -n "$CANDIDATE" ]; then
@@ -89,7 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: lab
+          ref: lab-next65
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The checks use the credit rule main serves today, not the one the lock file last saw. A candidate's own, which
