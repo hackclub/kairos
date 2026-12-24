@@ -22,6 +22,7 @@ use chrono::{Local, NaiveDate, TimeZone};
 use kairos_core::account::{self, Account};
 use kairos_core::event::{Class, Event, Kind, Pointer, Testing, GRID_H, GRID_W};
 use kairos_core::exclude::Exclusions;
+use kairos_core::paths::frames_kept;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +306,11 @@ pub fn on() -> bool {
     APPS_ON.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// The frames page, while frames are on or there are pictures left to look at and delete.
+pub fn page_url(dir: &Path) -> Option<String> {
+    page::url().filter(|_| on() || frames_kept(dir))
+}
+
 /// The projects whose frames go to the server.
 pub fn shared() -> Vec<String> {
     SHARE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -544,15 +550,15 @@ impl Taker {
     }
 
     fn tick(&mut self, status: &Shared, tx: &Sender<Msg>, ts: f64) -> bool {
+        if ts - self.pruned > 3600.0 {
+            prune(&self.dir, Local::now().date_naive());
+            self.pruned = ts;
+        }
         let Some(extra) = apps_on() else {
             self.seen.clear();
             self.trail = Trail::default();
             return true;
         };
-        if ts - self.pruned > 3600.0 {
-            prune(&self.dir, Local::now().date_naive());
-            self.pruned = ts;
-        }
         let Some((t, app, backend)) = Taker::ready(status, ts, &extra) else {
             self.trail = Trail::default();
             return true;
@@ -717,6 +723,31 @@ mod tests {
         let excluded = Target { file: Place::Excluded, ..t("krita", "krita", Class::Testing, Some("game")) };
         assert_eq!(pick(&excluded, &[]), None, "started from a project, with an excluded file open");
         set_target(None);
+    }
+
+    #[test]
+    fn with_frames_off_old_pictures_still_go_and_the_page_opens_while_any_are_left() {
+        let _g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("kairos-frames-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        page::Page::new(dir.clone(), 9, tx.clone()).unwrap();
+        set(&dir, None);
+        assert_eq!(page_url(&dir), None, "nothing to see");
+        let img = Image { w: 8, h: 8, rgb: vec![128; 192] };
+        let (old, new) = (now() - (KEEP_DAYS + 2) as f64 * 86_400.0, now());
+        keep(&dir, old, &img).unwrap();
+        keep(&dir, new, &img).unwrap();
+        Taker::new(dir.clone(), fake, here, often).tick(&crate::status::shared(), &tx, new);
+        assert!(!day_dir(&dir, old).exists());
+        assert!(page_url(&dir).is_some());
+        fs::remove_dir_all(day_dir(&dir, new)).unwrap();
+        assert_eq!(page_url(&dir), None);
+        set(&dir, Some(Settings::default()));
+        assert!(page_url(&dir).is_some(), "on");
+        set(&dir, None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

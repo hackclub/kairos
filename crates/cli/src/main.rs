@@ -159,9 +159,7 @@ fn run() -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Some("frames") => {
-            let dir = kairos_core::paths::data_dir();
-            let url = std::fs::read_to_string(dir.join("frames-page")).ok().filter(|_| dir.join("frames.json").exists());
-            let Some(url) = url.map(|u| u.trim().to_string()).filter(|u| u.starts_with("http://127.0.0.1:")) else {
+            let Some(url) = kairos_core::paths::frames_page(&kairos_core::paths::data_dir()) else {
                 bail!("Frames are off on this device.");
             };
             if !account::open_browser(&url) {
