@@ -262,7 +262,7 @@ pub async fn seen_by_kairos(st: &St, user_id: i64, (start, end): (f64, f64)) -> 
     let rows = c
         .query(
             "SELECT device_id, ts, kind, (body->>'until')::float8 FROM events
-             WHERE device_id = ANY($1) AND kind IN ('present', 'pause', 'resume') AND ts >= $2 AND ts <= $3 ORDER BY device_id, ts",
+             WHERE device_id = ANY($1) AND kind IN ('present', 'pause', 'resume') AND ts >= $2 AND ts <= $3 ORDER BY device_id, ts, seq",
             &[&devices, &(start - PAUSE_MAX_SECS), &(end + PRESENT_SECS)],
         )
         .await?;

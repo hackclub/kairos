@@ -303,7 +303,7 @@ async fn perf_heavy_account() {
         &app,
         "seen_by_kairos presents/pauses read, window of a day",
         "SELECT device_id, ts, kind, (body->>'until')::float8 FROM events
-         WHERE device_id = ANY($1) AND kind IN ('present', 'pause', 'resume') AND ts >= $2 AND ts <= $3 ORDER BY device_id, ts",
+         WHERE device_id = ANY($1) AND kind IN ('present', 'pause', 'resume') AND ts >= $2 AND ts <= $3 ORDER BY device_id, ts, seq",
         &[&devices, &(mid - 3600.0), &(mid + 86_400.0)],
     )
     .await;

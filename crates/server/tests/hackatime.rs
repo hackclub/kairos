@@ -205,8 +205,8 @@ async fn event(app: &TestApp, dev: i64, seq: i64, at: f64, kind: &str, body: Val
     c.execute("INSERT INTO events (device_id, seq, ts, kind, body) VALUES ($1, $2, $3, $4, $5)", &[&dev, &seq, &(D + at), &kind, &body]).await.unwrap();
 }
 
-/// Sam: Kairos on the laptop (an hour of editing, then 30 minutes watching the agent, then a pause), Hackatime also
-/// on a school PC.
+/// Sam: Kairos on the laptop (an hour of editing, then 30 minutes watching the agent, then a pause a shorter one took
+/// over from), Hackatime also on a school PC.
 async fn sam(app: &TestApp) -> i64 {
     let (uid, dev) = user(app, "sam", Some(SAM)).await;
     span(app, uid, dev, 0.0, 3600.0, "sam/game").await;
@@ -224,7 +224,10 @@ async fn sam(app: &TestApp) -> i64 {
         seq += 1;
         at += 60.0;
     }
-    event(app, dev, seq, 19900.0, "pause", json!({ "until": D + 21500.0 })).await;
+    // The resume written with the shorter pause has its time, so only seq says which came first.
+    event(app, dev, seq, 19800.0, "pause", json!({ "until": D + 23000.0 })).await;
+    event(app, dev, seq + 2, 19900.0, "pause", json!({ "until": D + 21500.0 })).await;
+    event(app, dev, seq + 1, 19900.0, "resume", json!({})).await;
     uid
 }
 
