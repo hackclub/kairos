@@ -27,6 +27,8 @@ struct Fake {
     spans_hits: AtomicUsize,
     me_hits: AtomicUsize,
     down: AtomicBool,
+    details_down: AtomicBool,
+    project_spans_down: AtomicBool,
     queries: Mutex<Vec<String>>,
 }
 
@@ -100,6 +102,9 @@ async fn spans(State(f): State<Shared>, h: HeaderMap, Path(slack): Path<String>,
     }
     let (lo, hi) = (iso(&q["start_date"]), iso(&q["end_date"]));
     let only: Option<Vec<String>> = q.get("filter_by_project").map(|s| s.split(',').map(String::from).collect());
+    if only.is_some() && f.project_spans_down.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let list: Vec<Value> = fixtures(&slack)
         .into_iter()
         .filter(|(p, ..)| only.as_ref().is_none_or(|o| o.iter().any(|x| x == p)))
@@ -123,6 +128,9 @@ async fn projects(State(f): State<Shared>, h: HeaderMap, Path(slack): Path<Strin
 async fn details(State(f): State<Shared>, h: HeaderMap, Path(slack): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     if let Some(r) = gate(&f, &h, &slack, &q) {
         return r;
+    }
+    if f.details_down.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let only: Option<Vec<String>> = q.get("projects").map(|s| s.split(',').map(String::from).collect());
     let mut totals: HashMap<&str, f64> = HashMap::new();
@@ -295,6 +303,7 @@ async fn programs_get_hackatime_time_from_where_kairos_was_not() {
     let data = &r.json()["data"];
     assert_eq!(data["total_seconds"], 6000);
     assert_eq!((data["kairos"]["hackatime_seconds"].clone(), data["kairos"]["hackatime"].clone()), (json!(2400), json!("ok")));
+    assert!(data["kairos"].get("hackatime_projects").is_none());
     let rows: HashMap<String, i64> =
         data["projects"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), p["total_seconds"].as_i64().unwrap())).collect();
     assert_eq!(rows, HashMap::from([("sam/game".to_string(), 3600), ("game".to_string(), 1800), ("old".to_string(), 600)]));
@@ -440,5 +449,30 @@ async fn category_filters_and_missing_slack_ids_leave_hackatime_out() {
     span(&app, uid, dev, 0.0, 600.0, "n/p").await;
     let r = read(&app, &format!("/api/v1/users/{uid}/stats?{WINDOW}&total_seconds=true"), Some(&key), None).await;
     assert_eq!(r.json(), json!({ "total_seconds": 600, "kairos": { "hackatime_seconds": 0, "hackatime": "no_slack_id" } }));
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn stats_says_when_a_projects_hackatime_part_failed() {
+    let (app, fake, key) = setup().await;
+    sam(&app).await;
+
+    fake.details_down.store(true, Ordering::SeqCst);
+    let r = read(&app, &format!("/api/v1/users/{SAM}/stats?{WINDOW}&features=projects"), Some(&key), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let data = &r.json()["data"];
+    assert_eq!(data["total_seconds"], 6000);
+    assert_eq!(data["kairos"]["hackatime"], "ok");
+    assert_eq!(data["kairos"]["hackatime_seconds"], 2400);
+    assert_eq!(data["kairos"]["hackatime_projects"], "unreachable");
+
+    fake.details_down.store(false, Ordering::SeqCst);
+    fake.project_spans_down.store(true, Ordering::SeqCst);
+    let r = read(&app, &format!("/api/v1/users/{SAM}/stats?{WINDOW}&features=projects"), Some(&key), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let data = &r.json()["data"];
+    assert_eq!(data["total_seconds"], 6000);
+    assert_eq!(data["kairos"]["hackatime"], "ok");
+    assert_eq!(data["kairos"]["hackatime_projects"], "unreachable");
     app.finish().await;
 }

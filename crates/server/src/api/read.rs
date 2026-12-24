@@ -684,6 +684,7 @@ async fn stats(
     if let Some(langs) = langs {
         data["languages"] = json!(chunk(&langs, total, limit, true));
     }
+    let mut projects_hackatime: Option<Status> = None;
     if features.iter().any(|f| f == "projects") {
         let mut by_project = by_project_base;
         if let (Some(Ok(person)), Some((_, Status::Ok))) = (&ht, extra) {
@@ -691,15 +692,19 @@ async fn stats(
                 Some(list) => Ok(list.clone()),
                 None => hackatime_projects(&st, person, win, None).await.map(|rows| row_names(&rows)),
             };
-            if let Ok(names) = names {
-                if let Ok(list) = hackatime::unseen_by_project(&st, u.id, person, win, &names).await? {
-                    for (name, iv) in list {
-                        let secs = total_secs(&iv);
-                        if secs > 0.0 {
-                            *by_project.entry(name).or_default() += secs;
+            match names {
+                Ok(names) => match hackatime::unseen_by_project(&st, u.id, person, win, &names).await? {
+                    Ok(list) => {
+                        for (name, iv) in list {
+                            let secs = total_secs(&iv);
+                            if secs > 0.0 {
+                                *by_project.entry(name).or_default() += secs;
+                            }
                         }
                     }
-                }
+                    Err(why) => projects_hackatime = Some(why),
+                },
+                Err(why) => projects_hackatime = Some(why),
             }
         }
         data["projects"] = json!(chunk(&by_project.into_iter().collect::<Vec<_>>(), total, limit, false));
@@ -722,6 +727,9 @@ async fn stats(
     if let Some((secs, status)) = extra {
         kairos["hackatime_seconds"] = json!(secs);
         kairos["hackatime"] = json!(status.as_str());
+    }
+    if let Some(status) = projects_hackatime {
+        kairos["hackatime_projects"] = json!(status.as_str());
     }
     data["kairos"] = kairos;
     Ok(Json(json!({ "data": data, "trust_factor": trust_json(&t.trust) })).into_response())
