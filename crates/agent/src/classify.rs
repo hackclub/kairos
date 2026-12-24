@@ -22,7 +22,10 @@ const TERMINALS: &[&str] = &[
     "warp", "iterm2", "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp", "net.kovidgoyal.kitty",
     "org.alacritty", "com.github.wez.wezterm", "co.zeit.hyper", "ptyxis", "org.gnome.ptyxis", "kgx",
     "org.gnome.console", "cosmic-term", "com.system76.cosmicterm", "mate-terminal", "qterminal", "guake", "yakuake",
+    "conemu", "conemu64",
 ];
+// Between ConEmu and each tab's shell, in the folder the tab started in.
+const CONEMU_SERVERS: &[&str] = &["conemuc", "conemuc64"];
 const CONSOLE_HOSTS: &[&str] = &["conhost", "openconsole"];
 pub const CONSOLE_WINDOW: &str = "ConsoleWindowClass";
 const SHELLS: &[&str] = &[
@@ -745,7 +748,10 @@ fn is_kitty_helper<P: Procs>(p: &P, pid: u32) -> bool {
 fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &Guard) -> (Class, Option<Project>) {
     let titled_agent = P::TITLE_HINTS && is_agent_title(title);
     let mut desc = terminal_tree(p, pid, console);
-    desc.retain(|(c, _)| !is_console_host(&p.name(*c)) && !is_kitty_helper(p, *c));
+    desc.retain(|(c, _)| {
+        let name = p.name(*c);
+        !is_console_host(&name) && !is_one_of(CONEMU_SERVERS, &name) && !is_kitty_helper(p, *c)
+    });
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
         let a = started_agent(p, &desc, a);
@@ -1151,6 +1157,23 @@ mod tests {
         let Classified { class, project, .. } = classify_with(&f, 10, "", "pwsh");
         assert_eq!(class, Class::AgentTerminal);
         assert_eq!(project.unwrap().id, "proj");
+    }
+
+    #[test]
+    fn conemu_is_a_terminal_with_the_folder_of_what_its_tab_runs() {
+        let dir = repo("conemu");
+        let tab = |list: &[(u32, u32, &'static str)]| {
+            let tree = [&[(10, 1, "ConEmu64.exe"), (11, 10, "ConEmuC64.exe"), (12, 11, "conhost.exe")], list].concat();
+            tree.iter().fold(Fake::new(&tree), |f, &(pid, ..)| if pid == 10 { f } else { f.cwd(pid, &dir) })
+        };
+        let of = |f: &Fake| {
+            let c = classify_with(f, 10, "", "cmd");
+            (c.class, c.project.map(|p| p.id))
+        };
+        let proj = Some("proj".to_string());
+        assert_eq!(of(&tab(&[(13, 11, "cmd.exe"), (14, 13, "opencode.exe")])), (Class::AgentTerminal, proj.clone()));
+        assert_eq!(of(&tab(&[(13, 11, "cmd.exe")])), (Class::Terminal, proj));
+        assert_eq!(of(&tab(&[])), (Class::Other, None), "the shell quit and ConEmu waits for a key to close the tab");
     }
 
     #[test]

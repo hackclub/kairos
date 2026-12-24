@@ -10,9 +10,11 @@ use std::thread;
 use std::time::Duration;
 
 use kairos_core::exclude::Exclusions;
+use windows_sys::core::BOOL;
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessHandleInformation};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_SUCCESS, HANDLE, HWND, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+    CloseHandle, DuplicateHandle, ERROR_SUCCESS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -26,7 +28,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, GW_OWNER,
+    EnumChildWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, GW_OWNER,
 };
 
 use crate::classify::{
@@ -41,6 +44,8 @@ use crate::{now, Msg};
 const POLL: Duration = Duration::from_secs(1);
 const IDLE_MS: u32 = 60_000;
 const PSEUDO_CONSOLE: &str = "PseudoConsoleWindow";
+// ConEmu's window, and the view of each tab inside it.
+const CONEMU_WINDOW: &str = "VirtualConsoleClass";
 const MAX_SESSIONS: usize = 512;
 // ProcessConsoleHostProcess: the pid of the process's console host, with flags in the low two bits.
 const CONSOLE_HOST_PROCESS: i32 = 49;
@@ -390,6 +395,32 @@ fn package_family(pid: u32) -> Option<String> {
     ok.then(|| String::from_utf16_lossy(&name[..(len as usize).saturating_sub(1).min(name.len())]))
 }
 
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// The console processes of the tab ConEmu shows (of each pane, when it's split). Each tab has a real console with a
+/// hidden window, and its view keeps that window's handle in its first window long (WindowLongDCWnd_ConWnd in ConEmu's
+/// Common.h). Only the views on screen are visible.
+fn conemu_sessions(window: HWND) -> Vec<u32> {
+    unsafe extern "system" fn add(view: HWND, out: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(out as *mut Vec<u32>) };
+        if unsafe { IsWindowVisible(view) } != 0 && class_name(view) == CONEMU_WINDOW {
+            // Handles fit in 32 bits, and a 32-bit ConEmu has no room for more.
+            let console = unsafe { GetWindowLongW(view, 0) } as isize as HWND;
+            out.extend(window_pid(console));
+        }
+        1
+    }
+    let mut out: Vec<u32> = Vec::new();
+    unsafe { EnumChildWindows(window, Some(add), &mut out as *mut Vec<u32> as LPARAM) };
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 // Win32 class names don't name apps (every Electron app is Chrome_WidgetWin_1), so only the console
 // class is passed on: the owner Windows reports for a console window is the shell inside it. A packaged app
 // passes its family name instead, which tells apart apps whose programs share a name (the Codex app and ChatGPT
@@ -397,11 +428,11 @@ fn package_family(pid: u32) -> Option<String> {
 fn foreground(buf: &mut [u16], sessions: &Sessions, consoles: &[Pseudo]) -> Option<(usize, Foreground)> {
     let hwnd = unsafe { GetForegroundWindow() };
     let pid = window_pid(hwnd)?;
-    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
-    let wclass = if String::from_utf16_lossy(&buf[..n]) == CONSOLE_WINDOW { CONSOLE_WINDOW.to_string() } else { package_family(pid).unwrap_or_default() };
+    let class = class_name(hwnd);
+    let wclass = if class == CONSOLE_WINDOW { CONSOLE_WINDOW.to_string() } else { package_family(pid).unwrap_or_default() };
     let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
     let title = String::from_utf16_lossy(&buf[..n]);
-    let sessions = sessions.shown(consoles, hwnd as usize);
+    let sessions = if class == CONEMU_WINDOW { conemu_sessions(hwnd) } else { sessions.shown(consoles, hwnd as usize) };
     Some((hwnd as usize, Foreground { pid, wclass, title, sessions, window: hwnd as usize as u64 }))
 }
 
@@ -515,13 +546,14 @@ mod tests {
     use std::time::Instant;
 
     use kairos_core::event::Class;
-    use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, TerminateProcess, CREATE_NEW_CONSOLE, PROCESS_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible, SetForegroundWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetDesktopWindow, RegisterClassW, SetForegroundWindow,
+        SetWindowLongW, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
+    };
 
     use super::*;
 
@@ -825,6 +857,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn conemu_shows_the_console_of_the_tab_on_screen() {
+        let class: Vec<u16> = CONEMU_WINDOW.encode_utf16().chain([0]).collect();
+        let wc = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), cbWndExtra: 4, lpszClassName: class.as_ptr(), ..Default::default() };
+        assert_ne!(unsafe { RegisterClassW(&wc) }, 0);
+        let open = |style, parent| {
+            let h = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, class.as_ptr(), null(), style, -500, -500, 50, 50, parent, null_mut(), null_mut(), null()) };
+            assert!(!h.is_null());
+            h
+        };
+        let window = open(WS_POPUP | WS_VISIBLE, null_mut());
+        let (shown, hidden) = (open(WS_CHILD | WS_VISIBLE, window), open(WS_CHILD, window));
+        // Windows of two processes stand in for the tabs' consoles.
+        let desktop = unsafe { GetDesktopWindow() };
+        let (me, other) = (std::process::id(), window_pid(desktop).unwrap());
+        assert_ne!(me, other);
+        assert_eq!(conemu_sessions(window), [0u32; 0], "no console yet");
+        unsafe { SetWindowLongW(shown, 0, window as isize as i32) };
+        unsafe { SetWindowLongW(hidden, 0, desktop as isize as i32) };
+        assert_eq!(conemu_sessions(window), [me]);
+        unsafe { DestroyWindow(window) };
     }
 
     // Needs an interactive desktop with Windows Terminal; .github/workflows/windows-check.yml runs it.
