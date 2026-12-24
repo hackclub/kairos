@@ -113,7 +113,10 @@ pub fn check_windows(kd: &Path, shown: &[Shown], person: &Person) -> Result<(Vec
     let mut owed: Vec<(&str, Span, String)> = Vec::new();
     for &(from, to, project) in shown {
         if let Some(p) = project {
-            may.entry(p).or_default().push((from, to + LOOKS));
+            // Its first stretch starts once kairosd names the agent. A look before that can see it still starting, in the
+            // same window.
+            let start = if may.contains_key(p) { from } else { from - LOOKS };
+            may.entry(p).or_default().push((start, to + LOOKS));
             owed.push((p, (from + LOOKS, to), format!("{p}'s window in front at +{:.0} s", from - first)));
         }
     }
