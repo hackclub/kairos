@@ -500,6 +500,7 @@ fn vscode_setup(data: &Path, model_url: &str) -> Result<()> {
         "workbench.startupEditor": "none",
         "security.workspace.trust.enabled": false,
         "chat.agentHost.byokModels.enabled": true,
+        "chat.agentHost.byokModels.directEndpoints.enabled": true,
         "chat.tools.global.autoApprove": true,
         "chat.tools.global.autoApprove.optIn": true,
     });
@@ -523,9 +524,12 @@ fn vscode_start(port: u16) -> Result<Page> {
     while !picked(&mut page)? {
         if Instant::now() > until {
             // Indented, so the CI's result.txt keeps the lines.
-            let names: Vec<String> = page.ax()?.into_iter().map(|(r, n, _)| format!("{r}: {n}")).take(80).collect();
+            let width = page.eval("document.querySelector('.interactive-input-part')?.getBoundingClientRect().width ?? 0").unwrap_or_default();
+            let ax = page.ax()?;
+            let buttons: Vec<String> = ax.iter().filter(|(r, _, _)| r == "button").map(|(_, n, _)| n.clone()).collect();
+            let names: Vec<String> = ax.into_iter().map(|(r, n, _)| format!("{r}: {n}")).take(80).collect();
             let indent = |s: &str| s.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
-            bail!("the chat never offered the lab's model. Page:\n{}\nAccessibility names:\n{}", indent(&page.text()?), indent(&names.join("\n")));
+            bail!("the chat never offered the lab's model (input width {width}). Page:\n{}\nButtons:\n{}\nAccessibility names:\n{}", indent(&page.text()?), indent(&buttons.join("\n")), indent(&names.join("\n")));
         }
         // Until the person opens the list of models once, the chat shows a note about adding one.
         if !looked && page.text()?.contains("Add Models") {
@@ -601,7 +605,15 @@ impl Editor {
         let child = cmd.spawn().with_context(|| format!("starting {}", exe.display()))?;
         let folder = exe.parent().context("VS Code has no folder")?.to_path_buf();
         let mut editor = Editor { child, folder, page: None };
-        editor.page = Some(vscode_start(PORT)?);
+        let page = match vscode_start(PORT) {
+            Ok(page) => page,
+            Err(e) => {
+                drop(editor);
+                keep_logs(&data.join("logs"), &p.run);
+                return Err(e);
+            }
+        };
+        editor.page = Some(page);
         Ok(editor)
     }
 
@@ -950,6 +962,28 @@ fn ax_lines(page: &mut Page, to: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn front_title() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+    let mut buf = [0u16; 256];
+    let n = unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return String::new();
+        }
+        GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+    };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+#[cfg(not(windows))]
+fn front_title() -> String {
+    String::new()
+}
+
 /// A person adds a project to the Codex app's empty list: "Choose project" opens a dialog that asks for a name and a folder
 /// on this computer, which the system's folder panel picks (there "/" opens the field for a path).
 fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<String> {
@@ -975,47 +1009,68 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
     page.type_text(project)?;
     sleep(Duration::from_secs(1));
     ax_lines(page, &run.join("ax-dialog.txt"));
-    let add = page.ax_click(&["button"], "Add")?;
-    sleep(Duration::from_secs(4));
-    if let Some(list) = std::env::var_os("WINDOWS") {
-        if let Ok(o) = Command::new(list).output() {
-            let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+    let added = format!("Remove {project}");
+    let mut ok = false;
+    for attempt in 1..=3 {
+        let add = page.ax_click(&["button"], "Add")?;
+        if OS == "windows" {
+            // The folder picker is the system's: a path in its name field and Enter go into the folder, a second Enter picks it.
+            let until = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < until && front_title() != "Select Project Root" {
+                sleep(Duration::from_millis(250));
+            }
+            sleep(Duration::from_millis(500));
+            screenshot(&run.join("picker0.png"));
+            person.type_text(&folder.to_string_lossy())?;
+            sleep(Duration::from_secs(1));
+            screenshot(&run.join("picker1.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(3));
+            screenshot(&run.join("picker2.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(3));
+            screenshot(&run.join("picker3.png"));
+        } else {
+            sleep(Duration::from_secs(4));
+            if let Some(list) = std::env::var_os("WINDOWS") {
+                if let Ok(o) = Command::new(list).output() {
+                    let _ = fs::write(run.join("windows-add.txt"), o.stdout);
+                }
+            }
+            screenshot(&run.join("picker0.png"));
+            mac_allow(run);
+            screenshot(&run.join("picker1.png"));
+            person.go_to_folder()?;
+            sleep(Duration::from_secs(2));
+            screenshot(&run.join("picker-goto.png"));
+            person.type_text(&folder.to_string_lossy())?;
+            sleep(Duration::from_secs(1));
+            screenshot(&run.join("picker2.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(2));
+            screenshot(&run.join("picker3.png"));
+            person.enter()?;
+            sleep(Duration::from_secs(3));
+            screenshot(&run.join("picker4.png"));
         }
-    }
-    if OS == "windows" {
-        // The folder picker is the system's: a path in its name field and Enter go into the folder, a second Enter picks it.
-        screenshot(&run.join("picker0.png"));
-        person.type_text(&folder.to_string_lossy())?;
+        ax_lines(page, &run.join("ax-folder.txt"));
+        ok = wait(page, "button", &added, 5)?;
+        log += &format!("try {attempt}: Add clicked {add}, folder added: {ok}\n");
+        if ok || !has(page, "button", "Add")? {
+            break;
+        }
         sleep(Duration::from_secs(1));
-        screenshot(&run.join("picker1.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(3));
-        screenshot(&run.join("picker2.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(3));
-        screenshot(&run.join("picker3.png"));
-    } else {
-        screenshot(&run.join("picker0.png"));
-        mac_allow(run);
-        screenshot(&run.join("picker1.png"));
-        person.go_to_folder()?;
-        sleep(Duration::from_secs(2));
-        screenshot(&run.join("picker-goto.png"));
-        person.type_text(&folder.to_string_lossy())?;
-        sleep(Duration::from_secs(1));
-        screenshot(&run.join("picker2.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(2));
-        screenshot(&run.join("picker3.png"));
-        person.enter()?;
-        sleep(Duration::from_secs(3));
-        screenshot(&run.join("picker4.png"));
     }
-    ax_lines(page, &run.join("ax-folder.txt"));
+    if !ok {
+        bail!("the Codex app never added {}:\n{log}", folder.display());
+    }
     let create = page.ax_click(&["button"], "Create project")?;
-    log += &format!("Add clicked {add}, Create project clicked {create}\n");
+    log += &format!("Create project clicked {create}\n");
     sleep(Duration::from_secs(3));
     ax_lines(page, &run.join("ax-after-add.txt"));
+    if let Some((_, shown, _)) = page.ax()?.into_iter().find(|(r, n, _)| r == "StaticText" && n.contains("ChatGPT") && (n.starts_with('/') || n.contains(":\\"))) {
+        bail!("the Codex app used {shown} instead of {}:\n{log}", folder.display());
+    }
     // It asks whether to trust the folder.
     let trusted = page.ax_click(&["button"], "Trust folder")?;
     log += &format!("Trust folder clicked {trusted}\n");
@@ -1098,7 +1153,16 @@ fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, fold
                 // 26.1209 on macOS opens on an empty project list whatever --open-project said.
                 log += &codex_add_project(page, run, project, person, folder)?;
                 fs::write(run.join("steps.txt"), &log)?;
-                if !page.ax_click(&["button"], &new)? {
+                let until = Instant::now() + Duration::from_secs(15);
+                let mut started = false;
+                while Instant::now() < until {
+                    if page.ax_click(&["button"], &new)? {
+                        started = true;
+                        break;
+                    }
+                    sleep(Duration::from_millis(500));
+                }
+                if !started {
                     bail!("the Codex app lists no {project}:\n{log}");
                 }
             }
@@ -1266,19 +1330,23 @@ impl Page {
     fn widen_chat(&mut self) -> Result<()> {
         let at = self.eval(
             "(() => { const i = document.querySelector('.interactive-input-part'), a = document.querySelector('.part.auxiliarybar'); \
-               if (!i || !a || i.getBoundingClientRect().width >= 200) return null; \
+               if (!i || !a) return null; \
+               const w = i.getBoundingClientRect().width; \
+               if (w >= 380) return null; \
                const l = a.getBoundingClientRect().left; \
                const s = [...document.querySelectorAll('.monaco-sash.vertical')].map(e => e.getBoundingClientRect()).filter(r => r.height > 100) \
                  .sort((p, q) => Math.abs(p.x + p.width / 2 - l) - Math.abs(q.x + q.width / 2 - l))[0]; \
-               return s ? [s.x + s.width / 2, s.y + s.height / 2] : null; })()",
+               return s ? [s.x + s.width / 2, s.y + s.height / 2, Math.min(260, Math.ceil(420 - w))] : null; })()",
         )?;
-        let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else { return Ok(()) };
+        let (Some(x), Some(y), Some(drag)) = (at[0].as_f64(), at[1].as_f64(), at[2].as_f64()) else { return Ok(()) };
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
         self.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }))?;
-        for dx in (10..=200).step_by(10) {
-            self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x - f64::from(dx), "y": y, "buttons": 1 }))?;
+        let steps = (drag / 10.0).ceil() as i32;
+        for i in 1..=steps {
+            let dx = (f64::from(i) * 10.0).min(drag);
+            self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x - dx, "y": y, "buttons": 1 }))?;
         }
-        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x - 200.0, "y": y, "button": "left", "clickCount": 1 }))?;
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x - drag, "y": y, "button": "left", "clickCount": 1 }))?;
         Ok(())
     }
 
@@ -1938,13 +2006,18 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut daemon = crate::daemon(args, &p)?;
     sleep(Duration::from_secs(2));
     let mut cmd = Command::new(&exe);
+    let mut vscode_logs = None;
     let launch = if matches!(app.source, Source::VsCode) {
         let (data, named) = vscode_data(&p.home)?;
+        if !named && args.real_home && OS == "windows" {
+            let _ = fs::remove_dir_all(&data);
+        }
         vscode_setup(&data, &url)?;
         hackatime(&exe, &args.kairosd, &p)?;
         if named {
             cmd.arg(format!("--user-data-dir={}", data.display()));
         }
+        vscode_logs = Some(data.join("logs"));
         harness::Launch::default()
     } else {
         (h.prepare)(&p.home, &p.project, &url, "latest")?
@@ -2204,6 +2277,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     }
     if drove.is_err() {
         keep_logs(&p.home, &p.run);
+        if let Some(logs) = &vscode_logs {
+            keep_logs(logs, &p.run);
+        }
         if cfg!(windows) && app.id == "opencode-desktop" {
             if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                 keep_logs(&local.join("rune-opencode.stable").join("Logs"), &p.run);

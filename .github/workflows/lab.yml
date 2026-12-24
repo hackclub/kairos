@@ -28,7 +28,7 @@ env:
   # Non-empty: on Windows the lab's window shows the title the agent sets, as a person's terminal would (WSL runs always do).
   TITLES: ''
   # A VS Code version for the editor runs, empty for the newest.
-  VSCODE: '1.149.0'
+  VSCODE: ''
   # Non-empty: only each run's first turns, with no credit check, for trying a fix in a minute.
   QUICK: ''
   # The lines are split over up to this many jobs per system, which run at the same time.
