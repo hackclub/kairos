@@ -7,7 +7,7 @@ permissions:
   actions: read
 env:
   BEFORE: 51649179143
-  AFTER: 51677178309
+  AFTER: 51679190631
 jobs:
   held:
     runs-on: windows-latest
@@ -15,13 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [elevated, notify, notify1]
-        build: [served, before, after]
-        exclude:
-          - { case: notify, build: before }
-          - { case: notify, build: served }
-          - { case: notify1, build: before }
-          - { case: notify1, build: served }
+        case: [elevated, piped, wsl1, vscode, share]
+        build: [after]
     steps:
       - uses: actions/checkout@v4
       - name: download the build
@@ -39,12 +34,11 @@ jobs:
       - uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
-          wsl-version: ${{ matrix.case == 'notify1' && 1 || 2 }}
+          wsl-version: ${{ matrix.case == 'wsl1' && 1 || 2 }}
           additional-packages: git
       - shell: pwsh
-        run: ./held.ps1 -Case ${{ matrix.case == 'notify1' && 'notify' || matrix.case }} -Exe dist/kairosd.exe -Label ${{ matrix.build }}
+        run: ./held.ps1 -Case ${{ matrix.case == 'wsl1' && 'piped' || matrix.case }} -Exe dist/kairosd.exe -Label ${{ matrix.build }}
   idle:
-    if: false
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
