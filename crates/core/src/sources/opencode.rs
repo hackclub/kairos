@@ -814,6 +814,7 @@ impl OpenCode {
                         permissions: None,
                         text_hash: prompt_hash(sid, &u.text),
                         sent: u.sent.map(secs),
+                        sent_from: None,
                     },
                 });
             }
@@ -959,6 +960,7 @@ impl Source for OpenCode {
         let ms = (t * 1000.0) as i64;
         self.since = Some(ms);
         self.cursor = ms;
+        self.t3.read_all();
     }
 
     fn restore(&mut self, state: &Value) {

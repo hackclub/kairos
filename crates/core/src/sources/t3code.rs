@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::antigravity;
 use super::tail::real;
-use crate::event::{App, Kind};
+use crate::event::{App, Kind, SentFrom};
 
 // T3 Code runs Claude Code, Codex, Pi and Antigravity, so the transcript shows one kind of prompt whether a
 // person typed it in the app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's
@@ -190,22 +190,27 @@ const ITEMS: &str = "
                     json_type(m.payload_json, '$.senderThreadId'), json_type(i.payload_json, '$.senderThreadId'),
                     json_type(m.payload_json, '$.linkedSender'), json_type(i.payload_json, '$.linkedSender'),
                     json_type(m.payload_json, '$.idleCompaction'), json_type(i.payload_json, '$.idleCompaction')),
-           (julianday(json_extract(m.payload_json, '$.createdAt')) - 2440587.5) * 86400.0
+           (julianday(json_extract(m.payload_json, '$.createdAt')) - 2440587.5) * 86400.0,
+           json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
     FROM orchestration_v2_projection_provider_threads p
     LEFT JOIN orchestration_v2_projection_turn_items i ON i.provider_thread_id = p.provider_thread_id AND i.type = 'user_message'
     LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(i.payload_json, '$.messageId')
-    WHERE json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?1";
+    WHERE ?1 IS NULL OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?1";
 
 // A new session's id reaches T3 Code's store a moment after Claude Code writes the first prompt down.
 const WAIT: Duration = Duration::from_millis(500);
 const TRIES: usize = 4;
 const FRESH_SECS: f64 = 15.0;
+// A message is in the store well within this of being sent.
+const STORED_SECS: f64 = 60.0;
 
+#[derive(Clone)]
 struct Item {
     at: f64,
     typed: Option<bool>,
     /// Another agent, a schedule or T3 Code itself sent it.
     agent: bool,
+    phone: bool,
     /// When the person sent it. One sent while the agent works waits in T3 Code's queue until `at`.
     sent: Option<f64>,
 }
@@ -213,14 +218,16 @@ struct Item {
 pub struct T3Code {
     dbs: Vec<PathBuf>,
     unknown: HashSet<String>,
+    /// Every session's messages and when they were read. See `read_all`.
+    all: Option<(f64, HashMap<String, Vec<Item>>)>,
 }
 
 impl T3Code {
     pub fn new(dbs: Vec<PathBuf>) -> T3Code {
-        T3Code { dbs, unknown: HashSet::new() }
+        T3Code { dbs, unknown: HashSet::new(), all: None }
     }
 
-    /// Whether the prompt an agent got at `ts` in `session` is one a person typed in the T3 Code app. `after` is the
+    /// Whether the prompt an agent got at `ts` in `session` is one a person typed in the T3 Code app, on this device or a phone. `after` is the
     /// prompt before it in the session. `None` when T3 Code's store does not say: no store, a layout this does not
     /// know, a session it never heard of, or a store it has locked.
     pub fn typed(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
@@ -231,6 +238,19 @@ impl T3Code {
     /// T3 Code started them.
     pub fn typed_now(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
         self.check(session, after, ts, false)
+    }
+
+    /// Reads every session at once, for going through old logs: finding one session's messages reads the whole store.
+    pub(crate) fn read_all(&mut self) {
+        let at = super::tail::now();
+        let mut all = HashMap::new();
+        for db in self.dbs.iter().rev() {
+            match sessions(db, None) {
+                Ok(found) => all.extend(found),
+                Err(_) => return,
+            }
+        }
+        self.all = Some((at, all));
     }
 
     /// Whether T3 Code's store knows `session`, without waiting.
@@ -263,6 +283,9 @@ impl T3Code {
     }
 
     fn items(&mut self, session: &str, ts: f64, wait: bool) -> Option<Vec<Item>> {
+        if let Some((_, all)) = self.all.as_ref().filter(|(at, _)| ts < at - STORED_SECS) {
+            return all.get(session).cloned();
+        }
         if self.unknown.contains(session) {
             return None;
         }
@@ -307,9 +330,14 @@ impl FromApp {
         FromApp { t3: T3Code::new(dbs), used: HashMap::new() }
     }
 
+    /// See `T3Code::read_all`.
+    pub fn read_all(&mut self) {
+        self.t3.read_all();
+    }
+
     /// `thread` is what T3 Code's store calls the session, when that isn't its id.
     pub fn note(&mut self, ts: f64, kind: &mut Kind, thread: Option<&str>) {
-        let Kind::Prompt { session, via: via @ None, sent, .. } = kind else { return };
+        let Kind::Prompt { session, via: via @ None, sent, sent_from, .. } = kind else { return };
         let wait = self.t3.running();
         let Some(items) = self.t3.items(thread.unwrap_or(session), ts, wait) else { return };
         // Antigravity's times are whole seconds.
@@ -318,7 +346,11 @@ impl FromApp {
         if self.used.insert(session.clone(), item.at) == Some(item.at) || item.typed != Some(true) {
             return;
         }
-        *via = Some(App::T3Code);
+        if item.phone {
+            *sent_from = Some(SentFrom::Phone);
+        } else {
+            *via = Some(App::T3Code);
+        }
         if sent.is_none() {
             *sent = item.sent.filter(|at| *at < ts - 1.0);
         }
@@ -327,31 +359,36 @@ impl FromApp {
 
 // The user messages T3 Code sent into the provider session `session`, oldest first. `None` when it has no such session.
 fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
+    Ok(sessions(db, Some(session))?.remove(session))
+}
+
+// The user messages T3 Code sent into each provider session, or only into `session`.
+fn sessions(db: &Path, session: Option<&str>) -> rusqlite::Result<HashMap<String, Vec<Item>>> {
+    let mut out: HashMap<String, Vec<Item>> = HashMap::new();
     if !db.exists() {
-        return Ok(None);
+        return Ok(out);
     }
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(Duration::from_millis(250))?;
     let mut stmt = conn.prepare(ITEMS)?;
     let rows = stmt.query_map([session], |r| {
-        Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<f64>>(4)?))
+        let item = (r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<f64>>(4)?);
+        Ok((r.get::<_, Option<String>>(5)?, item))
     })?;
-    let mut known = false;
-    let mut out = Vec::new();
     for row in rows {
-        let (at, by, source, other, sent) = row?;
-        known = true;
+        let (Some(session), (at, by, source, other, sent)) = row? else { continue };
+        let items = out.entry(session).or_default();
         // A provider thread with no user message yet comes back as one row of nulls.
         let Some(at) = at else { continue };
         let typed = match (by.as_deref(), source.as_deref()) {
-            (Some(by), Some(source)) => Some(by == "user" && source == "web" && other.is_none()),
+            (Some(by), Some(source)) => Some(by == "user" && matches!(source, "web" | "mobile") && other.is_none()),
             _ => None,
         };
         let agent = by.as_deref().is_some_and(|by| by != "user") || other.is_some();
-        out.push(Item { at, typed, agent, sent });
+        items.push(Item { at, typed, agent, phone: source.as_deref() == Some("mobile"), sent });
     }
-    out.sort_by(|a, b| a.at.total_cmp(&b.at));
-    Ok(known.then_some(out))
+    out.values_mut().for_each(|items| items.sort_by(|a, b| a.at.total_cmp(&b.at)));
+    Ok(out)
 }
 
 // The message behind a prompt was sent before `ts` and after the prompt before it, unless it waited in the queue behind
@@ -490,7 +527,7 @@ pub(crate) mod tests {
         s.message("p1", 520, "user", "web", "");
         let mut app = FromApp::new(vec![s.path.clone()]);
         let mut note = |session: &str, thread: Option<&str>, at: u32, via: Option<App>| {
-            let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent: None };
+            let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent: None, sent_from: None };
             app.note(secs(at), &mut kind, thread);
             let Kind::Prompt { via, sent, .. } = kind else { unreachable!() };
             (via, sent.map(|t| (t - secs(0)).round()))
@@ -507,9 +544,12 @@ pub(crate) mod tests {
         assert_eq!(note("ses_1", None, 401, Some(App::CodexApp)), (Some(App::CodexApp), None));
         assert_eq!(note("header-id", Some("ses_1"), 11, None), (Some(App::T3Code), None), "Pi's is the path of its log");
         let mut app = FromApp::new(vec![s.path.clone()]);
-        let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None };
+        let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
         app.note(secs(520 + 3600), &mut kind, None);
         assert!(matches!(kind, Kind::Prompt { via: None, .. }), "resumed in a terminal an hour later");
+        let mut app = FromApp::new(vec![s.path.clone()]);
+        app.note(secs(201), &mut kind, None);
+        assert!(matches!(kind, Kind::Prompt { via: None, sent_from: Some(SentFrom::Phone), .. }));
     }
 
     #[test]
@@ -558,6 +598,20 @@ pub(crate) mod tests {
         assert_eq!(titled("twin / Add tests", &all), here("/a/twin"), "the thread tells two of the same name apart");
         assert_eq!(titled("twin / Something else", &all), Titled::Unknown);
         assert_eq!(titled("other / Fix the login", &all), Titled::Unknown);
+    }
+
+    #[test]
+    fn old_prompts_are_checked_against_one_read_of_the_store() {
+        let mut s = store("all");
+        s.thread("p1", "s1");
+        s.message("p1", 10, "user", "mobile", "");
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        t3.read_all();
+        assert_eq!((t3.typed("s1", None, secs(11)), t3.typed("s2", None, secs(11))), (Some(true), None));
+        s.message("p1", 30, "agent", "mcp", "");
+        assert_eq!(t3.typed("s1", None, secs(31)), Some(true), "from the one read");
+        t3.all.as_mut().unwrap().0 = secs(40);
+        assert_eq!(t3.typed("s1", None, secs(31)), Some(false), "too close to that read, so looked up");
     }
 
     #[test]
@@ -651,7 +705,6 @@ pub(crate) mod tests {
             ("agent", "provider", ""),
             ("agent", "server", ""),
             ("system", "server", ""),
-            ("user", "mobile", ""),
             ("user", "mcp", ""),
             ("user", "server", ""),
             ("user", "web", r#","scheduledTaskId":"task-1""#),

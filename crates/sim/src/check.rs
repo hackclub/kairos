@@ -177,6 +177,7 @@ fn class_label(c: &str) -> &'static str {
         "terminal" => "Terminal",
         "bridge" => "Bridging time",
         "trip" => "Trips",
+        "remote" => "Phone and web",
         _ => "Other",
     }
 }

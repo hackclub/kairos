@@ -8,7 +8,7 @@ use chrono_tz::Tz;
 use kairos_core::credit::Rule;
 use kairos_core::event::Event;
 
-const PRIORITY: &[&str] = &["typing", "editing", "terminal", "testing", "reading", "bridge", "trip"];
+const PRIORITY: &[&str] = &["typing", "editing", "terminal", "testing", "reading", "bridge", "trip", "remote"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {

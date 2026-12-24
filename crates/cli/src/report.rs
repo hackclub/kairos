@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use kairos_core::credit::{agent_runtime, credit_v6_with, credit_v7_with, credit_v8_with, credit_v9_with, credit_v10_with, credit_v11_with, credit_v12_with, credit_v13_with, credit_v14_with, credit_v15_with, credit_v16_with, credit_v17_with, total_credit_secs, unattributed_ai_secs, CreditClass, Rule, V6Params};
+use kairos_core::credit::{agent_runtime, credit_v6_with, credit_v7_with, credit_v8_with, credit_v9_with, credit_v10_with, credit_v11_with, credit_v12_with, credit_v13_with, credit_v14_with, credit_v15_with, credit_v16_with, credit_v17_with, credit_v18_with, total_credit_secs, unattributed_ai_secs, CreditClass, Rule, V6Params};
 use kairos_core::event::{load_events, log_files, verify_chain, Event, GENESIS};
 use kairos_core::{paths, total_secs};
 use anyhow::{bail, Context, Result};
@@ -60,11 +60,11 @@ fn parse(args: &[String], allow_json: bool) -> Result<Opts> {
                 let v = inline.or_else(|| it.next().cloned()).context("--date needs a value")?;
                 o.date = Some(NaiveDate::parse_from_str(&v, "%Y-%m-%d").context("--date must be YYYY-MM-DD")?);
             }
-            other => bail!("unknown argument {other:?}\nusage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9|v10|v11|v12|v13|v14|v15|v16|v17] [--json [--spans [--tune KEY=VALUE]...]] | kairos verify [--date YYYY-MM-DD]"),
+            other => bail!("unknown argument {other:?}\nusage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9|v10|v11|v12|v13|v14|v15|v16|v17|v18] [--json [--spans [--tune KEY=VALUE]...]] | kairos verify [--date YYYY-MM-DD]"),
         }
     }
-    if tuned && !(o.spans && matches!(o.rule, Rule::V6 | Rule::V7 | Rule::V8 | Rule::V9 | Rule::V10 | Rule::V11 | Rule::V12 | Rule::V13 | Rule::V14 | Rule::V15 | Rule::V16 | Rule::V17)) {
-        bail!("--tune needs --spans and a rule from v6 to v17");
+    if tuned && !(o.spans && matches!(o.rule, Rule::V6 | Rule::V7 | Rule::V8 | Rule::V9 | Rule::V10 | Rule::V11 | Rule::V12 | Rule::V13 | Rule::V14 | Rule::V15 | Rule::V16 | Rule::V17 | Rule::V18)) {
+        bail!("--tune needs --spans and a rule from v6 to v18");
     }
     Ok(o)
 }
@@ -81,6 +81,7 @@ struct ClassSecs {
     web_agent: f64,
     bridging: f64,
     trips: f64,
+    remote: f64,
 }
 
 impl ClassSecs {
@@ -96,6 +97,7 @@ impl ClassSecs {
             CreditClass::Docs => self.docs += secs,
             CreditClass::Bridge => self.bridging += secs,
             CreditClass::Trip => self.trips += secs,
+            CreditClass::Remote => self.remote += secs,
         }
     }
 }
@@ -140,7 +142,8 @@ fn summarize(date: String, events: &[Event], rule: Rule) -> Summary {
                 + by_class.docs
                 + by_class.web_agent
                 + by_class.bridging
-                + by_class.trips,
+                + by_class.trips
+                + by_class.remote,
             by_class,
         })
         .collect();
@@ -193,6 +196,7 @@ fn print_spans(o: &Opts) -> Result<()> {
         Rule::V15 => credit_v15_with(&events, &o.tune),
         Rule::V16 => credit_v16_with(&events, &o.tune),
         Rule::V17 => credit_v17_with(&events, &[], &o.tune),
+        Rule::V18 => credit_v18_with(&events, &[], &o.tune),
         rule => rule.apply(&events),
     };
     println!("{}", serde_json::to_string(&credits)?);

@@ -101,6 +101,17 @@ pub enum App {
     Unknown,
 }
 
+/// What a person sent a prompt from when it wasn't the agent's own window, as the harness names it. Only these names leave the computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SentFrom {
+    Phone,
+    Web,
+    /// The harness doesn't say.
+    #[serde(other)]
+    Other,
+}
+
 /// How freely the agent could act when the prompt was sent, as the harness names it. Only these names leave the computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -195,6 +206,9 @@ pub enum Kind {
         /// works can wait in a queue and be written when it is delivered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sent: Option<f64>,
+        /// Set when it came from another device or app than the agent runs in, like a phone. See `credit_v18`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_from: Option<SentFrom>,
     },
     AgentStart {
         session: String,
@@ -409,6 +423,22 @@ pub enum Kind {
         at: f64,
         to: String,
     },
+    /// A prompt an older kairosd recorded without saying it came from another device, or not at all, found in the agent's
+    /// log later. `at` is the `ts` it has or would have had, `reply_at` and `reply_words` the reply before it. Adds no
+    /// time on its own, only through `credit::with_late` once it is approved.
+    LatePrompt {
+        at: f64,
+        session: String,
+        words: usize,
+        pasted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent: Option<f64>,
+        sent_from: SentFrom,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_words: Option<usize>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -479,6 +509,7 @@ impl Kind {
             Kind::Frame { .. } => "frame",
             Kind::FrameDeleted { .. } => "frame_deleted",
             Kind::FrameProject { .. } => "frame_project",
+            Kind::LatePrompt { .. } => "late_prompt",
             Kind::Unknown => "unknown",
         }
     }

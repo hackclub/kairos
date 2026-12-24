@@ -189,6 +189,7 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
                     permissions: None,
                     text_hash: prompt_hash(&t.session, &prompt),
                     sent: None,
+                    sent_from: None,
                 },
             });
         }

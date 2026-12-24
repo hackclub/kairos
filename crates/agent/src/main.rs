@@ -15,6 +15,7 @@ mod http;
 mod ingest;
 mod instance;
 mod labels;
+mod late;
 mod log;
 mod logs;
 mod platform;
@@ -165,6 +166,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     labels::init(&dir);
     frames::init(&dir);
     logs::spawn(tx.clone(), wtx.clone(), dir.join("sources.json"), excluded.clone(), sessions.clone(), shadow.clone(), status.clone());
+    late::spawn(dir.clone(), tx.clone());
     upload::spawn(dir.clone(), status.clone(), tx.clone());
     machine::spawn(tx.clone());
     exclusions::report(excluded.clone(), tx.clone());
@@ -219,6 +221,15 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--watch-update") {
         update::watch();
         return ExitCode::SUCCESS;
+    }
+    if std::env::args().nth(1).as_deref() == Some(late::ARG) {
+        return match late::print() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("kairosd: {e:#}");
+                ExitCode::from(1)
+            }
+        };
     }
     if std::env::args().nth(1).as_deref() == Some("--watchdog") {
         watchdog::run();

@@ -260,6 +260,7 @@ impl Log {
                 permissions: None,
                 text_hash: prompt_hash(&self.session, text),
                 sent: sent.filter(|s| *s < h.ts),
+                sent_from: None,
             },
         });
     }

@@ -8,7 +8,7 @@ use super::claude_history::History;
 use super::t3code::{woke_thread, Accounts, T3Code};
 use super::wsl::windows_path;
 use super::{string_words, work, words, Found, Source, Tail};
-use crate::event::{App, Ask, Kind, Permissions};
+use crate::event::{App, Ask, Kind, Permissions, SentFrom};
 use crate::parse::{timestamp, unwrap_pastes, user_line, UserLine};
 use crate::project::project_of;
 use crate::remote::Remote;
@@ -72,6 +72,7 @@ const COWORK: &str = "local-agent-mode-sessions";
 const PROOF_WAIT: f64 = 10.0;
 // An API error can be the last line of a turn. Agents were seen carrying on after one (after `/login`, say) within 40 s.
 const ERROR_WAIT: f64 = 60.0;
+const REMOTE_KEPT: usize = 16;
 // The model answers a wake-up within seconds (6 minutes at the longest in one person's logs), and a skill's text follows its command at once.
 const WAKE_WAIT: f64 = 600.0;
 const COMMAND_WAIT: f64 = 5.0;
@@ -149,6 +150,9 @@ struct Turn {
     woke: Option<f64>,
     // A slash command a person typed, until the text its skill or command injects shows the agent has work to do.
     command: Option<(f64, Value, String)>,
+    // When the last few messages came in over Remote Control. Claude Code notes the text of one queued in the terminal and
+    // leaves it out for these.
+    remote: Vec<f64>,
 }
 
 impl Turn {
@@ -161,6 +165,7 @@ impl Turn {
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
             "t3_prompt": self.t3_prompt, "open": self.open, "resumable": self.resumable, "woke": self.woke,
+            "remote": self.remote,
         })
     }
 
@@ -172,6 +177,7 @@ impl Turn {
             open: v.get("open").and_then(Value::as_bool).unwrap_or(true),
             resumable: v.get("resumable").and_then(Value::as_bool).unwrap_or(false),
             woke: v.get("woke").and_then(Value::as_f64),
+            remote: v.get("remote").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect(),
             last_ts: v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0),
             reply_words: v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize,
             tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
@@ -199,6 +205,7 @@ impl Turn {
             restoring: std::mem::take(&mut self.restoring),
             asks: std::mem::take(&mut self.asks),
             t3_prompt: self.t3_prompt,
+            remote: std::mem::take(&mut self.remote),
             resumable: self.resumable,
             open: true,
             ..Turn::default()
@@ -535,13 +542,18 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
     turn.cwd = cwd;
     answered(turn, e, ts, out);
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+    if ty == "queue-operation" && e.get("operation").and_then(Value::as_str) == Some("enqueue") && e.get("content").is_none() {
+        turn.remote.push(ts);
+        turn.remote.drain(..turn.remote.len().saturating_sub(REMOTE_KEPT));
+        return;
+    }
     match user_line(e) {
         UserLine::Prompt(text) => {
             let last = turn.last_ts;
             turn.close(last.min(ts), out);
             turn.woke = None;
             turn.command = None;
-            if sdk(e) && !typed {
+            if sdk(e) && !typed && sent_from(turn, e, ts).is_none() {
                 turn.resumable = false;
                 return;
             }
@@ -677,10 +689,12 @@ fn prompt(turn: &Turn, e: &Value, text: &str, ts: f64, sent: Option<f64>, origin
     let (words, pasted) = prompt_stats(text);
     let shape = Some(prompt_shape(text));
     let text_hash = prompt_hash(&session, text);
+    let sent_from = sent_from(turn, e, ts);
+    let via = typed_in_desktop(e, origin).filter(|_| sent_from.is_none());
     Found {
         ts,
         cwd: turn.start(),
-        kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via: typed_in_desktop(e, origin), permissions: permissions(e), text_hash, sent },
+        kind: Kind::Prompt { words, pasted, model: None, session, shape, version: version(e), via, permissions: permissions(e), text_hash, sent, sent_from },
     }
 }
 
@@ -717,6 +731,28 @@ fn sent_at(e: &Value, ts: f64) -> Option<f64> {
 fn typed_in_desktop(e: &Value, origin: &str) -> Option<App> {
     let desktop = matches!(e.get("entrypoint").and_then(Value::as_str), Some("claude-desktop" | "claude-desktop-3p"));
     (desktop && e.pointer(origin).and_then(Value::as_str) == Some("human")).then_some(App::ClaudeDesktop)
+}
+
+// A session the desktop app runs names the Claude app a prompt was sent from. One in a terminal doesn't, but a message
+// that came in over Remote Control never runs as a slash command, and one sent while the agent worked was queued without
+// its text.
+fn sent_from(turn: &Turn, e: &Value, ts: f64) -> Option<SentFrom> {
+    let text = |p: &str| e.pointer(p).and_then(Value::as_str);
+    match text("/clientPlatform").or_else(|| text("/attachment/clientPlatform")) {
+        Some("ios" | "android") => return Some(SentFrom::Phone),
+        Some("web_claude_ai") => return Some(SentFrom::Web),
+        Some(_) => return None,
+        None => {}
+    }
+    if text("/entrypoint") != Some("cli") {
+        return None;
+    }
+    let remote = if text("/attachment/type") == Some("queued_command") {
+        text("/attachment/origin/kind") == Some("human") && turn.remote.iter().any(|at| (at - ts).abs() < 0.01)
+    } else {
+        text("/origin/kind") == Some("human") && e.get("queueSkipSlashCommands").and_then(Value::as_bool) == Some(true)
+    };
+    remote.then_some(SentFrom::Other)
 }
 
 // A prompt sent while the agent worked, and whether its line says a person typed it. T3 Code's carry no origin, so only
@@ -776,6 +812,7 @@ impl Source for Claude {
     fn start_at(&mut self, t: f64) {
         self.tail.start_at(t);
         self.cut = Some(t);
+        self.t3.read_all();
     }
 
     fn restore(&mut self, state: &Value) {
@@ -1237,6 +1274,62 @@ mod tests {
         assert_eq!(via(&line("cli", human)), None);
         let queued = r#"{"type":"attachment","entrypoint":"claude-desktop","sessionId":"s1","timestamp":"2026-11-19T10:00:07Z","attachment":{"type":"queued_command","prompt":"also update the docs please","commandMode":"prompt","origin":{"kind":"human"}}}"#;
         assert_eq!(via(queued), Some(App::ClaudeDesktop));
+    }
+
+    #[test]
+    fn a_prompt_sent_over_remote_control_says_from_what() {
+        let from = |l: &str| match &run(&[l])[0].kind {
+            Kind::Prompt { sent_from, via, .. } => (*sent_from, *via),
+            k => panic!("{k:?}"),
+        };
+        let line = |ep: &str, platform: &str| P.replace(r#""type":"user","#, &format!(r#""type":"user","entrypoint":"{ep}","origin":{{"kind":"human"}},"clientPlatform":"{platform}","#));
+        for ep in ["cli", "claude-desktop", "sdk-cli"] {
+            assert_eq!(from(&line(ep, "ios")), (Some(SentFrom::Phone), None), "{ep}");
+            assert_eq!(from(&line(ep, "android")), (Some(SentFrom::Phone), None), "{ep}");
+            assert_eq!(from(&line(ep, "web_claude_ai")), (Some(SentFrom::Web), None), "{ep}");
+        }
+        assert_eq!(from(&line("claude-desktop", "desktop_app")), (None, Some(App::ClaudeDesktop)));
+        assert!(run(&[&line("sdk-cli", "desktop_app")]).is_empty(), "a script's");
+        let queued = r#"{"type":"attachment","entrypoint":"cli","sessionId":"s1","timestamp":"2026-11-19T10:00:07Z","clientPlatform":"ios","attachment":{"type":"queued_command","prompt":"also update the docs please","commandMode":"prompt","origin":{"kind":"human"}}}"#;
+        assert_eq!(from(queued), (Some(SentFrom::Phone), None));
+    }
+
+    // Lines of a 2.1.353 session in a terminal with /remote-control on, prompted from claude.ai and from its own keyboard.
+    #[test]
+    fn a_terminal_session_tells_remote_control_prompts_from_its_own() {
+        let enqueue = |ms: &str, content: &str| format!(r#"{{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-24T01:42:{ms}Z","sessionId":"s1"{content}}}"#);
+        let user = |ms: &str, extra: &str| {
+            format!(r#"{{"type":"user","message":{{"role":"user","content":"please fix the failing parser test now"}},"timestamp":"2026-12-24T01:42:{ms}Z","origin":{{"kind":"human"}},"promptSource":"queued"{extra},"entrypoint":"cli","cwd":"/w/p","sessionId":"s1"}}"#)
+        };
+        let mid = |ms: &str| {
+            format!(r#"{{"attachment":{{"type":"queued_command","prompt":"also update the docs please","commandMode":"prompt","origin":{{"kind":"human"}},"timestamp":"2026-12-24T01:42:{ms}Z","humanTurn":true}},"type":"attachment","timestamp":"2026-12-24T01:42:{ms}Z","entrypoint":"cli","sessionId":"s1"}}"#)
+        };
+        let typed = r#","content":"also update the docs please""#;
+        let lines = [
+            enqueue("00.100", ""),
+            user("00.200", r#","queueSkipSlashCommands":true"#),
+            enqueue("10.426", ""),
+            enqueue("12.738", typed),
+            enqueue("13.000", ""),
+            mid("10.426"),
+            mid("12.743"),
+            mid("13.000"),
+            enqueue("20.000", typed),
+            user("21.000", ""),
+        ];
+        let out = run(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let from: Vec<_> = out.iter().filter_map(|f| if let Kind::Prompt { sent_from, .. } = f.kind { Some(sent_from) } else { None }).collect();
+        assert_eq!(from, [Some(SentFrom::Other), Some(SentFrom::Other), None, Some(SentFrom::Other), None]);
+
+        let mut turn = Turn::default();
+        let feed_one = |turn: &mut Turn, l: &str| {
+            let mut out = Vec::new();
+            feed(turn, &serde_json::from_str(l).unwrap(), false, &mut T3Code::new(Vec::new()), &mut out);
+            out
+        };
+        feed_one(&mut turn, &lines[2]);
+        let mut again = Turn::load(Path::new("/x/s1.jsonl"), &turn.save());
+        assert!(matches!(feed_one(&mut again, &lines[5])[0].kind, Kind::Prompt { sent_from: Some(SentFrom::Other), .. }), "over a restart");
     }
 
     #[test]

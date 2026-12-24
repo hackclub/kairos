@@ -243,6 +243,7 @@ impl Turn {
                 permissions: None,
                 text_hash: prompt_hash(&self.session, text),
                 sent: None,
+                sent_from: None,
             },
         });
     }
@@ -709,6 +710,7 @@ impl Source for Codex {
 
     fn start_at(&mut self, t: f64) {
         self.tail.start_at(t);
+        self.t3.read_all();
         self.listed = true;
         self.seed(self.rollouts(), t);
     }
@@ -1387,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn t3_code_prompts_count_only_when_its_store_shows_them_typed_in_the_app() {
+    fn t3_code_prompts_count_only_when_its_store_shows_a_person_sent_them() {
         let at = |l: &str, s: u32| {
             let v: Value = serde_json::from_str(l).unwrap();
             l.replacen(v["timestamp"].as_str().unwrap(), &format!("2026-11-07T05:{:02}:{:02}Z", s / 60, s % 60), 1)
@@ -1425,7 +1427,7 @@ mod tests {
         lines.extend(turn(70, "nightly scheduled run"));
         lines.extend(turn(90, "second typed prompt"));
         let out = feed_all(&lines, &mut T3Code::new(vec![s.path.clone()]));
-        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt", "agent_start", "reply_done"]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt", "agent_start", "reply_done", "prompt", "agent_start", "reply_done"]);
 
         // A delegated task wake-up steered into a running turn keeps the turn open and does not consume the typed message after it.
         let mut s = super::super::t3code::tests::store("codex-wake");

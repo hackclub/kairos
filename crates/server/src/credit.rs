@@ -39,7 +39,7 @@ const CLOCK_ROOM: f64 = 86_400.0;
 /// Stored spans are split to at most this length so range queries can bound start_ts.
 pub const MAX_SPAN: f64 = 6.0 * 3600.0;
 
-pub const PRIORITY: &[&str] = &["typing", "editing", "terminal", "testing", "making", "reading", "bridge", "trip"];
+pub const PRIORITY: &[&str] = &["typing", "editing", "terminal", "testing", "making", "reading", "bridge", "trip", "remote"];
 
 pub fn local_day(tz: Tz, t: f64) -> NaiveDate {
     DateTime::from_timestamp(t.floor() as i64, 0).map_or(NaiveDate::MIN, |d| d.with_timezone(&tz).date_naive())
@@ -183,22 +183,15 @@ pub async fn t3_turns(c: &(impl GenericClient + Sync), device_id: i64, hosts: &[
     Ok(out)
 }
 
-async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64, update_days: bool) -> Result<()> {
-    let mut phases = crate::util::Phases::new();
-    let tz = lock_user(tx, user_id).await?;
-    phases.mark("lock_user");
-    // An event that names no project is labeled by its session's edits, which can arrive later (credit_v11), so the
-    // credit of an event whose turn or FILL window reaches `from` is stored again from where it begins.
-    let (label_cut, label_agent) = unsettled(tx, device_id, from).await?;
-    phases.mark("unsettled");
-    let cut = (from - SETTLE).min(label_cut);
+/// The events that decide a device's credit after `cut`, and those of the devices whose agents it showed in T3 Code.
+pub async fn load(c: &(impl GenericClient + Sync), device_id: i64, user_id: i64, cut: f64) -> Result<(Vec<Event>, Vec<Vec<Event>>)> {
     // An agent turn that runs at the cut is rewritten from its start (below), and where it ends depends on every event
     // up to TURN_MAX after it.
     let ctx = cut - CONTEXT.max(TURN_MAX_SECS);
-    let hosts = t3_hosts(tx, device_id, user_id, cut - JOIN_CONTEXT).await?;
+    let hosts = t3_hosts(c, device_id, user_id, cut - JOIN_CONTEXT).await?;
     let ctx = if hosts.is_empty() { ctx } else { cut - JOIN_CONTEXT };
     let params: [&(dyn ToSql + Sync); 5] = [&device_id, &ctx, &(ctx - AGENT_CONTEXT), &(ctx - PAUSE_MAX_SECS), &(ctx - EDIT_CONTEXT)];
-    let rows = tx
+    let rows = c
         .query_raw(
             "(SELECT seq, body FROM events WHERE device_id = $1 AND ts < $2 AND kind = 'focus' ORDER BY ts DESC, seq DESC LIMIT 1)
              UNION ALL (SELECT seq, body FROM events WHERE device_id = $1 AND ts >= $4 AND ts < $2 AND kind IN ('pause', 'resume'))
@@ -219,10 +212,38 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
     events.sort_by_key(|e| e.0);
     let events: Vec<Event> = events.into_iter().map(|(_, e)| e).collect();
     let shows_t3 = events.iter().any(|e| matches!(e.kind, Kind::Focus { app: Some(App::T3Code), .. }));
-    let elsewhere: Vec<Vec<Event>> = if shows_t3 { t3_turns(tx, device_id, &hosts, ctx, f64::INFINITY).await? } else { Vec::new() }
+    let elsewhere = if shows_t3 { t3_turns(c, device_id, &hosts, ctx, f64::INFINITY).await? } else { Vec::new() }
         .into_iter()
         .map(|(_, events)| events.into_iter().map(|(_, e)| e).collect())
         .collect();
+    Ok((events, elsewhere))
+}
+
+/// The device's approved late prompts that can matter after `cut`.
+async fn approved(c: &(impl GenericClient + Sync), device_id: i64, cut: f64) -> Result<Vec<Event>> {
+    let rows = c
+        .query(
+            "SELECT e.body FROM late_prompts l JOIN events e ON e.device_id = l.device_id AND e.seq = l.seq
+             WHERE l.device_id = $1 AND l.approved AND e.kind = 'late_prompt' ORDER BY l.seq",
+            &[&device_id],
+        )
+        .await?;
+    let late = rows.into_iter().filter_map(|r| serde_json::from_value(r.get(0)).ok());
+    // Not further back than prompts are loaded, or one that was recorded would look missing.
+    Ok(late.filter(|e: &Event| matches!(e.kind, Kind::LatePrompt { at, .. } if at >= cut - CONTEXT.max(TURN_MAX_SECS))).collect())
+}
+
+async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64, update_days: bool) -> Result<()> {
+    let mut phases = crate::util::Phases::new();
+    let tz = lock_user(tx, user_id).await?;
+    phases.mark("lock_user");
+    // An event that names no project is labeled by its session's edits, which can arrive later (credit_v11), so the
+    // credit of an event whose turn or FILL window reaches `from` is stored again from where it begins.
+    let (label_cut, label_agent) = unsettled(tx, device_id, from).await?;
+    phases.mark("unsettled");
+    let cut = (from - SETTLE).min(label_cut);
+    let (mut events, elsewhere) = load(tx, device_id, user_id, cut).await?;
+    kairos_core::credit::with_late(&mut events, &approved(tx, device_id, cut).await?);
     let n_events = events.len() + elsewhere.iter().map(Vec::len).sum::<usize>();
     phases.mark("load_events");
 
@@ -345,6 +366,7 @@ async fn unsettled(tx: &Transaction<'_>, device_id: i64, from: f64) -> Result<(f
 /// Counts again the devices whose frame edits reached past their rewind allowance (`devices.recount_from`), locked the
 /// way an upload locks its device. One that fails is left for the next run without holding up the rest.
 pub async fn recount_later(st: &crate::St) -> Result<usize> {
+    decided_late(&st.pool).await?;
     let mut after = 0i64;
     let mut done = 0;
     loop {
@@ -360,6 +382,21 @@ pub async fn recount_later(st: &crate::St) -> Result<usize> {
             Err(e) => tracing::warn!(device_id = after, error = format!("{e:#}"), "recount failed"),
         }
     }
+}
+
+/// Has the devices with newly decided late prompts counted again from the first of them.
+async fn decided_late(pool: &deadpool_postgres::Pool) -> Result<()> {
+    pool.get()
+        .await?
+        .execute(
+            "WITH done AS (UPDATE late_prompts SET counted = true WHERE NOT counted RETURNING device_id, seq),
+             since AS (SELECT device_id, min((e.body->>'at')::float8) AS at FROM done JOIN events e USING (device_id, seq)
+                       WHERE jsonb_typeof(e.body->'at') = 'number' GROUP BY device_id)
+             UPDATE devices d SET recount_from = LEAST(d.recount_from, s.at) FROM since s WHERE d.id = s.device_id",
+            &[],
+        )
+        .await?;
+    Ok(())
 }
 
 async fn recount(pool: &deadpool_postgres::Pool, id: i64) -> Result<Option<i64>> {
