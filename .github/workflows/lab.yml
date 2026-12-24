@@ -16,7 +16,14 @@ jobs:
       fail-fast: false
       matrix:
         case: [elevated, piped, wsl1, vscode, share]
-        build: [before]
+        build: [served, before, after]
+        exclude:
+          - { case: piped, build: before }
+          - { case: wsl1, build: before }
+          - { case: vscode, build: before }
+          - { case: piped, build: served }
+          - { case: wsl1, build: served }
+          - { case: vscode, build: served }
     steps:
       - uses: actions/checkout@v4
       - name: download the build
@@ -24,8 +31,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          run=$AFTER; [ "${{ matrix.build }}" = before ] && run=$BEFORE
-          gh run download $run -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+          if [ "${{ matrix.build }}" = served ]; then
+            curl -fsSL https://github.com/hackclub/kairos/releases/download/v0.1.64/kairos-dist-0.1.64.tar.gz | tar -xz
+            mkdir dist && cp windows-x86_64/kairosd.exe dist/
+          else
+            run=$AFTER; if [ "${{ matrix.build }}" = before ]; then run=$BEFORE; fi
+            gh run download $run -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+          fi
       - uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
@@ -34,7 +46,6 @@ jobs:
       - shell: pwsh
         run: ./held.ps1 -Case ${{ matrix.case == 'wsl1' && 'piped' || matrix.case }} -Exe dist/kairosd.exe -Label ${{ matrix.build }}
   idle:
-    if: false
     runs-on: windows-latest
     timeout-minutes: 20
     steps:

@@ -59,10 +59,14 @@ switch ($Case) {
         # kairosd runs as a normal program, the terminal as Administrator.
         $cmd = Join-Path $dir 'start.cmd'
         "set KAIROS_DIR=$dir`r`nwhoami /groups > `"$dir\groups.txt`"`r`n`"$exePath`" > `"$dir\out.txt`" 2>&1" | Set-Content -Encoding ascii $cmd
-        & runas.exe /trustlevel:0x20000 "cmd.exe /c $cmd"
+        # A program whose file is labelled medium starts at medium, whatever starts it.
+        Copy-Item "$env:SystemRoot\System32\cmd.exe" "$dir\normal.exe"
+        & icacls "$dir\normal.exe" /setintegritylevel M | Out-Null
+        Start-Process "$dir\normal.exe" -ArgumentList '/c', $cmd -WindowStyle Hidden
         Start-Sleep 6
         Write-Host "kairosd level: $((Get-Content "$dir\groups.txt" | Select-String 'Mandatory Label') -join ' ')"
         Write-Host "this shell:    $((whoami /groups | Select-String 'Mandatory Label') -join ' ')"
+        if ((Get-Content "$dir\groups.txt" -Raw) -notmatch 'Medium Mandatory') { throw 'kairosd is not running as a normal program' }
         if (-not (Get-Process kairosd -ErrorAction SilentlyContinue)) { Get-Content "$dir\out.txt"; throw 'kairosd did not start' }
         $p = & $hold
         Start-Sleep 8; Show-Wsl 'while held'
