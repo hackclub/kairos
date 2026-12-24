@@ -99,7 +99,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kairos-instance-look-{}", std::process::id()));
         assert!(!super::running(&dir).unwrap());
         assert!(!dir.join("kairosd.pid").exists());
-        let first = super::acquire(&dir).unwrap();
+        let first = super::acquire_within(&dir, std::time::Duration::from_secs(5)).unwrap();
         assert!(super::running(&dir).unwrap());
         drop(first);
         assert!(eventually_free(|| super::running(&dir).unwrap()));
