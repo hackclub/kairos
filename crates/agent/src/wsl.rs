@@ -6,7 +6,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,12 +16,118 @@ use kairos_core::sources::{claude, codex, opencode, Source};
 use serde_json::Value;
 
 use crate::classify::{normalize, Procs, Tree};
+use crate::now;
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
+const FRESH: Duration = Duration::from_secs(2);
+const HOLD: Duration = Duration::from_secs(15);
+const FORGET: Duration = Duration::from_secs(3600);
+const LOOKING_WINDOW: Duration = Duration::from_secs(5);
+const INPUT_WITHIN: f64 = 180.0;
+
+static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
+static PRESENT: AtomicBool = AtomicBool::new(true);
 
 pub const ROOT: u32 = 0;
+
+pub fn saw_input(t: f64) {
+    LAST_INPUT.fetch_max(t.to_bits(), Ordering::Relaxed);
+    PRESENT.store(true, Ordering::Relaxed);
+}
+
+pub fn set_present(on: bool) {
+    PRESENT.store(on, Ordering::Relaxed);
+}
+
+fn input_active() -> bool {
+    if !PRESENT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let last = f64::from_bits(LAST_INPUT.load(Ordering::Relaxed));
+    if last > 0.0 {
+        return now() - last <= INPUT_WITHIN;
+    }
+    #[cfg(windows)]
+    if let Some(ms) = crate::platform::idle_ms() {
+        return f64::from(ms) / 1000.0 <= INPUT_WITHIN;
+    }
+    true
+}
+
+struct Entry {
+    at: Option<Instant>,
+    looked: Instant,
+    heard: Option<Instant>,
+    got: Option<Shown>,
+    asking: bool,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: Vec<(Target, Entry)>,
+}
+
+impl Cache {
+    fn poll(&mut self, target: &Target, at: Instant, active: bool) -> (Option<Shown>, bool) {
+        self.entries.retain(|(_, e)| e.asking || at.saturating_duration_since(e.looked) < FORGET);
+        let i = self.entries.iter().position(|(k, _)| k == target).unwrap_or_else(|| {
+            self.entries.push((target.clone(), Entry { at: None, looked: at, heard: None, got: None, asking: false }));
+            self.entries.len() - 1
+        });
+        let e = &mut self.entries[i].1;
+        e.looked = at;
+        if !active {
+            return (e.got.clone(), false);
+        }
+        if e.heard.is_some_and(|h| at.saturating_duration_since(h) >= HOLD) {
+            e.got = None;
+        }
+        let spawn = !e.asking && e.at.is_none_or(|t| at.saturating_duration_since(t) >= FRESH);
+        if spawn {
+            e.asking = true;
+        }
+        (e.got.clone(), spawn)
+    }
+
+    fn finish(&mut self, target: &Target, done: Instant, result: Option<Shown>) {
+        if let Some((_, e)) = self.entries.iter_mut().find(|(k, _)| k == target) {
+            e.at = Some(done);
+            e.asking = false;
+            if result.is_some() {
+                e.heard = Some(done);
+                e.got = result;
+            } else if e.heard.is_none_or(|h| done.saturating_duration_since(h) >= HOLD) {
+                e.got = None;
+            }
+        }
+    }
+
+    fn looking(&self, at: Instant) -> bool {
+        self.entries
+            .iter()
+            .any(|(_, e)| e.asking && e.got.is_none() && at.saturating_duration_since(e.looked) < LOOKING_WINDOW)
+    }
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache { entries: Vec::new() });
+
+pub fn looking() -> bool {
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).looking(Instant::now())
+}
+
+pub fn shown(target: &Target) -> Option<Shown> {
+    let (got, spawn) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).poll(target, Instant::now(), input_active());
+    if spawn {
+        let t = target.clone();
+        thread::spawn(move || {
+            let result = inspect(&t);
+            CACHE.lock().unwrap_or_else(PoisonError::into_inner).finish(&t, Instant::now(), result);
+        });
+    }
+    got
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -378,7 +485,7 @@ fn running(d: &Distros) -> Vec<String> {
 /// Only called when a live wslhost.exe for `target.distro` is in the foreground window, so the
 /// distro is already running and this never wakes a stopped distro or keeps an idle VM awake.
 #[cfg(windows)]
-pub fn inspect(target: &Target) -> Option<Shown> {
+fn inspect(target: &Target) -> Option<Shown> {
     let wt = target.wt_session.as_deref().unwrap_or("");
     let ms = target.created_ms.map(|m| m.to_string()).unwrap_or_default();
     let mut args = vec!["-d", target.distro.as_str()];
@@ -391,7 +498,7 @@ pub fn inspect(target: &Target) -> Option<Shown> {
 }
 
 #[cfg(not(windows))]
-pub fn inspect(target: &Target) -> Option<Shown> {
+fn inspect(target: &Target) -> Option<Shown> {
     let _ = (&target.distro, &target.user, &target.wt_session, target.created_ms, PROBE, INSPECT_TIMEOUT);
     None
 }
@@ -558,5 +665,48 @@ mod tests {
         assert_eq!(s.cwd(510), Some(PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\ada\proj")));
         assert_eq!(s.cwd(511), Some(PathBuf::from(r"C:\Users\ada\work")));
         assert!(Shown::parse("Ubuntu-24.04", "").is_none());
+    }
+
+    #[test]
+    fn cache_is_non_blocking_holds_across_failures_and_stops_when_idle() {
+        let target = Target {
+            distro: "Ubuntu-24.04".into(),
+            user: None,
+            wt_session: Some("tab-1".into()),
+            created_ms: Some(1_700_000_000_000),
+        };
+        let shown = Shown::parse("Ubuntu-24.04", "402\t401\tcodex\t/usr/bin/codex\t/home/ada/app\tcodex\n").unwrap();
+        let mut cache = Cache::default();
+        let t0 = Instant::now();
+
+        let (got, spawn) = cache.poll(&target, t0, true);
+        assert!(got.is_none() && spawn, "first look triggers background probe without waiting");
+        assert!(cache.looking(t0));
+
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_millis(200), true);
+        assert!(got.is_none() && !spawn, "while in-flight, does not spawn a second probe");
+
+        cache.finish(&target, t0 + Duration::from_millis(300), Some(shown));
+        assert!(!cache.looking(t0 + Duration::from_millis(300)));
+
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(1), true);
+        assert!(got.is_some() && !spawn, "fresh cached answer is reused without probing");
+
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(3), true);
+        assert!(got.is_some() && spawn, "stale answer is returned while refreshing in background");
+
+        cache.finish(&target, t0 + Duration::from_secs(5), None);
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(6), true);
+        assert!(got.is_some() && !spawn, "a failed probe within HOLD keeps the last good answer");
+
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(9), false);
+        assert!(got.is_some() && !spawn, "idle stops spawning probes");
+
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(12), true);
+        assert!(got.is_some() && spawn, "input resumes probing while still within HOLD");
+
+        cache.finish(&target, t0 + Duration::from_secs(16), None);
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(17), true);
+        assert!(got.is_none() && !spawn, "failed probe past HOLD expires the stale answer");
     }
 }

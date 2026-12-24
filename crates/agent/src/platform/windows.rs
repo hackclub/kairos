@@ -532,7 +532,7 @@ fn focus(out: Sender<Option<Foreground>>) {
     }
 }
 
-fn idle_ms() -> Option<u32> {
+pub(crate) fn idle_ms() -> Option<u32> {
     let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     (unsafe { GetLastInputInfo(&mut info) } != 0).then(|| unsafe { GetTickCount() }.wrapping_sub(info.dwTime))
 }

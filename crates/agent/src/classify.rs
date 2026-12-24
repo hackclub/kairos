@@ -477,7 +477,7 @@ pub trait Procs {
         wsl::installed()
     }
     fn wsl(&self, target: &wsl::Target) -> Option<wsl::Shown> {
-        wsl::inspect(target)
+        wsl::shown(target)
     }
     /// Whether the last keystroke went to the terminal device, where the system can tell.
     #[cfg(unix)]
@@ -872,9 +872,6 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     if has_wsl {
         let distros = p.wsl_distros();
         let targets = wsl_targets(p, &desc, &distros);
-        if targets.len() > 1 {
-            return (Class::Other, None);
-        }
         if let [target] = targets.as_slice() {
             if let Some(shown) = p.wsl(target).filter(|s| !s.is_empty()) {
                 return classify_terminal(&shown, wsl::ROOT, false, "", g);
@@ -1602,7 +1599,7 @@ mod tests {
         let c = classify_with(&wt("tab-d").wsl("tab-d", daemon), 10, "", "Ubuntu-24.04");
         assert_ne!(c.class, Class::AgentTerminal);
 
-        // When two WSL tabs are in the same window and can't be told apart, say nothing rather than guess.
+        // With several unresolved WSL tabs, fall back to the title rather than dropping titled agents.
         let two_tabs = Fake::new(&[
             (10, 1, "WindowsTerminal.exe"),
             (11, 10, "wsl.exe"),
@@ -1610,6 +1607,8 @@ mod tests {
             (21, 10, "wsl.exe"),
             (22, 21, "wslhost.exe"),
         ])
+        .cwd(11, &win_proj)
+        .cwd(12, &win_proj)
         .args(12, &["wslhost.exe", "--distro-id", "{0A1B}"])
         .args(22, &["wslhost.exe", "--distro-id", "{0A1B}"])
         .env(12, "WT_SESSION", "tab-1")
@@ -1617,7 +1616,24 @@ mod tests {
         .distros(distros.clone())
         .wsl("tab-1", codex_idle.clone());
         let c = classify_with(&two_tabs, 10, "", "⠙ working | app");
+        assert_eq!((c.class, c.project), (Class::AgentTerminal, None));
+        let c = classify_with(&two_tabs, 10, "", "✳ Claude Code");
+        assert_eq!((c.class, c.project), (Class::AgentTerminal, None));
+        let c = classify_with(&two_tabs, 10, "", "Ubuntu-24.04");
         assert_eq!((c.class, c.project), (Class::Other, None));
+
+        // Titled Claude Code tab while the first probe hasn't answered keeps AgentTerminal with no
+        // wrong Windows project, then gains the Linux project once the probe returns.
+        let claude_shown = wsl::Shown::parse_with(
+            "402\t401\tbash\t/usr/bin/bash\t/home/ada/app\t-bash\n\
+             530\t402\tclaude\t/home/ada/.local/bin/claude\t/home/ada/app\tclaude\n",
+            map,
+        )
+        .unwrap();
+        let before = classify_with(&wt("claude-tab"), 10, "", "✳ Claude Code");
+        assert_eq!((before.class, before.project), (Class::AgentTerminal, None));
+        let after = classify_with(&wt("claude-tab").wsl("claude-tab", claude_shown), 10, "", "✳ Claude Code");
+        assert_eq!((after.class, after.project.map(|p| p.root)), (Class::AgentTerminal, Some(linux_proj.clone())));
 
         // When inspection fails, never borrow wsl.exe's stale Windows cwd as the project.
         let c = classify_with(&wt("missing"), 10, "", "Administrator: ⠙ Fix | app");
