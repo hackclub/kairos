@@ -8,6 +8,7 @@ mod opencode;
 
 use std::path::PathBuf;
 
+use crate::sources::t3code::with_accounts;
 use crate::sources::{self, Tail};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,8 +43,8 @@ pub trait Reader: Send {
 
 pub fn all() -> Vec<Box<dyn Reader>> {
     vec![
-        Box::new(claude::Claude::new(sources::claude::default_roots())),
-        Box::new(codex::Codex::new(sources::codex::default_roots())),
+        Box::new(claude::Claude::new(with_accounts(sources::claude::default_roots(), "claudeAgent", "projects"))),
+        Box::new(codex::Codex::new(with_accounts(sources::codex::default_roots(), "codex", "sessions"))),
         Box::new(opencode::OpenCode::new(sources::opencode::default_db())),
         Box::new(antigravity::Antigravity::new(sources::antigravity::default_roots())),
         Box::new(antigravity::Antigravity::t3code(sources::t3code::antigravity_roots())),

@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
+use super::t3code::T3Code;
 use super::{string_words, work, words, Found, Source};
 use crate::event::{App, Ask, Kind};
 use crate::secret::prompt_hash;
@@ -376,6 +377,11 @@ impl Schema {
         c.query_row(&format!("SELECT version FROM {table} WHERE id = ?1"), [sid], |r| r.get(0)).ok().flatten()
     }
 
+    fn created(self, c: &Connection, sid: &str) -> Option<i64> {
+        let table = if self == Schema::Legacy { "session" } else { "session_v2" };
+        c.query_row(&format!("SELECT time_created FROM {table} WHERE id = ?1"), [sid], |r| r.get(0)).ok().flatten()
+    }
+
     fn work(self, c: &Connection, sid: &str, from: i64) -> rusqlite::Result<Vec<WorkRow>> {
         let (col, id, tool, start, end, from_where) = match self {
             Schema::Legacy => (
@@ -701,6 +707,8 @@ struct Progress {
     wid: String,
     // The last wake-up reported as a turn of its own.
     woke: i64,
+    // No person sent this prompt, so its turn isn't reported.
+    skip: bool,
 }
 
 pub struct OpenCode {
@@ -711,6 +719,7 @@ pub struct OpenCode {
     cursor: i64,
     progress: HashMap<String, Progress>,
     health: super::Health,
+    t3: T3Code,
     // The database files when they were last read through, and when that was.
     read: Option<(Stamp, f64)>,
 }
@@ -730,14 +739,24 @@ fn stamp(db: &Path) -> Stamp {
 
 impl OpenCode {
     pub fn new(db: PathBuf) -> OpenCode {
-        OpenCode::named("opencode", "opencode", db)
+        OpenCode { t3: T3Code::new(super::t3code::default_dbs()), ..OpenCode::named("opencode", "opencode", db) }
     }
 
     pub fn named(name: &'static str, harness: &'static str, db: PathBuf) -> OpenCode {
-        OpenCode { name, harness, db, since: None, cursor: 0, progress: HashMap::new(), health: super::Health::default(), read: None }
+        OpenCode {
+            name,
+            harness,
+            db,
+            since: None,
+            cursor: 0,
+            progress: HashMap::new(),
+            health: super::Health::default(),
+            t3: T3Code::new(Vec::new()),
+            read: None,
+        }
     }
 
-    fn replay(&self, st: &mut Progress, sid: &str, cwd: Option<PathBuf>, version: Option<String>, msgs: &[Msg], since: i64, out: &mut Vec<Found>) {
+    fn replay(&mut self, st: &mut Progress, sid: &str, cwd: Option<PathBuf>, version: Option<String>, msgs: &[Msg], since: i64, out: &mut Vec<Found>) {
         let all: Vec<usize> = (0..msgs.len()).filter(|&i| msgs[i].user).collect();
         // opencode 2.4 has written one prompt as two messages a millisecond apart, so the second is the same prompt.
         let users: Vec<usize> = (0..all.len())
@@ -753,7 +772,12 @@ impl OpenCode {
             let parts = woken(&msgs[i + 1..next.unwrap_or(msgs.len())]);
             let (unit, wakes) = (parts[0], &parts[1..]);
             if u.created > st.u {
+                let before = (st.u > 0).then(|| secs(st.u));
                 *st = Progress { u: u.created, w: st.w, wid: std::mem::take(&mut st.wid), ..Progress::default() };
+                st.skip = self.t3.sent_by_agent(sid, before, secs(u.created));
+                if st.skip {
+                    continue;
+                }
                 let (words, pasted) = prompt_stats(&u.text);
                 out.push(Found {
                     ts: secs(u.created),
@@ -771,6 +795,9 @@ impl OpenCode {
                         sent: u.sent.map(secs),
                     },
                 });
+            }
+            if st.skip {
+                continue;
             }
             if !st.started {
                 if let Some(&ts) = unit.iter().find_map(|m| m.tools.first()) {
@@ -812,6 +839,8 @@ impl OpenCode {
             return Ok(());
         }
         let cwd = dir.map(PathBuf::from);
+        // A fork starts with copies of the parent's messages and edits, at their old times.
+        let since = schema.created(c, &sid).map_or(since, |at| since.max(at - 1000));
         let mut st = self.progress.get(&sid).cloned().unwrap_or_default();
         // Finish the fallible reads before reporting anything or advancing this session.
         let work = schema.work(c, &sid, if st.w > 0 { st.w } else { since })?;
@@ -900,7 +929,7 @@ impl Source for OpenCode {
         let sessions: Map<String, Value> = self
             .progress
             .iter()
-            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid, "k": p.woke })))
+            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid, "k": p.woke, "x": p.skip })))
             .collect();
         json!({ "since": self.since, "cursor": self.cursor, "sessions": sessions })
     }
@@ -929,6 +958,7 @@ impl Source for OpenCode {
                     wid: p.get("wid").and_then(Value::as_str).unwrap_or_default().to_string(),
                     // Saved before wake-ups were turns of their own: the turn in flight may have counted them already.
                     woke: p.get("k").and_then(Value::as_i64).unwrap_or(i64::MAX),
+                    skip: p.get("x").and_then(Value::as_bool).unwrap_or(false),
                 },
             );
         }
@@ -1861,5 +1891,62 @@ mod tests {
         let remote = Desktop::new("remote", &["w1"]);
         remote.window("w1", "work-box", "/w/p");
         assert_eq!(desktop_folder(&[remote.0.clone()]), None);
+    }
+
+    #[test]
+    fn a_fork_does_not_repeat_what_it_copied() {
+        for v2 in [false, true] {
+            let db = Db::new(&format!("fork-{v2}"), v2);
+            let table = if v2 { "session_v2" } else { "session" };
+            db.c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN time_created INTEGER")).unwrap();
+            history(&db);
+            let mut src = OpenCode::new(db.path.clone());
+            src.poll();
+            let turn = |sid: &str, at: i64| {
+                db.user(sid, &format!("{sid}-u{at}"), at, "please fix the failing parser test now");
+                db.assistant(sid, &format!("{sid}-a{at}"), at + 100, Some((at + 5_000, "stop")));
+                db.text(sid, &format!("{sid}-a{at}"), 1, at + 200, "Fixed.");
+            };
+            turn("s1", 2_000_000);
+            assert_eq!(names(&src.poll()), ["prompt", "reply_done"], "v2 {v2}");
+            db.session("s2", None);
+            db.c.execute(&format!("UPDATE {table} SET time_created = 2100000 WHERE id = 's2'"), []).unwrap();
+            turn("s2", 2_000_000);
+            turn("s2", 2_100_010);
+            let out = src.poll();
+            assert_eq!(names(&out), ["prompt", "reply_done"], "v2 {v2}");
+            assert_eq!(out[0].ts, 2_100.01);
+        }
+    }
+
+    #[test]
+    fn a_prompt_another_t3_code_agent_sent_makes_no_turn() {
+        let mut t3 = crate::sources::t3code::tests::store("opencode-agent");
+        t3.thread_for("p1", "opencode", "s1");
+        t3.message("p1", 10, "agent", "mcp", "");
+        t3.message("p1", 100, "user", "web", "");
+        // 2026-11-07T05:00:00Z
+        let t = 1_794_027_600_000;
+        let db = Db::new("t3-agent", true);
+        history(&db);
+        let new = || OpenCode { t3: T3Code::new(vec![t3.path.clone()]), ..OpenCode::new(db.path.clone()) };
+        let mut src = new();
+        src.poll();
+        let turn = |n: u32, at: i64| {
+            db.user("s1", &format!("u{n}"), at, "please fix the failing parser test now");
+            db.assistant("s1", &format!("a{n}"), at + 100, None);
+            db.tool("s1", &format!("a{n}"), 1, at + 1_000, "bash", None);
+        };
+        turn(1, t + 11_000);
+        assert!(src.poll().is_empty());
+        let mut src = {
+            let mut again = new();
+            again.restore(&src.state());
+            again
+        };
+        db.finish("a1", t + 11_100, t + 60_000, "stop");
+        assert!(src.poll().is_empty(), "nor does its end, after a restart");
+        turn(2, t + 101_000);
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
     }
 }

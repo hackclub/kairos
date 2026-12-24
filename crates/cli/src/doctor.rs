@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
+use kairos_core::sources::t3code::with_accounts;
 use kairos_core::sources::{claude, codex, freebuff, fx, opencode};
 use kairos_core::upload::{self, State};
 use kairos_core::{account, exclude, paths, update, wakatime, wakatime_cli};
@@ -237,8 +238,8 @@ pub fn doctor() -> Result<()> {
     if let Some(r) = readers {
         row("readers", r);
     }
-    row("Claude Code", found(claude::default_roots(), Path::is_dir));
-    row("Codex", found(codex::default_roots(), Path::is_dir));
+    row("Claude Code", found(with_accounts(claude::default_roots(), "claudeAgent", "projects"), Path::is_dir));
+    row("Codex", found(with_accounts(codex::default_roots(), "codex", "sessions"), Path::is_dir));
     row("opencode", found(vec![opencode::default_db()], Path::is_file));
     row("Freebuff", found(freebuff::default_roots(), Path::is_dir));
     row("fx", found(fx::default_roots(), Path::is_dir));
