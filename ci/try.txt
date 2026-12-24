@@ -1,0 +1,7 @@
+opencode-desktop latest
+opencode-desktop latest
+opencode-desktop latest
+opencode-desktop latest
+opencode-desktop latest
+opencode 1.x
+opencode 1.19.6

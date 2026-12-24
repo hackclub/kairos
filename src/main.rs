@@ -1224,10 +1224,6 @@ fn run() -> Result<bool> {
         return app::run(app, &args);
     }
     let h = harness::find(&args.harness)?;
-    if cfg!(windows) && h.id == "opencode" && args.version.starts_with("1.") {
-        println!("SKIP {} {} {}: OpenCode 1.x never finishes a turn on Windows here (BUGS #111)", h.id, args.version, args.scenario);
-        return Ok(true);
-    }
     if cfg!(windows) && h.id == "fx" {
         println!("SKIP fx {} {}: no Windows build", args.version, args.scenario);
         return Ok(true);
