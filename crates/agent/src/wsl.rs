@@ -24,9 +24,7 @@ use crate::classify::{normalize, parse_wsl_args, Procs, Tree};
 use crate::now;
 
 const HOMES_EVERY: Duration = Duration::from_secs(60);
-pub const TAIL_PASSES: u8 = 2;
-// Longer than the 15 s between two looks at the window in front, so a project open there from `\\wsl$` stays watched.
-const TOUCH_PASSES: u8 = 7;
+const TAIL_PASSES: u8 = 2;
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const LIST_EVERY: Duration = Duration::from_secs(3);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -361,41 +359,6 @@ for p in $S; do
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$ppid" "$comm" "$exe" "$cwd" "$args"
 done
 "#;
-
-#[derive(Default)]
-pub struct Drain {
-    tail: HashMap<String, u8>,
-    held: HashSet<String>,
-}
-
-impl Drain {
-    pub fn touch(&mut self, distro: &str) {
-        let key = distro.to_ascii_lowercase();
-        let passes = if self.held.contains(&key) { TAIL_PASSES } else { TOUCH_PASSES };
-        self.tail.insert(key, passes);
-    }
-
-    pub fn expired(&mut self, watched: &[String], held: &[String]) -> Vec<String> {
-        self.held = held.iter().map(|h| h.to_ascii_lowercase()).collect();
-        let mut drop = Vec::new();
-        for d in watched {
-            let key = d.to_ascii_lowercase();
-            if self.held.contains(&key) {
-                self.tail.insert(key, TAIL_PASSES);
-            } else {
-                let left = self.tail.entry(key.clone()).or_insert(TAIL_PASSES);
-                if *left == 0 {
-                    self.tail.remove(&key);
-                    drop.push(d.clone());
-                } else {
-                    *left -= 1;
-                }
-            }
-        }
-        self.tail.retain(|k, _| watched.iter().any(|w| w.eq_ignore_ascii_case(k)));
-        drop
-    }
-}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Distros {
@@ -1049,33 +1012,5 @@ mod tests {
         readers.refresh_with(&Value::Null, t0 + Duration::from_secs(6), 106.0, &ubuntu, |_| vec!["/home/ada".into()], make(&polls));
         assert_eq!(readers.all().count(), 1);
         assert_eq!(readers.all().next().unwrap().state()["started"], json!(100.0));
-    }
-
-    #[test]
-    fn drain_keeps_wsl_watches_for_two_passes_then_drops_them() {
-        let mut d = Drain::default();
-        let watched = vec!["Ubuntu-24.04".to_string()];
-        d.touch("Ubuntu-24.04");
-        assert!(d.expired(&watched, &watched).is_empty());
-        d.touch("Ubuntu-24.04");
-        assert!(d.expired(&watched, &[]).is_empty(), "grace pass 1");
-        assert!(d.expired(&watched, &[]).is_empty(), "grace pass 2");
-        assert_eq!(d.expired(&watched, &[]), watched, "unwatched after two passes");
-    }
-
-    #[test]
-    fn a_wsl_project_open_in_a_windows_app_stays_watched_while_its_in_front() {
-        let mut d = Drain::default();
-        let watched = vec!["Ubuntu-24.04".to_string()];
-        // Nothing in WSL runs. The window in front is looked at every 15 s, the drain every 3 s.
-        for _ in 0..4 {
-            d.touch("Ubuntu-24.04");
-            for _ in 0..6 {
-                assert!(d.expired(&watched, &[]).is_empty());
-            }
-        }
-        d.touch("Ubuntu-24.04");
-        let left = (0..20).position(|_| !d.expired(&watched, &[]).is_empty());
-        assert_eq!(left, Some(7), "let go once the window isn't in front");
     }
 }
