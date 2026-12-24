@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use kairos_core::sources;
+use kairos_core::sources::{self, t3code, t3code::FromApp};
 use serde_json::{json, Value};
 
 // The lab keeps what a harness wrote in a scripted session (`store.tar.gz`) and what a released kairosd reported while
@@ -55,10 +55,13 @@ fn recorded(sample: &Path) -> Vec<(i64, Value)> {
 /// Reads the home the way kairosd does, with every reader, as if nothing in it was read before.
 fn read(home: &Path, harness: &str) -> Vec<(i64, Value)> {
     std::env::set_var("HOME", home);
+    let mut t3 = FromApp::new(t3code::default_dbs());
     let mut found = Vec::new();
     for mut src in sources::all() {
         src.restore(&json!({ "since": 0, "cursor": 0 }));
-        for f in src.poll() {
+        for mut f in src.poll() {
+            let thread = f.kind.session().and_then(|id| src.t3_thread(id));
+            t3.note(f.ts, &mut f.kind, thread.as_deref());
             if src.harness_of(&f) == harness {
                 found.push((ms(f.ts), serde_json::to_value(&f.kind).unwrap()));
             }
