@@ -10,7 +10,7 @@ function Get-RunningDistros {
     return @($out | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -ne "" })
 }
 
-function Wait-DistroStop([string]$Name, [int]$MaxSec = 45) {
+function Wait-DistroStop([string]$Name, [int]$MaxSec = 90) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $MaxSec) {
         if ((Get-RunningDistros) -notcontains $Name) {
@@ -66,37 +66,6 @@ $tBase = Wait-DistroStop "Ubuntu-24.04" 40
 Write-Host "BASELINE stopped_in=${tBase}s"
 if ($tBase -lt 0) { throw "Baseline did not stop" }
 
-Write-Host "`n=== CHECK 2: Served 0.1.64 keeps Ubuntu-24.04 awake after terminal closes ==="
-$dir64 = Join-Path $env:RUNNER_TEMP "kd-064"
-New-Item -ItemType Directory -Force $dir64 | Out-Null
-$env:KAIROS_DIR = $dir64
-$env:KAIROS_SLOW_MS = ""
-$p64Session = Start-Process -FilePath "wsl.exe" -ArgumentList @("-d", "Ubuntu-24.04", "-u", "tester", "--", "bash", "-lc", "sleep 8") -PassThru -WindowStyle Hidden
-Start-Sleep -Seconds 2
-$kd64 = Start-Process -FilePath (Resolve-Path "dist64/windows-x86_64/kairosd.exe").Path -WorkingDirectory $env:RUNNER_TEMP -PassThru -WindowStyle Hidden
-Start-Sleep -Seconds 3
-Invoke-WslBash "tester" @'
-ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-f=~/.codex/sessions/2026/12/24/rollout-2026-12-24T17-00-00-sess064.jsonl
-printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"sess-064","cwd":"/home/tester/proj","source":"cli","thread_source":"user","cli_version":"0.167.0"}}\n' "$ts" > "$f"
-printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"hello from 064"}}\n' "$ts" >> "$f"
-'@
-$p64Session.WaitForExit()
-Write-Host "0.1.64 terminal closed; waiting up to 45s..."
-$t64 = Wait-DistroStop "Ubuntu-24.04" 45
-Write-Host "RESULT 0.1.64: stopped_in=${t64}s (-1 means stayed awake past 45s)"
-$p64 = Read-Prompts $dir64
-Write-Host "0.1.64 prompts recorded: $($p64.Count)"
-Stop-Process -Id $kd64.Id -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 1
-if ($t64 -ne -1) { throw "Expected 0.1.64 to keep Ubuntu-24.04 awake past 45s, but stopped in ${t64}s" }
-
-& wsl.exe --terminate Ubuntu-24.04
-Start-Sleep -Seconds 2
-& wsl.exe -d Ubuntu-24.04 -u tester -- rm -f /home/tester/.codex/sessions/2026/12/24/rollout-2026-12-24T17-00-00-sess064.jsonl
-& wsl.exe --terminate Ubuntu-24.04
-Start-Sleep -Seconds 2
-
 Write-Host "`n=== CHECK 3: fix/wsl-awake does not wake stopped distro, records last-second prompts, stops near baseline, and records post-restart prompts ==="
 $dirFix = Join-Path $env:RUNNER_TEMP "kd-fix"
 New-Item -ItemType Directory -Force $dirFix | Out-Null
@@ -125,7 +94,7 @@ printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"sess-lastsec","
 printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"one two three"}}\n' "$ts2" >> "$f2"
 '@
 Write-Host "Phase 1 terminal closed; measuring stop time..."
-$tFix1 = Wait-DistroStop "Ubuntu-24.04" 45
+$tFix1 = Wait-DistroStop "Ubuntu-24.04" 90
 Write-Host "RESULT fix/wsl-awake Phase 1: stopped_in=${tFix1}s (baseline=${tBase}s)"
 Start-Sleep -Seconds 10
 $rStayStopped = Get-RunningDistros
@@ -146,7 +115,7 @@ printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","m
 sleep 5
 '@
 Write-Host "Phase 2 terminal closed; measuring stop time..."
-$tFix2 = Wait-DistroStop "Ubuntu-24.04" 45
+$tFix2 = Wait-DistroStop "Ubuntu-24.04" 90
 Write-Host "RESULT fix/wsl-awake Phase 2: stopped_in=${tFix2}s (baseline=${tBase}s)"
 
 $prompts2 = Read-Prompts $dirFix

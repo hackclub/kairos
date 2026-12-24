@@ -5,40 +5,32 @@ on:
 permissions:
   contents: read
   actions: read
-env:
-  BEFORE: 51649179143
-  AFTER: 51679190631
 jobs:
-  held:
+  idle:
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        case: [elevated, piped, wsl1, vscode, share]
-        build: [after]
+        try: [1, 2, 3, 4]
+        build: [{ name: reviewed, run: 51649179143 }, { name: first, run: 51679190631 }, { name: fixed, run: 51681236199 }]
+        exclude:
+          - { try: 3, build: { name: reviewed, run: 51649179143 } }
+          - { try: 4, build: { name: reviewed, run: 51649179143 } }
+          - { try: 4, build: { name: first, run: 51679190631 } }
     steps:
       - uses: actions/checkout@v4
-      - name: download the build
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: |
-          if [ "${{ matrix.build }}" = served ]; then
-            curl -fsSL https://github.com/hackclub/kairos/releases/download/v0.1.64/kairos-dist-0.1.64.tar.gz | tar -xz
-            mkdir dist && cp windows-x86_64/kairosd.exe dist/
-          else
-            run=$AFTER; if [ "${{ matrix.build }}" = before ]; then run=$BEFORE; fi
-            gh run download $run -R hackclub/kairos -n kairos-windows-x86_64 -D dist
-          fi
+        run: gh run download ${{ matrix.build.run }} -R hackclub/kairos -n kairos-windows-x86_64 -D dist
       - uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
-          wsl-version: ${{ matrix.case == 'wsl1' && 1 || 2 }}
-          additional-packages: git
+          wsl-version: 2
       - shell: pwsh
-        run: ./held.ps1 -Case ${{ matrix.case == 'wsl1' && 'piped' || matrix.case }} -Exe dist/kairosd.exe -Label ${{ matrix.build }}
-  idle:
+        run: ./prove-awake.ps1
+  elevated:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -46,13 +38,11 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: |
-          gh run download $AFTER -R hackclub/kairos -n kairos-windows-x86_64 -D dist
-          curl -fsSL -o dist64.tgz https://github.com/hackclub/kairos/releases/download/v0.1.64/kairos-dist-0.1.64.tar.gz
-          mkdir -p dist64 && tar -xzf dist64.tgz -C dist64
+        run: gh run download 51681236199 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
       - uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
+          additional-packages: git
       - shell: pwsh
-        run: ./prove-awake.ps1
+        run: ./held.ps1 -Case elevated -Exe dist/kairosd.exe -Label after
