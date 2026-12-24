@@ -1,6 +1,5 @@
-claude-desktop latest
-claude-desktop latest
-claude-desktop latest
-claude-desktop latest
+vscode latest
+vscode latest
+vscode latest
 claude-code latest vscode
 codex latest vscode
