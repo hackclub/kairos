@@ -88,6 +88,11 @@ impl Snapshots {
         out
     }
 
+    /// Whether a prompt of this session at `ts` went out, or never will.
+    pub fn told(&self, session: &str, ts: f64) -> bool {
+        ts <= self.cutoff() || self.seen.get(session).is_some_and(|s| ts <= s.u)
+    }
+
     pub fn emit(&mut self, session: &str, cwd: Option<&Path>, turns: &[Turn], out: &mut Vec<Found>) {
         let cutoff = self.cutoff();
         let st = self.seen.entry(session.to_string()).or_default();
