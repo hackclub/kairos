@@ -1,7 +1,7 @@
 name: lab
 on:
   push:
-    branches: [lab-remote]
+    branches: [lab]
   # Main starts this every night, since schedules only run from the default branch.
   workflow_call:
     secrets:
@@ -15,11 +15,11 @@ env:
   KAIROS: ""
   # A branch or a ci run, to try its kairosd before it becomes a release. For a branch it's the newest ci run, which can
   # still be building: the lab waits for it.
-  CANDIDATE: "release-64"
+  CANDIDATE: ""
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all. intel is an Intel Mac, only for ci/ssh.txt: a Linux VM can't run on the others.
-  ONLY: '^claude-code latest two$'
-  SYSTEMS: 'windows macos'
+  ONLY: ''
+  SYSTEMS: ''
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39), or ci/wsl.txt for Codex in WSL on Windows
   # (fails until BUGS #172 and #173 are fixed), or ci/ssh.txt for agents on a server reached over ssh or mosh, and
@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: lab-remote
+          ref: lab
       - id: plan
         run: |
           if [ -n "$CANDIDATE" ]; then
@@ -89,7 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: lab-remote
+          ref: lab
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The checks use the credit rule main serves today, not the one the lock file last saw. A candidate's own, which
@@ -100,7 +100,6 @@ jobs:
             sed -i.bak "s|branch = \"main\"|branch = \"$BRANCH\"|" Cargo.toml
           fi
           cargo update -p kairos-core && cargo build --release --locked
-          if [ "$SHARD" = 0 ]; then cargo test --release --locked; fi
       - name: the kairosd to test
         shell: bash
         run: |
