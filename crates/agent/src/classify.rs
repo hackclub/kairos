@@ -491,8 +491,14 @@ fn is_agent_cli<P: Procs>(p: &P, pid: u32) -> bool {
     if AGENT_CLIS.contains(&comm.as_str()) || AGENT_CLIS.contains(&name.as_str()) {
         return true;
     }
-    matches!(name.as_str(), "node" | "bun")
-        && p.cmdline(pid).iter().take(3).any(|a| {
+    let mut args = p.cmdline(pid);
+    // An agent installed as a `#!/usr/bin/env node` script is `env` for a moment, before node takes the process over.
+    if name == "env" {
+        let node = args.iter().take(4).position(|a| matches!(a.as_str(), "node" | "bun"));
+        args.drain(..node.unwrap_or(args.len()));
+    }
+    matches!(name.as_str(), "node" | "bun" | "env")
+        && args.iter().take(3).any(|a| {
             let a = a.to_lowercase().replace('\\', "/");
             a.contains("claude-code")
                 || a.contains("/@openai/codex")
@@ -1615,6 +1621,23 @@ mod tests {
         let dir = repo("testing");
         let f = Fake::new(&[(1, 0, "game.exe")]).cwd(1, &dir);
         assert_eq!(class_of(&f, 1, ""), Class::Testing);
+    }
+
+    #[test]
+    fn an_agent_caught_while_env_starts_it_is_already_the_agent() {
+        let dir = repo("env");
+        let look = |name: &'static str, args: &[&str]| {
+            let f = Fake::new(&[(1, 0, "terminal"), (2, 1, "login"), (3, 2, "zsh"), (4, 3, name)]).cwd(3, &dir).cwd(4, &dir).exe(4, Path::new("/usr/bin/env")).args(4, args);
+            let c = classify_with(&f, 1, "com.apple.Terminal", "");
+            assert!(c.project.is_some());
+            (c.class, c.testing)
+        };
+        assert_eq!(look("zsh", &["-zsh"]), (Class::Terminal, None), "the shell's copy of itself, before it runs anything");
+        assert_eq!(look("env", &["/usr/bin/env", "node", "/opt/homebrew/bin/pi"]), (Class::AgentTerminal, None));
+        assert_eq!(look("env", &["/usr/bin/env", "-S", "node", "--no-warnings", "/opt/homebrew/bin/gemini"]), (Class::AgentTerminal, None));
+        assert_eq!(look("env", &["/usr/bin/env", "node", "/opt/homebrew/bin/npm"]), (Class::Testing, Some(Testing::Folder)));
+        assert_eq!(look("env", &["/usr/bin/env", "python3", "./pi"]), (Class::Testing, Some(Testing::Folder)));
+        assert_eq!(look("env", &["env", "PORT=3000", "./server"]), (Class::Testing, Some(Testing::Folder)));
     }
 
     #[test]
