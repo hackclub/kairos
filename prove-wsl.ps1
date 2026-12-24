@@ -84,20 +84,17 @@ $url = "https://github.com/openai/codex/releases/download/rust-v$ver/codex-packa
 Write-Host "Downloading $url"
 Invoke-WebRequest -Uri $url -OutFile $tgzWin
 $tgzLinux = (wsl.exe -d $distro -e wslpath -u ($tgzWin -replace '\\', '/')).Trim()
-wsl.exe -d $distro -u root -e sh -c "set -eu
+$installCodex = @'
+set -eu
 rm -rf /opt/codex && mkdir -p /opt/codex
-tar -xzf '$tgzLinux' -C /opt/codex
+tar -xzf "$1" -C /opt/codex
 chmod -R a+rX /opt/codex
-if [ -f /opt/codex/bin/codex ]; then
-  chmod +x /opt/codex/bin/*
-  ln -sfn /opt/codex/bin/codex /usr/local/bin/codex
-else
-  bin=\$(find /opt/codex -type f -name 'codex*' | head -n 1)
-  chmod +x \"\$bin\"
-  ln -sfn \"\$bin\" /usr/local/bin/codex
-fi
+chmod +x /opt/codex/bin/*
+ln -sfn /opt/codex/bin/codex /usr/local/bin/codex
 codex --version
-"
+'@ -replace "`r`n", "`n"
+wsl.exe -d $distro -u root -e sh -c $installCodex _ $tgzLinux
+if ($LASTEXITCODE -ne 0) { throw "codex install failed" }
 
 Write-Host "=== 3. Configure Codex & start local fake Responses API server ==="
 $fakePy = @'
