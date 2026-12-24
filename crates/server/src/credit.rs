@@ -233,21 +233,15 @@ async fn approved(c: &(impl GenericClient + Sync), device_id: i64, cut: f64) -> 
     Ok(late.filter(|e: &Event| matches!(e.kind, Kind::LatePrompt { at, .. } if at >= cut - CONTEXT.max(TURN_MAX_SECS))).collect())
 }
 
-async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64, update_days: bool) -> Result<()> {
-    let mut phases = crate::util::Phases::new();
-    let tz = lock_user(tx, user_id).await?;
-    phases.mark("lock_user");
-    // An event that names no project is labeled by its session's edits, which can arrive later (credit_v11), so the
-    // credit of an event whose turn or FILL window reaches `from` is stored again from where it begins.
-    let (label_cut, label_agent) = unsettled(tx, device_id, from).await?;
-    phases.mark("unsettled");
-    let cut = (from - SETTLE).min(label_cut);
-    let (mut events, elsewhere) = load(tx, device_id, user_id, cut, f64::INFINITY).await?;
-    kairos_core::credit::with_late(&mut events, &approved(tx, device_id, cut).await?);
-    let n_events = events.len() + elsewhere.iter().map(Vec::len).sum::<usize>();
-    phases.mark("load_events");
+#[cfg(test)]
+static LAST_COMPUTE_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
 
+async fn compute_device(events: Vec<Event>, elsewhere: Vec<Vec<Event>>, cut: f64, label_agent: f64) -> Result<(Vec<Piece>, Vec<Piece>, f64, f64)> {
     let compute = move || {
+        #[cfg(test)]
+        {
+            *LAST_COMPUTE_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        }
         let mut raw = RULE.apply_with(&events, &elsewhere);
         raw.retain(|c| c.end > cut && c.end > c.start);
         raw.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -294,11 +288,24 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
         let last_prompt = events.iter().filter(|e| matches!(e.kind, Kind::Prompt { .. }) && e.ts.is_finite()).map(|e| e.ts).fold(f64::NEG_INFINITY, f64::max);
         (credits, agents, agent_cut, last_prompt)
     };
-    let (credits, agents, agent_cut, last_prompt) = if n_events > 2000 {
-        tokio::task::spawn_blocking(compute).await?
-    } else {
-        compute()
-    };
+    Ok(tokio::task::spawn_blocking(compute).await?)
+}
+
+async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64, update_days: bool) -> Result<()> {
+    let mut phases = crate::util::Phases::new();
+    let tz = lock_user(tx, user_id).await?;
+    phases.mark("lock_user");
+    // An event that names no project is labeled by its session's edits, which can arrive later (credit_v11), so the
+    // credit of an event whose turn or FILL window reaches `from` is stored again from where it begins.
+    let (label_cut, label_agent) = unsettled(tx, device_id, from).await?;
+    phases.mark("unsettled");
+    let cut = (from - SETTLE).min(label_cut);
+    let (mut events, elsewhere) = load(tx, device_id, user_id, cut, f64::INFINITY).await?;
+    kairos_core::credit::with_late(&mut events, &approved(tx, device_id, cut).await?);
+    let n_events = events.len() + elsewhere.iter().map(Vec::len).sum::<usize>();
+    phases.mark("load_events");
+
+    let (credits, agents, agent_cut, last_prompt) = compute_device(events, elsewhere, cut, label_agent).await?;
 
     phases.mark("rule");
     // A prompt's label can depend on edits after it, so the tool days reach every prompt loaded.
@@ -1242,5 +1249,14 @@ mod tests {
         let parts: Vec<_> = split(0.0, 13.0 * 3600.0).collect();
         assert_eq!(parts.len(), 3);
         assert_eq!(parts.last().unwrap().1, 13.0 * 3600.0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_batches_compute_off_the_async_runtime() {
+        let runtime_thread = std::thread::current().id();
+        *LAST_COMPUTE_THREAD.lock().unwrap() = None;
+        let ev = vec![Event::new(100.0, Some("a".into()), Kind::Idle {})];
+        let _ = compute_device(ev, Vec::new(), 0.0, f64::INFINITY).await.unwrap();
+        assert_ne!(*LAST_COMPUTE_THREAD.lock().unwrap(), Some(runtime_thread));
     }
 }
