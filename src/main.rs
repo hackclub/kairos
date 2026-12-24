@@ -1240,6 +1240,21 @@ fn command(bin: &Path, args: &[String], project: &Path, home: &Path, env: &[(Str
     cmd
 }
 
+/// OpenCode 1.x installs its plugin package on a first start, in its own process. On Windows that takes over a minute in
+/// which it takes no keys, so a prompt typed then is dated when it was over (BUGS #111).
+fn first_start(h: &Harness, version: &str, home: &Path, term: &mut Term) {
+    if h.id != "opencode" || !version.starts_with("1.") || !cfg!(windows) {
+        return;
+    }
+    let (began, done) = (Instant::now(), home.join(".config/opencode/node_modules/.package-lock.json"));
+    while !done.exists() && !term.exited() && began.elapsed() < Duration::from_secs(240) {
+        sleep(Duration::from_millis(250));
+    }
+    let what = if done.exists() { "took" } else { "hadn't finished after" };
+    eprintln!("lab: OpenCode's first start {what} {} s installing its plugin package", began.elapsed().as_secs());
+    sleep(Duration::from_secs(3));
+}
+
 /// A person starts on the agent once it's up in their terminal. Kairos sees the new program a moment later (up to 15 s
 /// when the window stays in front), and keys pressed before that count for whatever ran there first, the lab itself
 /// here. Gives when Kairos saw it, or nothing after 30 s: the checks say what Kairos saw.
@@ -1493,16 +1508,8 @@ fn run() -> Result<bool> {
             sleep(Duration::from_millis(250));
         }
     }
-    // OpenCode 1.x installs its plugin package on a first start, in its own process. On Windows that takes over a minute
-    // in which it takes no keys, so a prompt typed then is dated when it was over (BUGS #111).
-    if h.id == "opencode" && version.starts_with("1.") && cfg!(windows) && wsl.is_none() {
-        let (began, done) = (Instant::now(), home.join(".config/opencode/node_modules/.package-lock.json"));
-        while !done.exists() && !term.exited() && began.elapsed() < Duration::from_secs(240) {
-            sleep(Duration::from_millis(250));
-        }
-        let what = if done.exists() { "took" } else { "hadn't finished after" };
-        eprintln!("lab: OpenCode's first start {what} {} s installing its plugin package", began.elapsed().as_secs());
-        sleep(Duration::from_secs(3));
+    if wsl.is_none() {
+        first_start(h, &version, home, &mut term);
     }
     let mut reopen = || {
         if launch.archive && !vm {
