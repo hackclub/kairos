@@ -21,7 +21,7 @@ use kairos_core::{analyze, find_session_files, parse_file, Options, Report};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 
-const USAGE: &str = "usage: kairos analyze [--days N] [--json] [--think-secs S] [DIR...]\n       kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos labels [N]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos start\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print\n       kairos remote add HOST... | remove HOST...";
+const USAGE: &str = "usage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos labels [N]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos start\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print\n       kairos remote add HOST... | remove HOST...";
 
 struct Args {
     opts: Options,
@@ -272,4 +272,17 @@ fn main() -> ExitCode {
 // Projects named the way kairosd names them, folders open in an editor included.
 fn load_editor_folders() {
     kairos_core::project::load_editor_folders(kairos_core::paths::data_dir().join(kairos_core::project::EDITOR_FOLDERS_FILE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_hides_analyze_while_the_command_still_parses() {
+        let help = parse_args(vec!["--help".into()]).err().unwrap().to_string();
+        assert!(!help.contains("analyze"), "{help}");
+        let args = parse_args(vec!["analyze".into(), "--days".into(), "7".into()]).unwrap();
+        assert_eq!(args.opts.days, 7);
+    }
 }

@@ -843,3 +843,77 @@ async fn the_sender_holds_time_while_the_flag_keeps_someone_out() {
     assert!(sync::run(&app.st, NOW).await.unwrap() > 0, "everyone means everyone");
     app.finish().await;
 }
+
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn run_logged(st: &kairos_server::St, now: f64) -> (usize, String) {
+    use tracing::instrument::WithSubscriber;
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = buf.clone();
+    let sub = tracing_subscriber::fmt().with_ansi(false).without_time().with_writer(move || LogBuf(writer.clone())).finish();
+    let sent = sync::run(st, now).with_subscriber(sub).await.unwrap();
+    let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    (sent, logs)
+}
+
+#[tokio::test]
+async fn a_failing_person_waits_longer_and_warns_once_per_streak() {
+    let (app, f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    span(&app, &me, "editing", "sam/game", 0.0, 1200.0).await;
+
+    f.bulk.store(400, Ordering::SeqCst);
+    let mut now = NOW;
+    let (sent, logs) = run_logged(&app.st, now).await;
+    assert_eq!((sent, f.bulk_calls.load(Ordering::SeqCst)), (0, 1));
+    assert_eq!(logs.matches("hackatime sync failed").count(), 1);
+
+    let waits = [600.0, 1200.0, 2400.0, 4800.0, 9600.0, 14_400.0];
+    for (i, wait) in waits.iter().enumerate() {
+        let before = f.bulk_calls.load(Ordering::SeqCst);
+        let (_, early) = run_logged(&app.st, now + wait - 1.0).await;
+        assert_eq!(f.bulk_calls.load(Ordering::SeqCst), before, "step {i}: skipped before {wait}s");
+        assert_eq!(early.matches("hackatime sync failed").count(), 0);
+        now += wait;
+        let (_, retry) = run_logged(&app.st, now).await;
+        assert_eq!(f.bulk_calls.load(Ordering::SeqCst), before + 1, "step {i}: retried at {wait}s");
+        assert_eq!(retry.matches("hackatime sync failed").count(), 0, "step {i}: still one warning for the streak");
+    }
+
+    let before = f.bulk_calls.load(Ordering::SeqCst);
+    run_logged(&app.st, now + 14_399.0).await;
+    assert_eq!(f.bulk_calls.load(Ordering::SeqCst), before, "wait caps at 4 hours");
+    f.bulk.store(0, Ordering::SeqCst);
+    now += 14_400.0;
+    let (sent, _) = run_logged(&app.st, now).await;
+    assert_eq!(sent, 19);
+    assert_eq!(sent_seconds(&app, me.uid).await, 1200.0 - 120.0, "no beats lost once sync works again");
+
+    span(&app, &me, "editing", "sam/game", 2000.0, 2600.0).await;
+    f.bulk.store(400, Ordering::SeqCst);
+    let (_, again) = run_logged(&app.st, now + 300.0).await;
+    assert_eq!(again.matches("hackatime sync failed").count(), 1, "a new streak warns again");
+
+    app.st.hackatime_backoff.clear(me.uid);
+    app.exec(&format!("UPDATE hackatime_links SET token_enc = '\\x00' WHERE user_id = {}", me.uid)).await;
+    let (_, bad_tok) = run_logged(&app.st, now + 600.0).await;
+    assert_eq!(bad_tok.matches("a stored hackatime token did not open").count(), 1);
+    let (_, quiet) = run_logged(&app.st, now + 900.0).await;
+    assert_eq!(quiet.matches("a stored hackatime token did not open").count(), 0);
+    let (_, still_quiet) = run_logged(&app.st, now + 1200.0).await;
+    assert_eq!(still_quiet.matches("a stored hackatime token did not open").count(), 0);
+    app.finish().await;
+}
