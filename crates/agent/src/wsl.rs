@@ -12,7 +12,38 @@ use kairos_core::sources::{claude, codex, opencode, Source};
 use serde_json::Value;
 
 const HOMES_EVERY: Duration = Duration::from_secs(60);
-const TAIL_PASSES: u8 = 2;
+pub const TAIL_PASSES: u8 = 2;
+
+#[derive(Default)]
+pub struct Drain {
+    tail: HashMap<String, u8>,
+}
+
+impl Drain {
+    pub fn touch(&mut self, distro: &str) {
+        self.tail.insert(distro.to_ascii_lowercase(), TAIL_PASSES);
+    }
+
+    pub fn expired(&mut self, watched: &[String], held: &[String]) -> Vec<String> {
+        let mut drop = Vec::new();
+        for d in watched {
+            let key = d.to_ascii_lowercase();
+            if held.iter().any(|h| h.eq_ignore_ascii_case(d)) {
+                self.tail.insert(key, TAIL_PASSES);
+            } else {
+                let left = self.tail.entry(key.clone()).or_insert(TAIL_PASSES);
+                if *left == 0 {
+                    self.tail.remove(&key);
+                    drop.push(d.clone());
+                } else {
+                    *left -= 1;
+                }
+            }
+        }
+        self.tail.retain(|k, _| watched.iter().any(|w| w.eq_ignore_ascii_case(k)));
+        drop
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Distros {
@@ -469,5 +500,16 @@ mod tests {
         readers.refresh_with(&Value::Null, t0 + Duration::from_secs(6), 106.0, &ubuntu, |_| vec!["/home/ada".into()], make(&polls));
         assert_eq!(readers.all().count(), 1);
         assert_eq!(readers.all().next().unwrap().state()["started"], json!(100.0));
+    }
+
+    #[test]
+    fn drain_keeps_wsl_watches_for_two_passes_then_drops_them() {
+        let mut d = Drain::default();
+        let watched = vec!["Ubuntu-24.04".to_string()];
+        d.touch("Ubuntu-24.04");
+        assert!(d.expired(&watched, &watched).is_empty());
+        assert!(d.expired(&watched, &[]).is_empty(), "grace pass 1");
+        assert!(d.expired(&watched, &[]).is_empty(), "grace pass 2");
+        assert_eq!(d.expired(&watched, &[]), watched, "unwatched after two passes");
     }
 }

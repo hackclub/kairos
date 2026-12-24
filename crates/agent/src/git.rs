@@ -27,6 +27,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEBOUNCE: Duration = Duration::from_millis(1500);
 const DIFF_EVERY: Duration = Duration::from_secs(300);
 const SWEEP: Duration = Duration::from_secs(600);
+const WSL_CHECK_EVERY: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_secs(600);
 const MAX_REPOS: usize = 32;
 const RESTORE: usize = 16;
@@ -646,6 +647,8 @@ struct Engine {
     avail: Avail,
     git_retry: Option<Instant>,
     next_sweep: Instant,
+    next_wsl: Instant,
+    wsl_drain: crate::wsl::Drain,
     unwatch: Vec<PathBuf>,
     warned_cap: bool,
     dirty: bool,
@@ -669,6 +672,8 @@ impl Engine {
             avail: Avail::Unknown,
             git_retry: None,
             next_sweep: Instant::now() + SWEEP,
+            next_wsl: Instant::now() + WSL_CHECK_EVERY,
+            wsl_drain: crate::wsl::Drain::default(),
             unwatch: Vec::new(),
             warned_cap: false,
             dirty: false,
@@ -760,6 +765,9 @@ impl Engine {
             (dirs.common.clone(), RecursiveMode::NonRecursive),
             (dirs.common.join("refs").join("heads"), RecursiveMode::Recursive),
         ];
+        if let Some(d) = crate::wsl::path_distro(&root) {
+            self.wsl_drain.touch(&d);
+        }
         self.repos.insert(
             root,
             Repo {
@@ -859,6 +867,31 @@ impl Engine {
         let mut out = Vec::new();
         self.drop_excluded();
         let mut held = None;
+        if now >= self.next_wsl {
+            self.next_wsl = now + WSL_CHECK_EVERY;
+            let mut watched = Vec::new();
+            for root in self.repos.keys() {
+                if let Some(d) = crate::wsl::path_distro(root) {
+                    if !watched.iter().any(|x: &String| x.eq_ignore_ascii_case(&d)) {
+                        watched.push(d);
+                    }
+                }
+            }
+            if !watched.is_empty() {
+                let live = held.get_or_insert_with(|| (self.wsl_held)());
+                for distro in self.wsl_drain.expired(&watched, live) {
+                    let drop: Vec<PathBuf> = self
+                        .repos
+                        .keys()
+                        .filter(|r| crate::wsl::path_distro(r).is_some_and(|d| d.eq_ignore_ascii_case(&distro)))
+                        .cloned()
+                        .collect();
+                    for root in drop {
+                        self.drop_repo(&root);
+                    }
+                }
+            }
+        }
         if now >= self.next_sweep {
             self.next_sweep = now + SWEEP;
             let roots: Vec<PathBuf> = self.repos.keys().cloned().collect();
@@ -1998,10 +2031,19 @@ mod tests {
                 last_diff: None,
             },
         );
+        e.wsl_drain.touch("Ubuntu-24.04");
+        e.next_wsl = t;
+        // Two grace passes keep the repo (without sweeping/sampling it), then the third drops and unwatches it.
         assert!(e.tick(t + SWEEP, ts + 600.0).is_empty());
-        assert!(e.repos.contains_key(&wsl_root), "sweep and diff skip unheld WSL repo instead of probing or dropping it");
+        assert!(e.repos.contains_key(&wsl_root), "grace pass 1 keeps repo without probing");
         assert!(e.repos[&wsl_root].check_at.is_none());
         assert!(e.repos[&wsl_root].diff_pending);
+        assert!(e.tick(t + SWEEP + WSL_CHECK_EVERY, ts + 603.0).is_empty());
+        assert!(e.repos.contains_key(&wsl_root), "grace pass 2 keeps repo");
+        assert!(e.tick(t + SWEEP + 2 * WSL_CHECK_EVERY, ts + 606.0).is_empty());
+        assert!(!e.repos.contains_key(&wsl_root), "drops WSL repo after two passes without wslhost");
+        assert!(!e.unwatch.is_empty(), "queues .git dirs for unwatch so notify releases handles");
+        assert!(e.saved.repos.contains_key(&key(&wsl_root)), "keeps saved watermark for when WSL returns");
     }
 
     // kairosd has no console, so a console program it starts opens a window unless created without one.
