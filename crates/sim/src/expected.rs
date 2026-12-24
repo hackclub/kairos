@@ -135,10 +135,9 @@ impl Expected {
         self.carved.iter().map(|p| p.end - p.start).sum()
     }
 
-    /// Project seconds are each project's own union; class seconds are carved, so they add up to the total.
+    /// Project and class seconds are both carved, so each adds up to the total.
     pub fn stats(&self, from: f64, to: f64, project: Option<&str>) -> Stats {
         let mut all = Vec::new();
-        let mut projects: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
         let mut clipped: Vec<Vec<Piece>> = Vec::new();
         for device in &self.per_device {
             let mut mine = Vec::new();
@@ -152,16 +151,17 @@ impl Expected {
                     continue;
                 }
                 all.push(iv);
-                projects.entry(pr.clone()).or_default().push(iv);
                 mine.push(Piece { start: iv.0, end: iv.1, project: p.project.clone(), class: p.class.clone() });
             }
             clipped.push(mine);
         }
+        let mut projects: BTreeMap<String, f64> = BTreeMap::new();
         let mut classes: BTreeMap<String, f64> = BTreeMap::new();
         for p in carve(&clipped) {
+            *projects.entry(p.project.unwrap_or_default()).or_default() += p.end - p.start;
             *classes.entry(p.class).or_default() += p.end - p.start;
         }
-        Stats { total: union_secs(all), projects: projects.into_iter().map(|(k, v)| (k, union_secs(v))).collect(), classes }
+        Stats { total: union_secs(all), projects, classes }
     }
 
     pub fn span_totals(&self, device: usize, from: f64, to: f64) -> BTreeMap<(String, String), f64> {
@@ -223,6 +223,18 @@ mod tests {
         let tie = carve(&[vec![p(0.0, 10.0, Some("y"), "editing")], vec![p(0.0, 10.0, Some("x"), "editing")]]);
         assert_eq!(tie.len(), 1);
         assert_eq!(tie[0].project.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn two_devices_at_once_split_their_time_between_projects() {
+        let exp = Expected {
+            tz: chrono_tz::UTC,
+            stable: true,
+            per_device: vec![vec![p(0.0, 100.0, Some("a"), "reading")], vec![p(50.0, 150.0, Some("b"), "editing")]],
+            carved: Vec::new(),
+        };
+        let s = exp.stats(0.0, 1000.0, None);
+        assert_eq!((s.total, s.projects["a"], s.projects["b"]), (150.0, 50.0, 100.0));
     }
 
     #[test]
