@@ -473,6 +473,10 @@ pub trait Procs {
     fn env_var(&self, _pid: u32, _name: &str) -> Option<String> {
         None
     }
+    /// False for an elevated process on Windows, whose variables can't be told from ones that aren't set.
+    fn env_readable(&self, _pid: u32) -> bool {
+        true
+    }
     fn created_ms(&self, _pid: u32) -> Option<i64> {
         None
     }
@@ -737,7 +741,8 @@ pub(crate) struct WslArgs {
 
 pub(crate) fn parse_wsl_args(cmdline: &[String]) -> Option<WslArgs> {
     let mut out = WslArgs::default();
-    let mut i = 1;
+    // `wsl ~ -d Ubuntu` starts in the home folder, the flags come after it.
+    let mut i = if cmdline.get(1).is_some_and(|a| a == "~") { 2 } else { 1 };
     while i < cmdline.len() {
         let a = cmdline[i].as_str();
         if matches!(a, "--" | "-e" | "--exec") || !a.starts_with('-') {
@@ -779,7 +784,8 @@ fn is_wsl_management<P: Procs>(p: &P, pid: u32) -> bool {
 fn wsl_targets<P: Procs>(p: &P, desc: &[(u32, usize)], distros: &Distros) -> Vec<wsl::Target> {
     let mut out = Vec::new();
     for &(c, _) in desc {
-        if p.name(c) != "wslhost" {
+        // Without its WT_SESSION the session asked for could be another window's.
+        if p.name(c) != "wslhost" || !p.env_readable(c) {
             continue;
         }
         let Some(distro) = p
@@ -1090,6 +1096,7 @@ mod tests {
         exes: HashMap<u32, PathBuf>,
         envs: HashMap<(u32, &'static str), String>,
         created: HashMap<u32, i64>,
+        elevated: Vec<u32>,
         distros: Distros,
         wsl_shown: HashMap<String, wsl::Shown>,
         // Terminal devices are unix-only.
@@ -1107,6 +1114,7 @@ mod tests {
                 exes: HashMap::new(),
                 envs: HashMap::new(),
                 created: HashMap::new(),
+                elevated: Vec::new(),
                 distros: Distros::default(),
                 wsl_shown: HashMap::new(),
                 ttys: HashMap::new(),
@@ -1136,6 +1144,11 @@ mod tests {
 
         fn created_ms(mut self, pid: u32, ms: i64) -> Fake {
             self.created.insert(pid, ms);
+            self
+        }
+
+        fn elevated(mut self, pid: u32) -> Fake {
+            self.elevated.push(pid);
             self
         }
 
@@ -1186,6 +1199,10 @@ mod tests {
 
         fn env_var(&self, pid: u32, name: &str) -> Option<String> {
             self.envs.iter().find(|((p, k), _)| *p == pid && *k == name).map(|(_, v)| v.clone())
+        }
+
+        fn env_readable(&self, pid: u32) -> bool {
+            !self.elevated.contains(&pid)
         }
 
         fn created_ms(&self, pid: u32) -> Option<i64> {
@@ -1604,6 +1621,8 @@ mod tests {
                 created_ms: Some(1_700_000_000_000),
             }]
         );
+
+        assert!(wsl_targets(&wt("tab-1").elevated(12), &[(11, 1), (12, 2)], &distros).is_empty(), "no guess at an elevated tab's session");
 
         // Idle Codex (title is only folder basename) and agy (title stays wsl.exe) both count in the Linux project.
         let c = classify_with(&wt("tab-1").wsl("tab-1", codex_idle.clone()), 10, "", "app");

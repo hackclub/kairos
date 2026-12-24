@@ -469,6 +469,10 @@ impl Procs for Snapshot {
         process_env_var(pid, name)
     }
 
+    fn env_readable(&self, pid: u32) -> bool {
+        peb_params(pid).is_some()
+    }
+
     fn created_ms(&self, pid: u32) -> Option<i64> {
         process_created_ms(pid)
     }

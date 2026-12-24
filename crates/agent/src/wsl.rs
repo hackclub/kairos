@@ -805,6 +805,7 @@ mod tests {
         // VS Code's Remote-WSL runs its server through wsl.exe, with no terminal open.
         assert_eq!(held(&d, &[wsl("wsl.exe -d Ubuntu-24.04 sh -c wslServer.sh")], none), ["Ubuntu-24.04"]);
         assert_eq!(held(&d, &[wsl("wsl.exe --distribution-id {0A1B}")], none), ["Ubuntu-24.04"]);
+        assert_eq!(held(&d, &[wsl("wsl.exe ~ -d Ubuntu-24.04")], none), ["Ubuntu-24.04"], "not the default one");
         assert_eq!(held(&d, &[wsl("wsl.exe")], none), ["Debian"], "the default distro");
         assert!(held(&d, &[wsl("wsl.exe --list --running"), wsl("wsl.exe --shutdown")], none).is_empty());
 
