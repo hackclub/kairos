@@ -808,8 +808,10 @@ fn claude_start(person: &Person, exe: &Path, version: &str, link: &str, home: &P
         person.tab()?;
         person.enter()?;
         sleep(Duration::from_secs(1));
-        person.type_text("eng")?;
-        sleep(Duration::from_millis(500));
+        for _ in 0..2 {
+            person.down()?;
+            sleep(Duration::from_millis(300));
+        }
         screenshot(&run.join("role0.png"));
         person.enter()?;
         sleep(Duration::from_secs(1));
