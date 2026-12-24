@@ -58,19 +58,39 @@ switch ($Case) {
     'elevated' {
         # kairosd runs as a normal program, the terminal as Administrator.
         $cmd = Join-Path $dir 'start.cmd'
-        "set KAIROS_DIR=$dir`r`nwhoami /groups > `"$dir\groups.txt`"`r`n`"$exePath`" > `"$dir\out.txt`" 2>&1" | Set-Content -Encoding ascii $cmd
-        # A program whose file is labelled medium starts at medium, whatever starts it.
+        "set KAIROS_DIR=$dir`r`nwhoami /groups > `"$dir\groups.txt`"`r`nwhoami /priv > `"$dir\priv.txt`"`r`nstart /b cmd /c `"ping -n 16 127.0.0.1 >nul & wsl.exe --list --running > $dir\running.txt 2>&1`"`r`n`"$exePath`" > `"$dir\out.txt`" 2>&1" | Set-Content -Encoding ascii $cmd
+        # What a normal program gets on a PC with UAC: Administrators only for denying, no privileges, medium level.
         Copy-Item "$env:SystemRoot\System32\cmd.exe" "$dir\normal.exe"
         & icacls "$dir\normal.exe" /setintegritylevel M | Out-Null
-        Start-Process "$dir\normal.exe" -ArgumentList '/c', $cmd -WindowStyle Hidden
+        & runas.exe /trustlevel:0x20000 "$dir\normal.exe /c $cmd"
         Start-Sleep 6
         Write-Host "kairosd level: $((Get-Content "$dir\groups.txt" | Select-String 'Mandatory Label') -join ' ')"
         Write-Host "this shell:    $((whoami /groups | Select-String 'Mandatory Label') -join ' ')"
         if ((Get-Content "$dir\groups.txt" -Raw) -notmatch 'Medium Mandatory') { throw 'kairosd is not running as a normal program' }
         if (-not (Get-Process kairosd -ErrorAction SilentlyContinue)) { Get-Content "$dir\out.txt"; throw 'kairosd did not start' }
+        Write-Host "kairosd privileges: $((Get-Content "$dir\priv.txt" | Select-String '^Se') -join '; ')"
         $p = & $hold
         Start-Sleep 8; Show-Wsl 'while held'
         $p.WaitForExit()
+        Write-Host "running, asked as a normal program: $(((Get-Content "$dir\running.txt" -Raw -ErrorAction SilentlyContinue) -replace "`0", '') -replace '\s+', ' ')"
+    }
+    'notify' {
+        foreach ($base in "\\wsl$\$D\home\tester\proj\src", "\\wsl.localhost\$D\home\tester\proj\src", "$env:RUNNER_TEMP") {
+            $w = [IO.FileSystemWatcher]::new($base); $w.IncludeSubdirectories = $false
+            $err = 0; $script:n = 0
+            $id = "w$([guid]::NewGuid())"
+            foreach ($e in 'Changed', 'Created', 'Renamed', 'Error') { Register-ObjectEvent $w $e -SourceIdentifier "$id-$e" }
+            try { $w.EnableRaisingEvents = $true } catch { Write-Host "RESULT ${base}: can't watch: $_"; continue }
+            Start-Sleep 1
+            1..5 | ForEach-Object { [IO.File]::WriteAllText("$base\win$_.rs", "$_"); Start-Sleep -Milliseconds 300 }
+            Start-Sleep 2
+            $win = @(Get-Event | Where-Object { $_.SourceIdentifier -like "$id*" }).Count; Get-Event | Remove-Event
+            if ($base -like '\\*') { Bash 'tester' 'for i in 1 2 3 4 5; do echo $i > ~/proj/src/linux$i.rs; sleep 0.3; done'; Start-Sleep 2 }
+            $lin = @(Get-Event | Where-Object { $_.SourceIdentifier -like "$id*" }).Count; Get-Event | Remove-Event
+            Write-Host "RESULT ${base}: events from Windows writes=$win, from Linux writes=$lin"
+            $w.Dispose()
+        }
+        return
     }
     'piped' {
         Start-Kairos; Start-Sleep 4
