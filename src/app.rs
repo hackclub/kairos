@@ -519,8 +519,8 @@ fn vscode_start(port: u16) -> Result<Page> {
     sleep(Duration::from_secs(2));
     page.widen_chat()?;
     let picked = |page: &mut Page| -> Result<bool> { Ok(page.ax()?.iter().any(|(_, n, _)| n == "Models, Lab Model")) };
-    let until = Instant::now() + Duration::from_secs(60);
-    let mut looked = false;
+    let until = Instant::now() + Duration::from_secs(90);
+    let mut looked: Option<Instant> = None;
     while !picked(&mut page)? {
         if Instant::now() > until {
             // Indented, so the CI's result.txt keeps the lines.
@@ -531,12 +531,16 @@ fn vscode_start(port: u16) -> Result<Page> {
             let indent = |s: &str| s.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
             bail!("the chat never offered the lab's model (input width {width}). Page:\n{}\nButtons:\n{}\nAccessibility names:\n{}", indent(&page.text()?), indent(&buttons.join("\n")), indent(&names.join("\n")));
         }
-        // Until the person opens the list of models once, the chat shows a note about adding one.
-        if !looked && page.text()?.contains("Add Models") {
+        // Until the person opens the list of models once, the chat shows a note about adding one. Opened before its own
+        // extension is up, the list has nothing in it and VS Code doesn't look again by itself.
+        if looked.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) && page.text()?.contains("Add Models") {
+            if looked.is_some() {
+                eprintln!("lab: in VS Code the list of models was empty, opening it again");
+            }
             page.click("Add Models")?;
             sleep(Duration::from_secs(2));
             page.key("Escape")?;
-            looked = true;
+            looked = Some(Instant::now());
         }
         sleep(Duration::from_millis(500));
     }
@@ -1925,10 +1929,16 @@ fn rune_names(home: &Path, project: &Path) -> bool {
     ["opencode.sqlite", "opencode.sqlite-wal"].iter().any(|f| fs::read(home.join(RUNE).join(f)).is_ok_and(|b| b.windows(path.len()).any(|w| w == path)))
 }
 
-/// Stops every process whose program's path starts with one of `prefixes` (Windows).
+/// Stops every process whose program's path starts with one of `prefixes`, and first the services among them, which
+/// Windows would start again (the Codex app's sandbox is one).
 pub fn stop_under(prefixes: &[String]) {
-    let any = prefixes.iter().map(|p| format!("$_.Path -like '{p}*'")).collect::<Vec<_>>().join(" -or ");
-    let stop = format!("Get-Process | Where-Object {{ $_.Path -and ({any}) }} | Stop-Process -Force");
+    let any = |path: &str| prefixes.iter().map(|p| format!("{path} -like '{p}*'")).collect::<Vec<_>>().join(" -or ");
+    let stop = format!(
+        "Get-CimInstance Win32_Service | Where-Object {{ $p = \"$($_.PathName)\".Trim('\"'); {} }} | ForEach-Object {{ Stop-Service -Name $_.Name -Force }}; \
+         Get-Process | Where-Object {{ $_.Path -and ({}) }} | Stop-Process -Force",
+        any("$p"),
+        any("$_.Path")
+    );
     let _ = Command::new("powershell").args(["-NoProfile", "-Command", &stop]).output();
 }
 
