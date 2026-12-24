@@ -317,7 +317,7 @@ class SlowWsl {
     # While probe is hanging (it sleeps 10s, timeout is 2s), launch Notepad and measure from the
     # moment Notepad actually becomes the foreground window until kairosd writes class=other.
     $beforeHang = @(Read-FocusEvents $hangData).Count
-    $np2 = Start-Process notepad.exe -PassThru
+    $np2 = Start-Process notepad.exe -WorkingDirectory $env:RUNNER_TEMP -PassThru
     $waitFg = (Get-Date).AddSeconds(5)
     while ((Get-Date) -lt $waitFg -and ([WinUi]::ForegroundTitle() -notmatch 'Notepad')) {
         Start-Sleep -Milliseconds 20
