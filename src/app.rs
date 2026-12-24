@@ -1572,6 +1572,10 @@ fn drive_remote(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &P
                 at.set(crate::now());
                 page.key("Enter")
             };
+            // The rule takes a shorter absence, with the app left in front, for thinking (BRIDGE_MAX_SECS).
+            if let Some(left) = left {
+                sleep(Duration::from_secs_f64((left + 330.0 - crate::now()).max(0.0)));
+            }
             away.1 = crate::now();
             turns.take(i, turn, send, || page.borrow_mut().text().unwrap_or_default())?;
             sent.push((at.get(), crate::now()));
@@ -1585,7 +1589,7 @@ fn drive_remote(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &P
             let thread = client.thread()?;
             turns.model.send_to(&thread.id);
             phone = Some((client, thread));
-            sleep(Duration::from_secs(90));
+            sleep(Duration::from_secs(120));
         }
         let (client, thread) = phone.as_mut().context("no phone")?;
         // Long enough for the words and the reply before them to count whole.
@@ -2184,7 +2188,12 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         let shown = if OS == "macos" && matches!(app.source, Source::AntigravityApp) { None } else { Some("proj") };
         problems.extend(crate::front(&all, h.id, window, shown, &blank));
         problems.extend(typed_in(&all, h.id));
-        let (wrong, said) = credit::check(&p.kd, h.id, "proj", &person, &[])?;
+        let (mut wrong, said) = credit::check(&p.kd, h.id, "proj", &person, &[])?;
+        if from_elsewhere {
+            // Nobody waits on an agent here, so the last reply still counts as read for a while after the person left.
+            // remote::check looks from a minute later on.
+            wrong.retain(|w| !w.contains("while nobody had touched anything"));
+        }
         problems.extend(wrong);
         summary = Some(said);
     }
