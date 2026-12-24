@@ -1493,6 +1493,17 @@ fn run() -> Result<bool> {
             sleep(Duration::from_millis(250));
         }
     }
+    // OpenCode 1.x installs its plugin package on a first start, in its own process. On Windows that takes over a minute
+    // in which it takes no keys, so a prompt typed then is dated when it was over (BUGS #111).
+    if h.id == "opencode" && version.starts_with("1.") && cfg!(windows) && wsl.is_none() {
+        let (began, done) = (Instant::now(), home.join(".config/opencode/node_modules/.package-lock.json"));
+        while !done.exists() && !term.exited() && began.elapsed() < Duration::from_secs(240) {
+            sleep(Duration::from_millis(250));
+        }
+        let what = if done.exists() { "took" } else { "hadn't finished after" };
+        eprintln!("lab: OpenCode's first start {what} {} s installing its plugin package", began.elapsed().as_secs());
+        sleep(Duration::from_secs(3));
+    }
     let mut reopen = || {
         if launch.archive && !vm {
             match &wsl {
