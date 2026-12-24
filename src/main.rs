@@ -700,7 +700,12 @@ fn clear(old: &Path) -> Result<()> {
         if !cfg!(windows) || began.elapsed() > Duration::from_secs(30) {
             bail!("removing {}: {e}, held by {by:?}{}", old.display(), running());
         }
-        app::stop_under(&[format!("{}\\", old.display())]);
+        let mut stop = vec![format!("{}\\", old.display())];
+        if old.ends_with(".codex") {
+            // The app can start its sandbox service after the run before has stopped everything.
+            stop.push(app::codex_package());
+        }
+        app::stop_under(&stop);
         sleep(Duration::from_millis(500));
     }
     if let Some(by) = held {

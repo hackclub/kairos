@@ -1939,7 +1939,14 @@ pub fn stop_under(prefixes: &[String]) {
         any("$p"),
         any("$_.Path")
     );
-    let _ = Command::new("powershell").args(["-NoProfile", "-Command", &stop]).output();
+    if let Ok(o) = Command::new("powershell").args(["-NoProfile", "-Command", &stop]).output() {
+        String::from_utf8_lossy(&o.stderr).lines().filter(|l| !l.trim().is_empty()).take(3).for_each(|l| eprintln!("lab: stopping programs: {l}"));
+    }
+}
+
+/// Where Windows keeps the Codex app, and the sandbox service that comes with it.
+pub fn codex_package() -> String {
+    format!("{}\\WindowsApps\\OpenAI.Codex_", std::env::var("ProgramFiles").unwrap_or_default())
 }
 
 /// The app's own logs for a run that failed: every small .log file under `dir`, kept in the run folder (whose upload
@@ -2274,8 +2281,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         // What the tree missed, like a helper whose parent quit first. A codex left running holds files in ~/.codex,
         // the real home's on Windows, and the next run there can't clear it.
         let harness = cli.ancestors().find(|a| a.parent() == Some(tools.as_path())).unwrap_or(&bin_dir);
-        let package = format!("{}\\WindowsApps\\OpenAI.Codex_", std::env::var("ProgramFiles").unwrap_or_default());
-        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), package]);
+        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), codex_package()]);
     } else {
         let _ = Command::new("pkill").arg("-f").arg(folder).status();
         // The agent's server the app started from the harness's own folder, or agy from the run's home.
