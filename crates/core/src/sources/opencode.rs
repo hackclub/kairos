@@ -304,6 +304,8 @@ struct MsgRow {
     app: bool,
     wake: bool,
     image: bool,
+    /// The names OpenCode wrote into the text for the images pasted there, as a JSON list.
+    pasted: Option<String>,
 }
 
 struct PartRow {
@@ -448,7 +450,7 @@ impl Schema {
             Schema::Legacy => {
                 "SELECT id, time_created, json_extract(data, '$.role') = 'user', json_extract(data, '$.time.completed'),
                     json_extract(data, '$.finish'), COALESCE(json_type(data, '$.error') = 'object', 0),
-                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0, 0, 0
+                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0, 0, 0, NULL
                  FROM message WHERE session_id = ?1 AND time_created >= ?2 ORDER BY time_created, id"
             }
             Schema::V2 { .. } => {
@@ -457,7 +459,10 @@ impl Schema {
                     json_extract(data, '$.model.id'), json_extract(data, '$.agent'), json_extract(data, '$.text'),
                     COALESCE(json_type(data, '$.metadata') = 'object', 0), type = 'synthetic',
                     CASE WHEN type = 'user' AND trim(json_extract(data, '$.text')) = '' THEN EXISTS (
-                        SELECT 1 FROM json_each(data, '$.files') f WHERE json_extract(data, f.fullkey || '.mime') LIKE 'image/%') ELSE 0 END
+                        SELECT 1 FROM json_each(data, '$.files') f WHERE json_extract(data, f.fullkey || '.mime') LIKE 'image/%') ELSE 0 END,
+                    CASE WHEN type = 'user' THEN (
+                        SELECT json_group_array(json_extract(data, f.fullkey || '.mention.text')) FROM json_each(data, '$.files') f
+                        WHERE json_extract(data, f.fullkey || '.mime') LIKE 'image/%' AND json_extract(data, f.fullkey || '.source.type') = 'inline') END
                  FROM session_message WHERE session_id = ?1 AND time_created >= ?2
                     AND (type IN ('user', 'assistant') OR (type = 'synthetic' AND json_extract(data, '$.text') LIKE '<background-result%'))
                  ORDER BY seq"
@@ -478,6 +483,7 @@ impl Schema {
                 app: r.get::<_, i64>(9).unwrap_or(0) != 0,
                 wake: r.get::<_, i64>(10).unwrap_or(0) != 0,
                 image: r.get::<_, i64>(11).unwrap_or(0) != 0,
+                pasted: r.get(12).ok().flatten(),
             })
         })?;
         rows.collect()
@@ -571,14 +577,16 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
         }
         let sent = if r.user { sent_at(&r.id, r.created) } else { None };
         index.insert(r.id, msgs.len());
+        let pasted: Vec<Option<String>> = r.pasted.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
+        let text = pasted.iter().flatten().fold(r.text.unwrap_or_default(), |text, name| text.replacen(name.as_str(), "", 1));
         msgs.push(Msg {
             user: r.user,
             app: r.app,
             wake: r.wake,
             created: r.created,
             sent,
-            text: r.text.unwrap_or_default(),
-            image: r.image,
+            text,
+            image: r.image || !pasted.is_empty(),
             completed: r.completed,
             finish: r.finish,
             errored: r.error,
@@ -1414,6 +1422,23 @@ mod tests {
             send("m5", 3_000_000, "text/plain");
             assert!(src.poll().is_empty(), "v2 {v2}");
         }
+    }
+
+    // As the desktop app 2.6.7 (lab run, 2026-12-24) and the terminal write them, cut down.
+    #[test]
+    fn the_name_opencode_writes_for_a_pasted_image_is_not_typed() {
+        let db = Db::new("image-name", true);
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        src.poll();
+        let mut send = |id: &str, at: i64, text: &str, source: &str, names: &[&str]| {
+            let files: Vec<Value> = names.iter().map(|n| json!({ "data": "iVBORw0KGgo=", "mime": "image/png", "source": { "type": source }, "mention": { "start": 0, "end": n.len(), "text": n } })).collect();
+            db.msg("s1", id, at, &json!({ "text": text, "files": files, "time": { "created": at } }).to_string());
+            src.poll().iter().find_map(|f| if let Kind::Prompt { words, .. } = &f.kind { Some(*words) } else { None })
+        };
+        assert_eq!(send("m3", 2_000_000, "@pasted-image-1.png", "inline", &["@pasted-image-1.png"]), Some(0));
+        assert_eq!(send("m4", 3_000_000, "[Image 1] [Image 2] what changed here?", "inline", &["[Image 1]", "[Image 2]"]), Some(3));
+        assert_eq!(send("m5", 4_000_000, "make @logo.png smaller", "uri", &["@logo.png"]), Some(3), "a file the person picked");
     }
 
     #[test]

@@ -159,7 +159,7 @@ pub struct LastTurn {
 }
 
 pub fn prompt_stats(text: &str) -> (usize, bool) {
-    let text = strip_reminders(text);
+    let text = sent_text(text);
     let text = text.trim();
     (text.split_whitespace().count(), is_paste(text))
 }
@@ -343,6 +343,34 @@ pub(crate) fn strip_reminders(s: &str) -> String {
         out = kept;
     }
     out
+}
+
+/// The words of a prompt that are the person's: without reminders, and without what T3 Code adds to a message with
+/// attachments, a note on each after the text and a sentence of its own where nothing was typed.
+pub(crate) fn sent_text(s: &str) -> String {
+    const NOTHING_TYPED: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
+    let mut out = strip_reminders(s);
+    let notes = out.match_indices("[Attached ").map(|(i, _)| i).find(|&i| (i == 0 || out[..i].ends_with("\n\n")) && only_notes(&out[i..]));
+    if let Some(i) = notes {
+        out.truncate(i);
+    }
+    let typed = out.trim();
+    if typed.strip_prefix("Ultrathink:").unwrap_or(typed).trim_start() == NOTHING_TYPED {
+        return String::new();
+    }
+    out
+}
+
+// The notes can be followed by the text of a captured window, for the model.
+fn only_notes(mut s: &str) -> bool {
+    while !s.is_empty() && !s.starts_with("Untrusted captured-window data follows as JSON.") && !s.starts_with("[Optional captured-window context was truncated") {
+        let (line, rest) = s.split_once('\n').unwrap_or((s, ""));
+        if !line.starts_with("[Attached ") || !(line.contains("\" is saved at: ") || line.contains("\" is unavailable: could not resolve")) {
+            return false;
+        }
+        s = rest.trim_start();
+    }
+    true
 }
 
 /// Claude Code 2.1 writes a paste into the transcript on its own lines between `<pasted_content id="…">` tags, after a

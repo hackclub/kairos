@@ -1382,6 +1382,19 @@ mod tests {
     }
 
     #[test]
+    fn a_message_with_only_an_image_from_t3_code_is_a_prompt_with_no_words() {
+        const NOTE: &str = r#"[Attached image \"image.png\" is saved at: /home/me/.t3/userdata/attachments/e30a-89de.png]"#;
+        let words = |text: &str| {
+            let out = run(&[&P.replace("please fix the failing parser test now", text), DONE]);
+            assert_eq!(out.iter().map(|f| f.kind.name()).collect::<Vec<_>>(), ["prompt", "reply_done"]);
+            if let Kind::Prompt { words, .. } = out[0].kind { words } else { unreachable!() }
+        };
+        let alone = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
+        assert_eq!(words(&format!(r"{alone}\n\n{NOTE}")), 0);
+        assert_eq!(words(&format!(r"what is wrong here?\n\n{NOTE}\n\n{NOTE}")), 4);
+    }
+
+    #[test]
     fn a_queued_prompt_says_when_it_was_sent() {
         let sent = |extra: &str| -> Option<f64> {
             let line = P.replace(r#""type":"user","#, &format!(r#""type":"user",{extra}"#));
