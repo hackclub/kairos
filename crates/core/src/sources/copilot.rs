@@ -28,7 +28,6 @@ pub fn default_roots() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("VSCODE_PORTABLE") {
         roots.push(PathBuf::from(p).join("user-data"));
     }
-    roots.retain(|r| r.is_dir());
     roots
 }
 
@@ -511,6 +510,21 @@ mod tests {
         let turns = turns(&json!({ "requests": [r] }), 110.0);
         assert_eq!(turns.len(), 1);
         assert_eq!((turns[0].words, turns[0].pasted, turns[0].reply_words, turns[0].done), (0, false, 4, Some(109.0)));
+    }
+
+    #[test]
+    fn vs_code_first_opened_after_kairosd_started_is_read() {
+        if let Some(home) = dirs::home_dir() {
+            assert!(default_roots().contains(&home.join("snap/code/current/.config/Code")), "whether it's there yet or not");
+        }
+        let root = std::env::temp_dir().join(format!("kairos-copilot-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut src = Copilot::new(vec![root.clone()]);
+        assert!(src.poll().is_empty());
+        let dir = Dir::new("late");
+        let doc = json!({ "sessionId": "s1", "requests": [request("r1", now().ceil() + 1.0, "please fix the failing parser test now")] });
+        fs::write(dir.session(), line(json!({ "kind": 0, "v": doc }))).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt"]);
     }
 
     #[test]
