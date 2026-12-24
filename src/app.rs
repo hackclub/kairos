@@ -523,9 +523,12 @@ fn vscode_start(port: u16) -> Result<Page> {
     while !picked(&mut page)? {
         if Instant::now() > until {
             // Indented, so the CI's result.txt keeps the lines.
-            let names: Vec<String> = page.ax()?.into_iter().map(|(r, n, _)| format!("{r}: {n}")).take(80).collect();
+            let width = page.eval("document.querySelector('.interactive-input-part')?.getBoundingClientRect().width ?? 0").unwrap_or_default();
+            let ax = page.ax()?;
+            let buttons: Vec<String> = ax.iter().filter(|(r, _, _)| r == "button").map(|(_, n, _)| n.clone()).collect();
+            let names: Vec<String> = ax.into_iter().map(|(r, n, _)| format!("{r}: {n}")).take(80).collect();
             let indent = |s: &str| s.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
-            bail!("the chat never offered the lab's model. Page:\n{}\nAccessibility names:\n{}", indent(&page.text()?), indent(&names.join("\n")));
+            bail!("the chat never offered the lab's model (input width {width}). Page:\n{}\nButtons:\n{}\nAccessibility names:\n{}", indent(&page.text()?), indent(&buttons.join("\n")), indent(&names.join("\n")));
         }
         // Until the person opens the list of models once, the chat shows a note about adding one.
         if !looked && page.text()?.contains("Add Models") {
@@ -1274,19 +1277,23 @@ impl Page {
     fn widen_chat(&mut self) -> Result<()> {
         let at = self.eval(
             "(() => { const i = document.querySelector('.interactive-input-part'), a = document.querySelector('.part.auxiliarybar'); \
-               if (!i || !a || i.getBoundingClientRect().width >= 200) return null; \
+               if (!i || !a) return null; \
+               const w = i.getBoundingClientRect().width; \
+               if (w >= 380) return null; \
                const l = a.getBoundingClientRect().left; \
                const s = [...document.querySelectorAll('.monaco-sash.vertical')].map(e => e.getBoundingClientRect()).filter(r => r.height > 100) \
                  .sort((p, q) => Math.abs(p.x + p.width / 2 - l) - Math.abs(q.x + q.width / 2 - l))[0]; \
-               return s ? [s.x + s.width / 2, s.y + s.height / 2] : null; })()",
+               return s ? [s.x + s.width / 2, s.y + s.height / 2, Math.min(260, Math.ceil(420 - w))] : null; })()",
         )?;
-        let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else { return Ok(()) };
+        let (Some(x), Some(y), Some(drag)) = (at[0].as_f64(), at[1].as_f64(), at[2].as_f64()) else { return Ok(()) };
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))?;
         self.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }))?;
-        for dx in (10..=200).step_by(10) {
-            self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x - f64::from(dx), "y": y, "buttons": 1 }))?;
+        let steps = (drag / 10.0).ceil() as i32;
+        for i in 1..=steps {
+            let dx = (f64::from(i) * 10.0).min(drag);
+            self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x - dx, "y": y, "buttons": 1 }))?;
         }
-        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x - 200.0, "y": y, "button": "left", "clickCount": 1 }))?;
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x - drag, "y": y, "button": "left", "clickCount": 1 }))?;
         Ok(())
     }
 
@@ -1949,6 +1956,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut vscode_logs = None;
     let launch = if matches!(app.source, Source::VsCode) {
         let (data, named) = vscode_data(&p.home)?;
+        if !named && args.real_home && OS == "windows" {
+            let _ = fs::remove_dir_all(&data);
+        }
         vscode_setup(&data, &url)?;
         hackatime(&exe, &args.kairosd, &p)?;
         if named {
