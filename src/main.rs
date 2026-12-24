@@ -1191,7 +1191,7 @@ fn wsl_keep(w: &Wsl, run: &Path, stores: &[&str]) -> Result<()> {
     fs::create_dir_all(&to_win)?;
     let to_linux = wsl_run(&w.distro, &["wslpath", "-u", &to_win.to_string_lossy().replace('\\', "/")])?;
     for store in stores {
-        let script = r#"if [ -e "$3/$1" ]; then mkdir -p "$2/$(dirname "$1")" && cp -r "$3/$1" "$2/$(dirname "$1")/"; fi"#;
+        let script = r#"if [ -e "$3/$1" ]; then mkdir -p "$2/$(dirname "$1")" && cp -rL "$3/$1" "$2/$(dirname "$1")/"; fi"#;
         wsl_sh(&w.distro, script, &[store, &to_linux, &w.linux_home])?;
     }
     Ok(())
@@ -1540,6 +1540,32 @@ fn run() -> Result<bool> {
     match &wsl {
         Some(w) => wsl_keep(w, run, h.stores)?,
         None => keep(&p, h.stores)?,
+    }
+    if drove.is_err() {
+        if let Some(w) = &wsl {
+            eprintln!("lab: model requests={}", model.requests().len());
+            if let Ok(info) = wsl_sh(
+                &w.distro,
+                "ls -la \"$1/.gemini/antigravity-cli\" 2>&1; echo '--- curl ---'; curl -sS -m 5 -i \"$2/v1/models\" 2>&1 | head -n 5 || true; echo '--- cli.log ---'; tail -n 30 \"$1/.gemini/antigravity-cli/cli.log\" 2>&1 || true; echo '--- pty/screen ---'; ls -la \"$1/.gemini/antigravity-cli/brain\" 2>&1 || true",
+                &[&w.linux_home, &url],
+            ) {
+                info.lines().for_each(|l| eprintln!("lab: {l}"));
+            }
+            if let Ok(text) = fs::read_to_string(kd.join("sources.json")) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Some(m) = v.as_object() {
+                        let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                        eprintln!("lab: sources.json keys: {keys:?}");
+                    }
+                }
+            }
+            if let Ok(all) = events(kd) {
+                eprintln!("lab: events={} mine={}", all.len(), all.iter().filter(|e| e["harness"] == h.id).count());
+                for e in all.iter().filter(|e| e["kind"] == "focus").take(10) {
+                    eprintln!("lab: focus class={} project={} app={}", e["class"], e["project"], e["app"]);
+                }
+            }
+        }
     }
     let done = drove?;
 
