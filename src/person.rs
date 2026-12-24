@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -89,6 +90,14 @@ impl Person {
 
     pub fn tab(&self) -> Result<()> {
         keys(Key::Tab)?;
+        self.log.lock().unwrap().inputs.push(crate::now());
+        Ok(())
+    }
+
+    /// Puts the image on the system's clipboard and pastes it into the window in front.
+    pub fn paste_image(&self, png: &Path) -> Result<()> {
+        copy_image(png)?;
+        keys(Key::Paste)?;
         self.log.lock().unwrap().inputs.push(crate::now());
         Ok(())
     }
@@ -192,6 +201,29 @@ enum Key {
     Char(char),
     Enter,
     Tab,
+    Paste,
+}
+
+fn copy_image(png: &Path) -> Result<()> {
+    let file = png.display();
+    let mut copy = if cfg!(windows) {
+        let mut c = std::process::Command::new("powershell");
+        let set = format!("Add-Type -AssemblyName System.Windows.Forms, System.Drawing; [System.Windows.Forms.Clipboard]::SetImage([System.Drawing.Image]::FromFile('{file}'))");
+        c.args(["-NoProfile", "-STA", "-Command", &set]);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("osascript");
+        c.args(["-e", &format!("set the clipboard to (read (POSIX file \"{file}\") as «class PNGf»)")]);
+        c
+    } else {
+        let mut c = std::process::Command::new("xclip");
+        c.args(["-selection", "clipboard", "-t", "image/png", "-i"]).arg(png);
+        c
+    };
+    // xclip stays to serve the clipboard, so it must not hold the lab's own output open.
+    let null = std::process::Stdio::null;
+    anyhow::ensure!(copy.stdin(null()).stdout(null()).stderr(null()).status()?.success(), "the image never got on the clipboard");
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -201,6 +233,7 @@ fn keys(k: Key) -> Result<()> {
         Key::Char(c) => xdotool.args(["type", "--delay", "0", "--"]).arg(c.to_string()),
         Key::Enter => xdotool.args(["key", "Return"]),
         Key::Tab => xdotool.args(["key", "Tab"]),
+        Key::Paste => xdotool.args(["key", "ctrl+v"]),
     };
     anyhow::ensure!(xdotool.status().map_err(|e| anyhow::anyhow!("xdotool: {e}"))?.success(), "xdotool could not type");
     Ok(())
@@ -228,13 +261,15 @@ fn keys(k: Key) -> Result<()> {
         Key::Char(c) => (0, c.encode_utf16(&mut units)),
         Key::Enter => (36, &[]),
         Key::Tab => (48, &[]),
+        Key::Paste => (9, &[]),
     };
+    const COMMAND: u64 = 0x0010_0000;
     for down in [true, false] {
         unsafe {
             let e = CGEventCreateKeyboardEvent(null(), code, down);
             anyhow::ensure!(!e.is_null(), "CGEventCreateKeyboardEvent failed");
             // Command and Shift from go_to_folder stay on for new events, and every letter has the A key's code.
-            CGEventSetFlags(e, 0);
+            CGEventSetFlags(e, if matches!(k, Key::Paste) { COMMAND } else { 0 });
             if !text.is_empty() {
                 CGEventKeyboardSetUnicodeString(e, text.len(), text.as_ptr());
             }
@@ -283,7 +318,7 @@ fn go_to_folder() -> Result<()> {
 #[cfg(windows)]
 fn keys(k: Key) -> Result<()> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_RETURN, VK_TAB,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_CONTROL, VK_RETURN, VK_TAB,
     };
     let key = |vk: u16, scan: u16, flags: u32| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -297,6 +332,10 @@ fn keys(k: Key) -> Result<()> {
                 events.push(key(0, u, KEYEVENTF_UNICODE));
                 events.push(key(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
             }
+        }
+        Key::Paste => {
+            const V: u16 = 0x56;
+            events.extend([key(VK_CONTROL, 0, 0), key(V, 0, 0), key(V, 0, KEYEVENTF_KEYUP), key(VK_CONTROL, 0, KEYEVENTF_KEYUP)]);
         }
         Key::Enter | Key::Tab => {
             let vk = if matches!(k, Key::Enter) { VK_RETURN } else { VK_TAB };

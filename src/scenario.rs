@@ -54,6 +54,8 @@ pub struct Turn {
     pub fork: bool,
     /// The app gets a second account before this turn, which starts a thread on it (T3 Code).
     pub account: bool,
+    /// An image pasted into the message box and sent with nothing typed.
+    pub image: bool,
 }
 
 pub struct Scenario {
@@ -475,6 +477,39 @@ pub fn before_account() -> Scenario {
         turns: vec![
             Turn { prompt: "this is an old question from before", say: "And an old answer.", ..Turn::default() },
             Turn { prompt: "and one more old question", say: "One more old answer.", ..Turn::default() },
+        ],
+    }
+}
+
+/// A screenshot sent without a word, between prompts that are typed.
+pub fn image() -> Scenario {
+    Scenario {
+        name: "image",
+        turns: vec![
+            Turn {
+                prompt: "please write a small hello program in python",
+                acts: vec![Act::Write { path: "hello.py", content: HELLO }],
+                say: "Done. I wrote hello.py, a small program that greets the world when you run it.",
+                ..Turn::default()
+            },
+            Turn {
+                image: true,
+                say: "The picture is a plain red square with nothing else in it, no text and no border. If it is meant to be an icon it will look fine at any size, since there is nothing in it that could blur.",
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "put that red in a module called colors please",
+                acts: vec![Act::Write { path: "colors.py", content: "RED = \"#d02020\"\n" }],
+                say: "Wrote colors.py.",
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "commit all of that please",
+                acts: vec![Act::Shell { cmd: "git add -A" }, Act::Shell { cmd: "git commit -m \"add colors\"" }],
+                say: "Committed.",
+                restart: true,
+                ..Turn::default()
+            },
         ],
     }
 }

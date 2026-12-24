@@ -249,6 +249,31 @@ pub fn check(kd: &Path, harness: &str, project: &str, person: &Person, closed: &
     Ok((problems, summary))
 }
 
+/// The prompt at `nth` was an image with nothing typed: it earns no typing, and the reply to it is read like any other.
+pub fn image(kd: &Path, harness: &str, nth: usize) -> Result<(Vec<String>, Vec<String>)> {
+    let mut problems = Vec::new();
+    let events = read(kd, &mut problems)?;
+    let credits = Rule::CURRENT.apply(&events);
+    let at = |name: &str| -> Vec<f64> { events.iter().filter(|e| e.harness.as_deref() == Some(harness) && e.kind.name() == name).map(|e| e.ts).collect() };
+    let (prompts, replies) = (at("prompt"), at("reply_done"));
+    let (Some(&sent), Some(&next)) = (prompts.get(nth), prompts.get(nth + 1)) else { return Ok((problems, Vec::new())) };
+    let class = |name: &str, span: Span| secs(&meet(&union(credits.iter().filter(|c| c.class.as_str() == name).map(|c| (c.start, c.end)).collect()), &[span]));
+    let before = replies.iter().copied().filter(|t| *t < sent).last().unwrap_or(f64::MIN);
+    let typing = class("typing", (before, sent));
+    if typing > 0.5 {
+        problems.push(format!("the image sent without a word earned {typing:.1} s of typing"));
+    }
+    let Some(done) = replies.iter().copied().find(|t| *t > sent && *t < next) else {
+        problems.push("the reply to the image never came".to_string());
+        return Ok((problems, Vec::new()));
+    };
+    let reading = class("reading", (done, next));
+    if reading < 5.0 {
+        problems.push(format!("the reply to the image earned {reading:.1} s of reading, the person took 10 s over it"));
+    }
+    Ok((problems, vec![format!("the image: {typing:.1} s of typing before it, {reading:.1} s of reading its reply")]))
+}
+
 /// Prompts typed while the agent worked on the turn before: each gets typing credit of its own for the time the person
 /// spent on it (looking, thinking, typing), which ended when they pressed Enter, not when the harness got to the prompt. `typed` is
 /// the turn, when the person began and when they pressed Enter. The second list says what each got.

@@ -1321,6 +1321,23 @@ impl Page {
         Ok(())
     }
 
+    /// Pastes the image and waits until the page shows it.
+    fn paste_image(&mut self, person: &Person, image: &Path) -> Result<()> {
+        const SHOWN: &str = "document.querySelectorAll('img').length";
+        let before = self.eval(SHOWN)?.as_u64();
+        person.paste_image(image)?;
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.eval(SHOWN)?.as_u64() <= before {
+            if Instant::now() > until {
+                bail!("the pasted image never showed. Page:\n{}", self.text()?);
+            }
+            sleep(Duration::from_millis(300));
+        }
+        // It may still be on its way to the app's server.
+        sleep(Duration::from_secs(2));
+        Ok(())
+    }
+
     fn key(&mut self, key: &str) -> Result<()> {
         let code = match key {
             "Enter" => 13,
@@ -1418,6 +1435,7 @@ struct Turns<'a> {
     model: &'a Model,
     person: &'a Person,
     restart: &'a mut dyn FnMut() -> Result<()>,
+    image: &'a Path,
 }
 
 impl Turns<'_> {
@@ -1440,9 +1458,24 @@ impl Turns<'_> {
             sleep(Duration::from_millis(200));
         }
         self.person.busy(true);
-        sleep(Duration::from_secs(4));
+        sleep(Duration::from_secs(if turn.image { 10 } else { 4 }));
         Ok(())
     }
+}
+
+/// Says in OpenCode's settings that the lab's model reads images, in the words of 1.x and of 2.x.
+fn opencode_sees(home: &Path) -> Result<()> {
+    let path = home.join(".config").join("opencode").join("opencode.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    let media = json!({ "input": ["text", "image"], "output": ["text"] });
+    config["provider"]["lab"]["models"]["test-model"] = json!({ "attachment": true, "tool_call": true, "modalities": media });
+    if config["providers"].is_object() {
+        let mut can = media;
+        can["tools"] = json!(true);
+        config["providers"]["lab"]["models"]["test-model"] = json!({ "capabilities": can });
+    }
+    fs::write(&path, serde_json::to_string_pretty(&config)?)?;
+    Ok(())
 }
 
 /// The Antigravity IDE's first run: a welcome over the editor and the agent's terms in its panel, then its message box.
@@ -1732,10 +1765,14 @@ const VSCODE_COMPOSER: &str = "[...document.querySelectorAll('.interactive-input
 
 fn drive(page: &mut Page, composer: &str, scenario: &Scenario, turns: &mut Turns) -> Result<()> {
     let page = std::cell::RefCell::new(page);
+    let (person, image) = (turns.person.clone(), turns.image.to_path_buf());
     for (i, turn) in scenario.turns.iter().enumerate() {
         let send = |prompt: &str| -> Result<()> {
             let mut page = page.borrow_mut();
             page.click_at(composer, "the message box")?;
+            if turn.image {
+                page.paste_image(&person, &image)?;
+            }
             page.type_text(prompt)?;
             sleep(Duration::from_millis(400));
             page.key("Enter")
@@ -1756,9 +1793,14 @@ fn type_in(scenario: &Scenario, kd: &Path, turns: &mut Turns, start: impl FnOnce
     }
     sleep(Duration::from_secs(8));
     start()?;
-    let person = turns.person.clone();
+    let (person, image) = (turns.person.clone(), turns.image.to_path_buf());
     for (i, turn) in scenario.turns.iter().enumerate() {
         let send = |prompt: &str| -> Result<()> {
+            if turn.image {
+                person.paste_image(&image)?;
+                sleep(Duration::from_secs(3));
+                screenshot(&image.with_file_name("pasted.png"));
+            }
             person.type_text(prompt)?;
             sleep(Duration::from_millis(400));
             person.enter()
@@ -1853,6 +1895,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let scenario = Arc::new(match args.scenario.as_str() {
         "remote" if t3 => scenario::remote(),
         "account" if t3 && app.id != "t3code-opencode" => scenario::account(),
+        "image" if t3 || ["opencode-desktop", "antigravity-app"].contains(&app.id) => scenario::image(),
         "basic" => scenario::app(),
         other => bail!("{} has no scenario {other:?}", app.id),
     });
@@ -1903,6 +1946,13 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     } else {
         (h.prepare)(&p.home, &p.project, &url, "latest")?
     };
+    let image = p.run.join("red.png");
+    if scenario.name == "image" {
+        fs::write(&image, include_bytes!("red.png"))?;
+        if h.id == "opencode" {
+            opencode_sees(&p.home)?;
+        }
+    }
     let own = p.home.join("accounts").join("work");
     if scenario.name == "account" {
         let _ = fs::remove_dir_all(&own);
@@ -1996,7 +2046,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         daemon = crate::daemon(args, &p)?;
         Ok(())
     };
-    let mut turns = Turns { model: &model, person: &person, restart: &mut restart };
+    let mut turns = Turns { model: &model, person: &person, restart: &mut restart, image: &image };
     let start = |page: &mut Page| match app.source {
         Source::Codex => codex_start(page, &p.run, &p.project.file_name().unwrap_or_default().to_string_lossy(), &person, &p.project),
         Source::AntigravityApp => antigravity_project(page, &person, &p.project),
@@ -2182,6 +2232,11 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     }
     if scenario.name == "account" {
         problems.extend(account_used(&own, &scenario));
+    }
+    if let Some(nth) = scenario.turns.iter().position(|t| t.image).filter(|_| args.window) {
+        let (wrong, said) = credit::image(&p.kd, h.id, nth)?;
+        problems.extend(wrong);
+        notes.extend(said);
     }
     let mut summary = None;
     if args.window {

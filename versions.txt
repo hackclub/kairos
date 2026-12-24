@@ -66,3 +66,8 @@ t3code latest account
 t3code-codex latest account
 opencode 1.x fork
 opencode 2.x fork
+opencode-desktop latest image
+antigravity-app latest image
+t3code-opencode latest image
+t3code latest image
+t3code-codex latest image
