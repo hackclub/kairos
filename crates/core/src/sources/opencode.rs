@@ -318,6 +318,8 @@ struct PartRow {
     patch: Option<String>,
     files: Option<String>,
     ts: Option<i64>,
+    /// The name OpenCode wrote into the text for this file, like `[Image 1]` or `@src/a.png`.
+    named: Option<String>,
 }
 
 struct WorkRow {
@@ -497,14 +499,14 @@ impl Schema {
                     COALESCE(json_extract(data, '$.synthetic') OR json_extract(data, '$.ignored'), 0),
                     json_extract(data, '$.tool'), COALESCE(json_extract(data, '$.state.input.filePath'), json_extract(data, '$.state.input.path')),
                     json_extract(data, '$.state.input.patchText'), json_extract(data, '$.files'),
-                    json_extract(data, '$.state.time.start')
+                    json_extract(data, '$.state.time.start'), json_extract(data, '$.source.text.value')
                  FROM part WHERE session_id = ?1 AND time_created >= ?2 ORDER BY time_created, id"
                     .to_string()
             }
             Schema::V2 { rows } => format!(
                 "SELECT c.msg, c.type, CASE WHEN c.type = 'text' THEN json_extract(c.value, '$.text') END,
                     0, json_extract(c.value, '$.name'), COALESCE(json_extract(c.value, '$.state.input.filePath'), json_extract(c.value, '$.state.input.path')),
-                    json_extract(c.value, '$.state.input.patchText'), NULL, json_extract(c.value, '$.time.created')
+                    json_extract(c.value, '$.state.input.patchText'), NULL, json_extract(c.value, '$.time.created'), NULL
                  FROM {} c WHERE c.created >= ?2 ORDER BY c.seq, c.src, c.ord",
                 v2_parts(rows)
             ),
@@ -521,6 +523,7 @@ impl Schema {
                 patch: r.get(6).ok().flatten(),
                 files: r.get(7).ok().flatten(),
                 ts: r.get(8).ok().flatten(),
+                named: r.get(9).ok().flatten(),
             })
         })?;
         rows.collect()
@@ -594,6 +597,7 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
             ..Msg::default()
         });
     }
+    let mut pasted: Vec<(usize, String)> = Vec::new();
     for p in parts {
         let Some(&i) = index.get(&p.msg) else { continue };
         let m = &mut msgs[i];
@@ -609,7 +613,10 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
                     m.words += words(&text);
                 }
             }
-            "file" if m.user => m.image |= p.text.is_some_and(|mime| mime.starts_with("image/")),
+            "file" if m.user && p.text.is_some_and(|mime| mime.starts_with("image/")) => {
+                m.image = true;
+                pasted.extend(p.named.filter(|n| n.starts_with("[Image ")).map(|n| (i, n)));
+            }
             "tool" => {
                 m.tools.push(p.ts.unwrap_or(m.created));
                 let name = p.tool.as_deref().unwrap_or("");
@@ -625,6 +632,9 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
             }
             _ => {}
         }
+    }
+    for (i, name) in pasted {
+        msgs[i].text = msgs[i].text.replacen(&name, "", 1);
     }
     msgs.retain(|m| !m.user || m.image || !m.text.trim().is_empty());
     msgs
@@ -1439,6 +1449,26 @@ mod tests {
         assert_eq!(send("m3", 2_000_000, "@pasted-image-1.png", "inline", &["@pasted-image-1.png"]), Some(0));
         assert_eq!(send("m4", 3_000_000, "[Image 1] [Image 2] what changed here?", "inline", &["[Image 1]", "[Image 2]"]), Some(3));
         assert_eq!(send("m5", 4_000_000, "make @logo.png smaller", "uri", &["@logo.png"]), Some(3), "a file the person picked");
+    }
+
+    // The 1.x terminal (packages/tui prompt, 1.19.6) keeps the name in the text and on the file's own part.
+    #[test]
+    fn a_pasted_image_in_a_1x_store_is_not_typed_either() {
+        let db = Db::new("image-name-1x", false);
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        src.poll();
+        let mut send = |id: &str, at: i64, text: &str, names: &[&str]| {
+            db.user("s1", id, at, text);
+            for (k, n) in names.iter().enumerate() {
+                let source = json!({ "type": "file", "path": "logo.png", "text": { "start": 0, "end": n.len(), "value": n } });
+                db.part("s1", id, &format!("{id}-u{k}"), at, &json!({ "type": "file", "mime": "image/png", "url": "data:x", "source": source }).to_string());
+            }
+            src.poll().iter().find_map(|f| if let Kind::Prompt { words, .. } = &f.kind { Some(*words) } else { None })
+        };
+        assert_eq!(send("m3", 2_000_000, "[Image 1] ", &["[Image 1]"]), Some(0));
+        assert_eq!(send("m4", 3_000_000, "[Image 1] [Image 2] what changed here?", &["[Image 1]", "[Image 2]"]), Some(3));
+        assert_eq!(send("m5", 4_000_000, "make @logo.png smaller", &["@logo.png"]), Some(3), "a file the person picked");
     }
 
     #[test]
