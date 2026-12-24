@@ -34,8 +34,12 @@ public static class W {
 '@
 function Keys([string]$s) { [System.Windows.Forms.SendKeys]::SendWait($s) }
 function Line([string]$s) { Keys ($s -replace '([+^%~(){}\[\]])', '{$1}'); Start-Sleep -Milliseconds 500; Keys '{ENTER}' }
+# Focus outside a coding session is in the local log.
+function Focus([string]$k) {
+  Get-Content "$T\$k\events-*.jsonl", "$T\$k\local-*.jsonl" -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object kind -eq focus | Sort-Object ts
+}
 function Last([string]$k) {
-  $l = Get-Content "$T\$k\events-*.jsonl" -ErrorAction SilentlyContinue | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object kind -eq focus | Select-Object -Last 1
+  $l = Focus $k | Select-Object -Last 1
   if ($l) { "$($l.class) $(if ($l.project) { $l.project } else { '-' })" } else { 'nothing' }
 }
 $script:n = 0; $script:failed = 0; $script:results = @()
@@ -102,12 +106,12 @@ Tree 'back in tab 1'
 Keys '^{TAB}'
 Start-Sleep 2
 Check 'tab 2 again' 'agent_terminal proj-b'
-Start-Process notepad
+Start-Process notepad -WorkingDirectory $T
 Start-Sleep 3
 Check 'another app' 'other -'
 foreach ($k in 'old', 'new') {
   Write-Host "--- focus events, $k"
-  Get-Content "$T\$k\events-*.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object kind -eq focus | ForEach-Object { Write-Host "$($_.ts) $($_.class) $($_.project)" }
+  Focus $k | ForEach-Object { Write-Host "$($_.ts) $($_.class) $($_.project)" }
 }
 $script:results | ForEach-Object { Write-Host $_ }
 Get-Process kairosd, ConEmu64 -ErrorAction SilentlyContinue | Stop-Process -Force

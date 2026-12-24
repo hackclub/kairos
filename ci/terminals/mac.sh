@@ -18,7 +18,9 @@ install() {
   echo "iTerm2 $(defaults read /Applications/iTerm.app/Contents/Info CFBundleShortVersionString)"
 }
 
-last() { cat "$T/$1"/events-*.jsonl 2>/dev/null | jq -rc 'select(.kind == "focus") | "\(.class) \(.project // "-")"' | tail -1; }
+# Focus outside a coding session is in the local log.
+focus() { cat "$T/$1"/{events,local}-*.jsonl 2>/dev/null | jq -rs 'map(select(.kind == "focus")) | sort_by(.ts)[] | "\(.ts) \(.class) \(.project // "-")"'; }
+last() { focus "$1" | tail -1 | cut -d' ' -f2-; }
 failed=0
 # check LABEL WANT: what each kairosd says the window in front is.
 check() {
@@ -37,6 +39,7 @@ tree() {
 }
 
 case $1 in crash) install 3_7_7 ;; update) install "$OLD_ITERM" ;; esac
+xattr -dr com.apple.quarantine /Applications/iTerm.app 2>/dev/null
 defaults write com.googlecode.iterm2 SUEnableAutomaticChecks -bool false
 defaults write com.googlecode.iterm2 SUHasLaunchedBefore -bool true
 defaults write com.googlecode.iterm2 NoSyncTipsDisabled -bool true
@@ -45,7 +48,7 @@ defaults write com.googlecode.iterm2 NSQuitAlwaysKeepsWindows -bool true
 
 for k in old new; do KAIROS_DIR="$T/$k" "dist/$k/kairosd" > /dev/null 2>&1 & done
 sleep 3
-open -a iTerm
+open /Applications/iTerm.app
 sleep 10
 tree "first start"
 line "cd $T/e2e/proj-a && opencode"
@@ -64,7 +67,7 @@ if [ "$1" = crash ]; then pkill -9 -x iTerm2; else osascript -e 'tell applicatio
 sleep 4
 tree "iTerm2 gone"
 [ "$1" = crash ] || install 3_7_7
-open -a iTerm
+open /Applications/iTerm.app
 sleep 15
 tree "iTerm2 back"
 cmd 18; sleep 3; keys type x; sleep 3; keys type x
@@ -87,7 +90,6 @@ check "new window, a shell" "terminal proj-d"
 tree "a new window"
 open -a TextEdit; sleep 3
 check "another app" "other -"
-echo "--- focus events, old"; cat "$T"/old/events-*.jsonl | jq -c 'select(.kind == "focus") | [.ts, .class, .project]'
-echo "--- focus events, new"; cat "$T"/new/events-*.jsonl | jq -c 'select(.kind == "focus") | [.ts, .class, .project]'
+for k in old new; do echo "--- focus events, $k"; focus $k; done
 echo; cat "$T/result.txt"
 exit "$failed"
