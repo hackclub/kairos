@@ -1461,7 +1461,7 @@ impl Turns<'_> {
             sleep(Duration::from_millis(200));
         }
         self.person.busy(true);
-        sleep(Duration::from_secs(if turn.image && turn.prompt.is_empty() { 10 } else { 4 }));
+        sleep(Duration::from_secs(if turn.image && turn.prompt.is_empty() { 20 } else { 4 }));
         Ok(())
     }
 }

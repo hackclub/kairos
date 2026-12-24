@@ -267,9 +267,10 @@ pub fn image(kd: &Path, harness: &str, nth: usize) -> Result<(Vec<String>, Vec<S
         problems.push("the reply to the image never came".to_string());
         return Ok((problems, Vec::new()));
     };
+    // Typing the next prompt goes first, so only the time before that can show as reading.
     let reading = class("reading", (done, next));
     if reading < 5.0 {
-        problems.push(format!("the reply to the image earned {reading:.1} s of reading, the person took 10 s over it"));
+        problems.push(format!("the reply to the image earned {reading:.1} s of reading, the person took 20 s over it"));
     }
     Ok((problems, vec![format!("the image: {typing:.1} s of typing before it, {reading:.1} s of reading its reply")]))
 }
