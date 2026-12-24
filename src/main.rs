@@ -1369,15 +1369,60 @@ fn run() -> Result<bool> {
     let model_project = wsl.as_ref().map_or_else(|| project.clone(), |w| PathBuf::from(&w.linux_project));
     let model_addr = if in_wsl { "0.0.0.0:0" } else { "127.0.0.1:0" };
     let model = Model::start_on(model_addr, scenario.clone(), model_project)?.reads_first(h.reads_first).renames_calls(h.renames_calls);
-    // The VM's name for this side.
+    // The VM's name for this side. agy only allows plain HTTP gateway URLs to loopback, so in WSL2 NAT a relay forwards
+    // 127.0.0.1:<port> inside the distro to the Windows host gateway.
     let host = if vm {
         "192.168.5.2".to_string()
     } else if let Some(w) = &wsl {
-        wsl_sh(
-            &w.distro,
-            "if curl -sS -m 1 \"http://127.0.0.1:$1/\" >/dev/null 2>&1; then printf 127.0.0.1; else h=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -n \"$h\" ] || h=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf); printf '%s' \"$h\"; fi",
-            &[&model.port.to_string()],
-        )?
+        let relay = r#"set -eu
+port=$1
+if curl -sS -m 1 "http://127.0.0.1:$port/" >/dev/null 2>&1; then
+  printf 127.0.0.1
+  exit 0
+fi
+host=$(ip route show default 2>/dev/null | awk '{print $3; exit}')
+[ -n "$host" ] || host=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)
+[ -n "$host" ] || { echo "no WSL host gateway" >&2; exit 1; }
+nohup python3 -c '
+import socket, sys, threading
+p, h = int(sys.argv[1]), sys.argv[2]
+def pipe(a, b):
+    try:
+        while (d := a.recv(65536)):
+            b.sendall(d)
+    except OSError:
+        pass
+    try:
+        b.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+def handle(c):
+    try:
+        u = socket.create_connection((h, p))
+    except OSError:
+        c.close()
+        return
+    t = threading.Thread(target=pipe, args=(c, u), daemon=True)
+    t.start()
+    pipe(u, c)
+    t.join()
+    c.close()
+    u.close()
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", p))
+s.listen(64)
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+' "$port" "$host" </dev/null >/dev/null 2>&1 &
+for _ in $(seq 30); do
+  curl -sS -m 1 "http://127.0.0.1:$port/" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+curl -sS -m 2 "http://127.0.0.1:$port/" >/dev/null
+printf 127.0.0.1"#;
+        wsl_sh(&w.distro, relay, &[&model.port.to_string()])?
     } else {
         "127.0.0.1".to_string()
     };
