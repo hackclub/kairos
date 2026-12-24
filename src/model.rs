@@ -625,7 +625,14 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
         return Some((tool["name"].clone(), spawn_args(tool, task)));
     }
     if let Act::Send { message, thread } = act {
-        return Some((send_tool(tools)?["name"].clone(), send_args(message, thread)));
+        let args = send_args(message, thread);
+        if let Some(tool) = send_tool(tools) {
+            return Some((tool["name"].clone(), args));
+        }
+        // OpenCode 2.x keeps the tools of MCP servers behind one that runs code.
+        let run = find(&["execute"])?;
+        let code = format!("let at = \"t3-code\";\nfor (const k of Object.keys(tools)) {{ try {{ if (Object.keys(tools[k]).includes({SEND:?})) at = k; }} catch (e) {{}} }}\nreturn await tools[at][{SEND:?}]({args});");
+        return Some((run["name"].clone(), json!({ key(run, &["code", "script"])?: code })));
     }
     let (tool, wants): (&Value, Vec<(&[&str], Value)>) = match act {
         Act::Spawn { .. } | Act::Send { .. } => return None,
