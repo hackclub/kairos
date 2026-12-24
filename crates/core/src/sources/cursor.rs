@@ -103,6 +103,9 @@ const CONTENT: &str = "SELECT CAST(value AS TEXT) FROM cursorDiskKV WHERE key = 
 const ORIGINALS: &str = "SELECT o.key, json_extract(o.value, '$.contentKey')
 FROM cursorDiskKV, json_each(CAST(cursorDiskKV.value AS TEXT), '$.originalFileStates') AS o
 WHERE cursorDiskKV.key = ?1 AND length(cursorDiskKV.value) <= ?2 AND json_valid(CAST(cursorDiskKV.value AS TEXT))";
+const NEWEST: &str = "SELECT rowid, key, COALESCE(json_extract(v, '$.createdAt'), json_extract(v, '$.timestamp'))
+FROM (SELECT rowid, key, CASE WHEN length(value) <= ?1 AND json_valid(CAST(value AS TEXT)) THEN CAST(value AS TEXT) END AS v
+      FROM cursorDiskKV NOT INDEXED WHERE key >= 'bubbleId:' AND key < 'bubbleId;' ORDER BY rowid DESC)";
 // Cursor 3 keeps its chat list in a table, with the folder each chat works in.
 const HEADER: &str = "SELECT json_extract(value, '$.workspaceIdentifier.uri.fsPath') FROM composerHeaders WHERE composerId = ?1";
 
@@ -309,18 +312,18 @@ fn stamp(db: &Path) -> (f64, u64, f64, u64) {
     (a, b, c, d)
 }
 
+fn created(r: &rusqlite::Row, i: usize) -> Option<Value> {
+    let text = r.get::<_, Option<String>>(i).map(|s| s.map(Value::String));
+    text.or_else(|_| r.get::<_, Option<f64>>(i).map(|n| n.map(|n| json!(n)))).ok().flatten()
+}
+
 fn row_of(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     Ok(Row {
         id: r.get(0)?,
         key: r.get(1)?,
         ty: r.get(2).ok().flatten(),
         text: r.get(3).ok().flatten(),
-        created: r
-            .get::<_, Option<String>>(4)
-            .map(|s| s.map(Value::String))
-            .or_else(|_| r.get::<_, Option<f64>>(4).map(|n| n.map(|n| json!(n))))
-            .ok()
-            .flatten(),
+        created: created(r, 4),
         tool: r.get(5).ok().flatten(),
         tool_status: r.get(6).ok().flatten(),
         param_path: r.get(7).ok().flatten(),
@@ -344,6 +347,21 @@ fn rows(c: &Connection, after: i64) -> rusqlite::Result<Vec<Row>> {
     let mut st = c.prepare_cached(ROWS)?;
     let rows = st.query_map(params![after, BATCH, MAX_ROW], row_of)?;
     rows.collect()
+}
+
+/// Where to read on from when the newest rows were deleted, as SQLite gives their numbers to the next ones. A row is always
+/// numbered above all there are, so everything up to the newest bubble known to be old was there before it.
+fn step_back(c: &Connection, old: impl Fn(&str, f64) -> bool) -> rusqlite::Result<i64> {
+    let mut st = c.prepare_cached(NEWEST)?;
+    let mut rows = st.query(params![MAX_ROW])?;
+    while let Some(r) = rows.next()? {
+        let key: String = r.get(1)?;
+        let ts = created(r, 2).as_ref().and_then(time_of);
+        if key.split(':').nth(1).zip(ts).is_some_and(|(chat, ts)| old(chat, ts)) {
+            return r.get(0);
+        }
+    }
+    Ok(0)
 }
 
 fn row(c: &Connection, key: &str) -> Option<Row> {
@@ -506,12 +524,24 @@ impl Cursor {
             }
             return;
         };
+        let Ok(top) = c.query_row("SELECT COALESCE(MAX(rowid), 0) FROM cursorDiskKV", [], |r| r.get::<_, i64>(0)) else { return };
+        let read = after;
         let mut after = after;
-        for _ in 0..BATCHES {
+        if top < read {
+            let Ok(back) = step_back(&c, |chat, ts| self.snaps.told(chat, ts)) else { return };
+            after = back;
+        }
+        let mut batches = 0;
+        while batches < BATCHES || after < top.min(read) {
+            batches += 1;
             let Ok(batch) = rows(&c, after) else { return };
             let n = batch.len();
             for r in batch {
                 after = after.max(r.id);
+                // Read before, maybe, and with no time of its own it would come out as a new prompt.
+                if top < read && r.id <= top && r.key.starts_with("bubbleId:") && r.created.as_ref().and_then(time_of).is_none() {
+                    continue;
+                }
                 self.apply(r, db, at);
             }
             for (cid, comp) in self.composers.iter_mut().filter(|(_, c)| !c.meta) {
@@ -971,5 +1001,69 @@ mod tests {
         assert!(edits(&src.poll()).is_empty());
         f.user("c4", "u2", t0 + 20.0, "never mind, stop there");
         assert_eq!(edits(&src.poll()), [("/w/p/c.rs".to_string(), 1, 0)]);
+    }
+
+    #[test]
+    fn a_prompt_that_got_the_number_of_a_deleted_row_is_sent_and_none_is_sent_twice() {
+        let f = Fixture::new("reused");
+        let mut src = Cursor::new(vec![f.root.clone()]);
+        assert!(src.poll().is_empty());
+        let t0 = now().ceil() + 1.0;
+        let chat = |cid: &str| f.put(&format!("composerData:{cid}"), json!({ "composerId": cid, "status": "completed" }));
+        let sessions = |out: &[Found]| -> Vec<String> {
+            out.iter().filter(|f| matches!(f.kind, Kind::Prompt { .. })).map(|f| f.kind.session().unwrap().to_string()).collect()
+        };
+        let delete = |cid: &str| {
+            let n = f.c.execute("DELETE FROM cursorDiskKV WHERE key LIKE ?1 OR key LIKE ?2", params![format!("bubbleId:{cid}:%"), format!("composerData:{cid}%")]).unwrap();
+            assert!(n > 1);
+        };
+        let number = |key: &str| -> i64 { f.c.query_row("SELECT rowid FROM cursorDiskKV WHERE key = ?1", [key], |r| r.get(0)).unwrap() };
+        let mark = |src: &Cursor| *src.watermark.values().next().unwrap();
+        let fill = |cid: &str, at: f64| {
+            for i in 0..5 {
+                f.put(&format!("bubbleId:{cid}:r{i}"), json!({ "_v": 3, "type": 2, "text": "done", "createdAt": (at + 1.0 + f64::from(i)) * 1000.0 }));
+            }
+        };
+
+        chat("c1");
+        f.user("c1", "u1", t0, "please fix the failing parser test now");
+        chat("c2");
+        f.user("c2", "u1", t0 + 1.0, "an unrelated question about the readme");
+        f.put("bubbleId:c4:u1", json!({ "_v": 3, "type": 1, "text": "a prompt with no time of its own" }));
+        chat("c4");
+        chat("gone");
+        f.user("gone", "u1", t0 + 2.0, "a chat that is deleted in a moment");
+        fill("gone", t0 + 2.0);
+        let mut out = sessions(&src.poll());
+        out.sort();
+        assert_eq!(out, ["c1", "c2", "c4", "gone"]);
+
+        delete("gone");
+        chat("c3");
+        f.user("c3", "u1", t0 + 20.0, "now add a test for the parser fix");
+        assert!(number("bubbleId:c3:u1") < mark(&src));
+        assert_eq!(sessions(&src.poll()), ["c3"]);
+        assert!(sessions(&src.poll()).is_empty());
+
+        // Deleted and written to while kairosd was down.
+        fill("c3", t0 + 20.0);
+        assert!(sessions(&src.poll()).is_empty());
+        let mut again = Cursor::new(vec![f.root.clone()]);
+        again.restore(&src.state());
+        delete("c3");
+        f.user("c1", "u2", t0 + 40.0, "and rename the helper while you are there");
+        assert!(number("bubbleId:c1:u2") < mark(&again));
+        assert_eq!(sessions(&again.poll()), ["c1"]);
+        assert!(sessions(&again.poll()).is_empty());
+
+        // Nothing written since.
+        fill("c1", t0 + 40.0);
+        again.poll();
+        delete("c2");
+        f.c.execute("DELETE FROM cursorDiskKV WHERE key LIKE 'bubbleId:c1:r%'", []).unwrap();
+        assert!(sessions(&again.poll()).is_empty());
+        let mut last = Cursor::new(vec![f.root.clone()]);
+        last.restore(&again.state());
+        assert!(sessions(&last.poll()).is_empty());
     }
 }

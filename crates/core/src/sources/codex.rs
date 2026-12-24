@@ -68,11 +68,19 @@ struct Turn {
     // A forked subagent's rollout starts with its own session_meta, then copies the parent's history, the parent's
     // session_meta too. The first one says whose rollout it is.
     meta_id: Option<String>,
+    // Codex's lock on the thread was seen while the turn ran, and since when it's gone.
+    locked: bool,
+    gone: Option<f64>,
+    // Closed because the lock was gone. The agent writing again shows the turn went on.
+    left: bool,
 }
 
 // Patches and shell commands whose results the rollout logged, once each even if two event
 // generations report the same call.
 const DONE_KEPT: usize = 256;
+
+// Long enough for another Codex to take the thread over, and for the last lines written to be read.
+const LOCK_GONE: f64 = 180.0;
 
 impl Turn {
     fn save(&self) -> Value {
@@ -80,7 +88,7 @@ impl Turn {
             "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "armed": self.armed,
             "last_ts": self.last_ts, "reply_words": self.reply_words, "tools": self.tools,
             "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done,
-            "task": self.task, "prompted": self.prompted,
+            "task": self.task, "prompted": self.prompted, "open": self.open, "locked": self.locked, "left": self.left,
         })
     }
 
@@ -93,7 +101,9 @@ impl Turn {
         }
         t.model = v.get("model").and_then(Value::as_str).map(str::to_string);
         t.armed = v.get("armed").and_then(Value::as_bool).unwrap_or(false);
-        t.open = true;
+        t.open = v.get("open").and_then(Value::as_bool).unwrap_or(true);
+        t.locked = v.get("locked").and_then(Value::as_bool).unwrap_or(false);
+        t.left = v.get("left").and_then(Value::as_bool).unwrap_or(false);
         t.last_ts = v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0);
         t.reply_words = v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize;
         t.tools = v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -182,7 +192,21 @@ impl Turn {
         });
     }
 
-    fn t3_typed(&mut self, text: &str, ts: f64, t3: &mut T3Code) -> Option<bool> {
+    // Codex holds a lock on a thread for as long as it has it open, and never lets go of one while its turn runs. The
+    // lock a killed Codex left is deleted by the next Codex that starts (rollout/src/writer_lock.rs, 0.160).
+    fn check_lock(&mut self, locks: &Path, now: f64, out: &mut Vec<Found>) {
+        if locks.join(format!("{}.lock", self.session)).exists() {
+            (self.locked, self.gone) = (true, None);
+        } else if self.locked && locks.join(".coordination.lock").exists() {
+            if now - *self.gone.get_or_insert(now) >= LOCK_GONE {
+                let last = self.last_ts;
+                self.close(last, out);
+                self.left = true;
+            }
+        }
+    }
+
+    fn t3_typed(&mut self, text: &str, id: Option<&str>, ts: f64, t3: &mut T3Code) -> Option<bool> {
         if self.session.is_empty() {
             return None;
         }
@@ -198,6 +222,9 @@ impl Turn {
         } else {
             t3.typed_now(&self.session, self.t3_prompt, ts)
         };
+        // `codex resume` in a terminal: the TUI names each prompt with a plain UUID. T3 Code gives Codex no name or its
+        // own message's, and the ones it makes up itself (`message:...`) are no plain UUID.
+        let res = if res == Some(false) && id.is_some_and(|id| plain_uuid(id) && t3.lacks(id) == Some(true)) { Some(true) } else { res };
         if self.t3 || res.is_some() {
             self.t3 = true;
             self.t3_prompt = Some(ts);
@@ -205,12 +232,12 @@ impl Turn {
         res
     }
 
-    fn prompt(&mut self, ts: f64, text: &str, image: bool, t3: &mut T3Code, out: &mut Vec<Found>) {
+    fn prompt(&mut self, ts: f64, text: &str, image: bool, id: Option<&str>, t3: &mut T3Code, out: &mut Vec<Found>) {
         let text = text.split_once(IDE_REQUEST).map_or(text, |(_, r)| r).trim();
         if INJECTED.iter().any(|p| text.starts_with(p)) || (text.is_empty() && !image) {
             return;
         }
-        if self.t3_typed(text, ts, t3) == Some(false) {
+        if self.t3_typed(text, id, ts, t3) == Some(false) {
             if !(self.task && self.prompted && self.open) {
                 let last = self.last_ts;
                 self.close(last.min(ts), out);
@@ -226,6 +253,7 @@ impl Turn {
             self.reply_words = 0;
             self.tools = 0;
             self.files.clear();
+            (self.locked, self.gone, self.left) = (false, None, false);
         }
         self.prompted = self.task;
         self.last_ts = ts;
@@ -252,6 +280,10 @@ impl Turn {
         let file = self.cwd.clone().unwrap_or_default().join(path);
         self.files.insert(file.clone()).then_some(file)
     }
+}
+
+fn plain_uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
 fn patch_paths(v: &Value, found: &mut Vec<String>) {
@@ -447,6 +479,17 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
     if t.skip {
         return;
     }
+    t.gone = None;
+    let works = match pt {
+        "message" => p.get("role").and_then(Value::as_str) == Some("assistant"),
+        _ => matches!(pt, "function_call" | "custom_tool_call" | "local_shell_call"),
+    };
+    if t.left && ty == "response_item" && works {
+        (t.open, t.left, t.locked) = (true, false, false);
+        (t.reply_words, t.tools) = (0, 0);
+        t.files.clear();
+        out.push(Found { ts, cwd: t.cwd.clone(), kind: Kind::AgentStart { session: t.session.clone() } });
+    }
     match (ty, pt) {
         ("turn_context", _) => {
             if let Some(c) = p.get("cwd").and_then(Value::as_str).and_then(folder) {
@@ -459,16 +502,18 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
         ("event_msg", "task_started") => {
             let last = t.last_ts;
             t.close(last, out);
+            t.left = false;
             (t.task, t.prompted) = (true, false);
             let trigger = p.pointer("/turn_attribution/turn_trigger").and_then(Value::as_str);
             t.composer = trigger.map_or(true, |k| matches!(k, "composer" | "composer_queue" | "edit_user_message"));
         }
         ("event_msg", "task_complete" | "turn_aborted") => {
             t.close(ts, out);
+            t.left = false;
             (t.task, t.prompted) = (false, false);
         }
         ("event_msg", "user_message") if !t.items => {
-            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, t3, out);
+            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, p.get("client_id").and_then(Value::as_str), t3, out);
         }
         ("event_msg", "item_completed") => {
             let Some(item) = p.get("item") else { return };
@@ -483,7 +528,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
                         .filter_map(|c| c.get("text").and_then(Value::as_str))
                         .collect();
                     let image = content.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("image"));
-                    t.prompt(ts, &text.join("\n"), image, t3, out);
+                    t.prompt(ts, &text.join("\n"), image, item.get("client_id").and_then(Value::as_str), t3, out);
                 }
                 Some("FileChange") if t.open => {
                     t.last_ts = ts;
@@ -687,6 +732,11 @@ impl Source for Codex {
                 *r = r.max(ts);
             }
         });
+        for (path, t) in turns.iter_mut().filter(|(_, t)| t.open) {
+            if let Some(home) = self.roots.iter().find(|r| path.starts_with(r)).and_then(|r| r.parent()) {
+                t.check_lock(&home.join("thread-writer-locks"), now(), &mut out);
+            }
+        }
         // Never past now: a clock that once ran ahead would raise the floor over every thread started after it's set right.
         let newest = self.read.values().copied().fold(f64::MIN, f64::max).min(now());
         self.floor = self.floor.max(newest - READ_KEPT);
@@ -703,7 +753,7 @@ impl Source for Codex {
         state["floor"] = json!(self.floor);
         state["t3_prompts"] = json!(self.t3_prompts);
         let open: Map<String, Value> =
-            self.turns.iter().filter(|(_, t)| t.open).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
+            self.turns.iter().filter(|(_, t)| t.open || t.left).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
         state["turns"] = Value::Object(open);
         state
     }
@@ -1138,6 +1188,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_turn_ends_when_the_lock_its_codex_held_is_gone() {
+        let dir = rollouts("lock");
+        let f = dir.join(ROLLOUT);
+        let locks = dir.join("thread-writer-locks");
+        let lock = locks.join("s1.lock");
+        std::fs::create_dir_all(&locks).unwrap();
+        std::fs::write(locks.join(".coordination.lock"), "").unwrap();
+        let new = || Codex::new(vec![dir.join("sessions")]);
+        let long_gone = |src: &mut Codex| src.turns.get_mut(&f).unwrap().gone.as_mut().map(|g| *g -= LOCK_GONE);
+        let mut body = String::new();
+        let mut write = |lines: &[&str]| {
+            body.extend(lines.iter().map(|l| format!("{l}\n")));
+            std::fs::write(&f, &body).unwrap();
+        };
+
+        // A Codex from before the locks: nothing says it's gone.
+        let mut src = new();
+        assert!(src.poll().is_empty());
+        write(&[META, START, CTX, USER, TOOL]);
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+        assert!(src.turns[&f].gone.is_none());
+
+        std::fs::write(&lock, "").unwrap();
+        assert!(src.poll().is_empty());
+        // Another kairosd reads on, and the next Codex deletes the lock.
+        let saved = src.state();
+        let mut src = new();
+        src.restore(&saved);
+        std::fs::remove_file(&lock).unwrap();
+        assert!(src.poll().is_empty());
+        // Another Codex took the thread over.
+        std::fs::write(&lock, "").unwrap();
+        long_gone(&mut src);
+        assert!(src.poll().is_empty());
+        std::fs::remove_file(&lock).unwrap();
+        assert!(src.poll().is_empty(), "not right away");
+        long_gone(&mut src);
+        let out = src.poll();
+        assert_eq!(names(&out), ["reply_done"]);
+        assert_eq!(out[0].ts, ts_of(TOOL), "at the last line it wrote");
+
+        // It was running after all, somewhere the lock can't be seen from.
+        let saved = src.state();
+        let mut src = new();
+        src.restore(&saved);
+        write(&[FINAL, DONE]);
+        let out = src.poll();
+        assert_eq!(names(&out), ["agent_start", "reply_done"]);
+        assert!(matches!(&out[1].kind, Kind::ReplyDone { reply_words: 4, tools: 0, .. }), "{out:?}");
+
+        // No lock folder to look in, like a home that isn't mounted.
+        write(&[&START.replace("10:00", "10:10"), &USER.replace("10:00", "10:10"), &TOOL.replace("10:00", "10:10")]);
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+        std::fs::remove_dir_all(&locks).unwrap();
+        assert!(src.poll().is_empty());
+        assert!(src.turns[&f].gone.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn item(item: &str) -> String {
         format!(r#"{{"timestamp":"2026-11-19T10:00:07Z","type":"event_msg","payload":{{"type":"item_completed","item":{item}}}}}"#)
     }
@@ -1455,6 +1566,37 @@ mod tests {
         s.message("p1", 10, "agent", "mcp", "");
         let resumed = vec![cli_meta, at(START, 10), at(CTX, 10), at(USER, 11), at(TOOL, 12), at(DONE, 15)];
         assert!(feed_all(&resumed, &mut T3Code::new(vec![s.path.clone()])).is_empty());
+    }
+
+    #[test]
+    fn a_t3_code_thread_resumed_in_a_terminal_keeps_counting() {
+        let at = |l: &str, s: u32| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            l.replacen(v["timestamp"].as_str().unwrap(), &format!("2026-11-07T05:{:02}:{:02}Z", s / 60, s % 60), 1)
+        };
+        let named = |s: u32, id: &str| at(&USER.replace(r#""type":"UserMessage""#, &format!(r#""type":"UserMessage","client_id":"{id}""#)), s);
+        let mut s = super::super::t3code::tests::store("codex-terminal");
+        s.thread_for("p1", "codex", "s1");
+        s.message("p1", 10, "user", "web", "");
+        let meta = at(&META.replace(r#""source":"cli","thread_source":"user""#, r#""originator":"T3 Code","source":"vscode""#), 1);
+        let lines = [
+            meta,
+            at(USER, 11),
+            // Typed after `codex resume`.
+            named(100, "98e2f6ec-2d37-476a-bfb2-7244aeb9e202"),
+            named(200, "c2a1c5e1-e3dd-4957-ade4-de16307826d1"),
+            // Sent by T3 Code with no message in its store.
+            at(USER, 300),
+            named(400, "message:restart-continuation:r1"),
+        ];
+        let (mut t, mut out) = (Turn::default(), Vec::new());
+        let mut t3 = T3Code::new(vec![s.path.clone()]);
+        for l in &lines {
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut t3, &mut out);
+        }
+        let prompts: Vec<f64> = out.iter().filter(|f| f.kind.name() == "prompt").map(|f| f.ts - out[0].ts).collect();
+        assert_eq!(prompts, [0.0, 89.0, 189.0]);
+        assert_eq!((t3.lacks("m1"), t3.lacks("m2")), (Some(false), Some(true)));
     }
 
     #[test]

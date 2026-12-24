@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use kairos_core::sources::t3code::with_accounts;
+use kairos_core::sources::t3code::{self, with_accounts};
 use kairos_core::sources::{claude, codex, freebuff, fx, opencode};
 use kairos_core::upload::{self, State};
 use kairos_core::{account, exclude, paths, update, wakatime, wakatime_cli};
@@ -46,6 +46,20 @@ fn found(paths: Vec<PathBuf>, is: fn(&Path) -> bool) -> String {
     } else {
         hits.join(", ")
     }
+}
+
+fn t3_code_line() -> String {
+    let dbs = t3code::default_dbs();
+    let hits: Vec<String> = dbs
+        .iter()
+        .filter(|db| db.is_file())
+        .map(|db| match t3code::names_senders(db) {
+            Ok(true) => db.display().to_string(),
+            Ok(false) => format!("{} (doesn't say who sent each prompt)", db.display()),
+            Err(e) => format!("{} (could not read who sent each prompt: {e})", db.display()),
+        })
+        .collect();
+    if hits.is_empty() { found(dbs, Path::is_file) } else { hits.join(", ") }
 }
 
 fn wakatime_cli_line() -> String {
@@ -241,6 +255,7 @@ pub fn doctor() -> Result<()> {
     row("Claude Code", found(with_accounts(claude::default_roots(), "claudeAgent", "projects"), Path::is_dir));
     row("Codex", found(with_accounts(codex::default_roots(), "codex", "sessions"), Path::is_dir));
     row("opencode", found(vec![opencode::default_db()], Path::is_file));
+    row("T3 Code", t3_code_line());
     row("Freebuff", found(freebuff::default_roots(), Path::is_dir));
     row("fx", found(fx::default_roots(), Path::is_dir));
     row(

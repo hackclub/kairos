@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
-use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS};
+use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS, TURN_MAX_SECS};
 use kairos_core::event::{input_bits, load_events_with, log_files, Class, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
 
@@ -19,6 +19,8 @@ const PRESENT_EVERY: Duration = Duration::from_secs(60);
 const STATUS_EVERY: Duration = Duration::from_secs(10);
 /// Days of events; past it the oldest go.
 const MAX_UNWRITTEN: usize = 20_000;
+/// A pause cut shorter is written as a resume and a new pause right after it.
+const SAME_PAUSE_SECS: f64 = 1.0;
 
 pub struct Recorder {
     log: Log,
@@ -36,6 +38,10 @@ pub struct Recorder {
     // The newest focus seen while paused, written when tracking resumes so credit starts from the
     // window that is actually in front.
     held_focus: Option<Event>,
+    pauses: Pauses,
+    turns: Turns,
+    // The ends of turns that were over during the pause, written once it is, so nothing says when in it they came.
+    ended: Vec<Event>,
     work: bool,
     left_work: Option<f64>,
     // Facts about the computer and kairosd from outside a session, the newest of each (counts added up). They go out
@@ -65,6 +71,58 @@ impl Seen {
 
     fn bits(&self, ts: f64) -> Option<String> {
         self.tracked.then(|| input_bits(ts, &self.at))
+    }
+}
+
+/// When each pause began and ended. One that is extended or cut shorter stays one pause.
+#[derive(Default)]
+struct Pauses(Vec<(f64, f64)>);
+
+impl Pauses {
+    fn note(&mut self, e: &Event) {
+        match (&e.kind, self.0.last_mut()) {
+            (Kind::Pause { until }, Some(last)) if (last.0..=last.1 + SAME_PAUSE_SECS).contains(&e.ts) => last.1 = *until,
+            (Kind::Pause { until }, _) => self.0.push((e.ts, *until)),
+            (Kind::Resume {}, Some(last)) => last.1 = last.1.min(e.ts),
+            _ => {}
+        }
+    }
+
+    /// When the pause that covers `at` began.
+    fn covering(&self, at: f64) -> Option<f64> {
+        self.0.iter().find(|p| p.0 <= at && at < p.1).map(|p| p.0)
+    }
+}
+
+/// The turns in the log whose end isn't: each session's newest prompt or agent_start since its last reply.
+#[derive(Default)]
+struct Turns(HashMap<String, Turn>);
+
+struct Turn {
+    from: f64,
+    project: Option<String>,
+    harness: Option<String>,
+}
+
+impl Turns {
+    fn note(&mut self, e: &Event) {
+        match &e.kind {
+            Kind::Prompt { session, .. } | Kind::AgentStart { session } => {
+                self.0.retain(|_, t| e.ts - t.from < TURN_MAX_SECS);
+                self.0.insert(session.clone(), Turn { from: e.ts, project: e.project.clone(), harness: e.harness.clone() });
+            }
+            Kind::ReplyDone { session, .. } => {
+                self.0.remove(session);
+            }
+            _ => {}
+        }
+    }
+
+    /// The end at `at` of the session's turn, if one was running then. What it says besides is from before `at`.
+    fn end(&self, session: &str, at: f64) -> Option<Event> {
+        let t = self.0.get(session).filter(|t| (0.0..TURN_MAX_SECS).contains(&(at - t.from)))?;
+        let kind = Kind::ReplyDone { session: session.into(), reply_words: 0, tools: 0, files_changed: 0, model: None };
+        Some(Event { harness: t.harness.clone(), ..Event::new(at, t.project.clone(), kind) })
     }
 }
 
@@ -116,10 +174,11 @@ fn midnight(date: NaiveDate) -> f64 {
 
 /// A pause that was still on when kairosd last stopped holds across a restart: the server leaves out everything
 /// until it ends, so recording again would only send what the person asked not to. Today's events come from the same read.
-fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Today) {
+fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Pauses, Turns, Today) {
     let files = log_files(dir);
     let today_path = paths::log_path(&date.to_string());
     let mut until = None;
+    let (mut pauses, mut turns) = (Pauses::default(), Turns::default());
     let mut today_events = Vec::new();
     let mut loaded_today = false;
     for path in &files[files.len().saturating_sub(2)..] {
@@ -131,6 +190,8 @@ fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Today) {
                 Kind::Resume {} => until = None,
                 _ => {}
             }
+            pauses.note(&e);
+            turns.note(&e);
             if is_today {
                 today_events.push(e);
             }
@@ -140,7 +201,7 @@ fn load_startup(dir: &Path, date: NaiveDate) -> (Option<f64>, Today) {
         let _ = load_events_with(&today_path, |e| today_events.push(e));
     }
     today_events.shrink_to_fit();
-    (until.filter(|u| *u > now()), Today::from_events(date, today_events))
+    (until.filter(|u| *u > now()), pauses, turns, Today::from_events(date, today_events))
 }
 
 #[cfg(test)]
@@ -195,7 +256,7 @@ fn describe(e: &Event) -> String {
 impl Recorder {
     pub fn open(dir: &Path, status: Shared, hooks: bool) -> Result<Recorder> {
         let log = Log::open(&dir.to_path_buf())?;
-        let (paused_until, today) = load_startup(dir, Local::now().date_naive());
+        let (paused_until, pauses, turns, today) = load_startup(dir, Local::now().date_naive());
         Ok(Recorder {
             log,
             status,
@@ -208,6 +269,9 @@ impl Recorder {
             injected: Seen::default(),
             paused_until,
             held_focus: None,
+            pauses,
+            turns,
+            ended: Vec::new(),
             work: false,
             left_work: None,
             held: Vec::new(),
@@ -226,6 +290,8 @@ impl Recorder {
     }
 
     fn append(&mut self, e: Event) {
+        self.pauses.note(&e);
+        self.turns.note(&e);
         let stuck = !self.unwritten.is_empty();
         self.unwritten.push_back(e);
         if self.unwritten.len() > MAX_UNWRITTEN {
@@ -351,6 +417,7 @@ impl Recorder {
             return;
         }
         self.paused_until = None;
+        self.write_ended();
         if explicit {
             self.write(Event::new(now(), None, Kind::Resume {}));
         }
@@ -362,25 +429,47 @@ impl Recorder {
         self.publish();
     }
 
+    // The readers are a few seconds behind, and further after a restart, so a pause can be over when they get to it.
+    fn from_pause(&self, e: &Event) -> bool {
+        e.kind.session().is_some() && self.pauses.covering(e.ts).is_some()
+    }
+
+    /// Of what an agent does in a pause only that a turn from before it was over is kept, as if it was when the pause began.
+    /// A session at work again after that has its turn left running.
+    fn in_pause(&mut self, e: Event) {
+        let (Kind::Prompt { session, .. } | Kind::AgentStart { session } | Kind::ReplyDone { session, .. }) = &e.kind else { return };
+        self.ended.retain(|x| x.kind.session() != Some(session));
+        if matches!(e.kind, Kind::ReplyDone { .. }) {
+            match self.pauses.covering(e.ts) {
+                Some(from) => self.ended.extend(self.turns.end(session, from)),
+                None if self.turns.end(session, e.ts).is_some() => self.ended.push(e),
+                None => {}
+            }
+        }
+        if !self.paused() {
+            self.write_ended();
+        }
+    }
+
+    // Not through `write`, as the held facts would take their time.
+    fn write_ended(&mut self) {
+        for e in std::mem::take(&mut self.ended) {
+            self.append(e);
+        }
+    }
+
     fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::Hook(_) if !self.hooks => {}
             // What the person does on the frames page still counts while paused, and a late prompt is about an earlier time.
             Msg::Event(e) if matches!(e.kind, Kind::FrameDeleted { .. } | Kind::FrameProject { .. } | Kind::LatePrompt { .. }) => self.write(e),
-            Msg::Event(e) | Msg::Hook(e) if self.paused() => {
-                if matches!(e.kind, Kind::Focus { .. }) {
-                    self.held_focus = Some(e);
-                }
-            }
+            Msg::Event(e) if self.paused() && matches!(e.kind, Kind::Focus { .. }) => self.held_focus = Some(e),
+            Msg::Event(e) | Msg::Hook(e) if self.paused() || self.from_pause(&e) => self.in_pause(e),
             Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
             // A receipt is stamped when it arrives, so held back it would still say when the computer was on.
             Msg::Event(e) if matches!(e.kind, Kind::Screen { .. } | Kind::Slept { .. } | Kind::Receipt { .. }) => self.send(e),
             Msg::Event(e) if is_fact(&e.kind) => self.fact(e),
-            Msg::Event(e) => self.write(e),
-            Msg::Hook(e) => {
-                if self.hooks {
-                    self.write(e)
-                }
-            }
+            Msg::Event(e) | Msg::Hook(e) => self.write(e),
             Msg::PresenceReady => {
                 diag!("kairosd: presence detection active");
                 self.active = true;
@@ -424,6 +513,8 @@ impl Recorder {
             Msg::Backends(b) => self.set_backends(&b),
             Msg::Stop(done) => {
                 self.stop();
+                // The readers won't come back to these.
+                self.write_ended();
                 let _ = self.flush();
                 let _ = done.send(());
             }
@@ -853,5 +944,125 @@ mod tests {
 
         rec.handle(Msg::Event(Event::new(3050.0, None, Kind::Receipt { token: "u".into() })));
         assert_eq!(rec.today.events.last().map(|e| e.kind.name()), Some("receipt"), "in a session a receipt goes out");
+    }
+
+    fn agent(ts: f64, session: &str, kind: &str) -> Event {
+        let session = session.to_string();
+        let kind = match kind {
+            "prompt" => Kind::Prompt { words: 7, pasted: false, model: None, session, shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None },
+            "start" => Kind::AgentStart { session },
+            _ => Kind::ReplyDone { session, reply_words: 40, tools: 2, files_changed: 1, model: Some("m".into()) },
+        };
+        Event { harness: Some("codex".into()), ..Event::new(ts, Some("o/r".into()), kind) }
+    }
+
+    fn logged(dir: &TestDir) -> Vec<Event> {
+        let mut out = Vec::new();
+        for f in log_files(&dir.0) {
+            load_events_with(&f, |e| out.push(e)).unwrap();
+        }
+        out
+    }
+
+    fn turn_ends(events: &[Event]) -> Vec<(f64, &str, usize)> {
+        let end = |e: &Event| matches!(e.kind, Kind::ReplyDone { .. });
+        events.iter().filter(|e| end(e)).map(|e| (e.ts, e.kind.session().unwrap(), if let Kind::ReplyDone { reply_words, .. } = e.kind { reply_words } else { 0 })).collect()
+    }
+
+    fn paused_at(events: &[Event]) -> f64 {
+        events.iter().find(|e| matches!(e.kind, Kind::Pause { .. })).unwrap().ts
+    }
+
+    #[test]
+    fn a_turn_that_ended_in_a_pause_ends_when_the_pause_began_and_says_nothing_else() {
+        let (mut rec, dir) = recorder("turn-end");
+        let t = now();
+        for e in [agent(t - 60.0, "a", "prompt"), agent(t - 59.0, "a", "start"), agent(t - 50.0, "b", "prompt"), agent(t - 40.0, "c", "prompt"), agent(t - 30.0, "c", "done")] {
+            rec.handle(Msg::Event(e));
+        }
+        rec.handle(Msg::Pause(t + 1000.0));
+        let before = logged(&dir).len();
+        for e in [agent(t + 20.0, "a", "done"), agent(t + 25.0, "c", "prompt"), agent(t + 30.0, "c", "done"), agent(t + 35.0, "new", "prompt"), agent(t + 40.0, "new", "done"), agent(t + 50.0, "b", "done"), agent(t + 60.0, "b", "start")] {
+            rec.handle(Msg::Event(e));
+        }
+        assert_eq!(logged(&dir).len(), before, "nothing is written while paused");
+        rec.handle(Msg::Resume);
+        let events = logged(&dir);
+        let from = paused_at(&events);
+        let names: Vec<&str> = events[before..].iter().map(|e| e.kind.name()).collect();
+        assert_eq!(names, ["reply_done", "resume"], "b was at work again, c was done before and new began in the pause");
+        let end = &events[before];
+        assert_eq!((end.ts, end.project.as_deref(), end.harness.as_deref()), (from, Some("o/r"), Some("codex")));
+        assert!(matches!(&end.kind, Kind::ReplyDone { session, reply_words: 0, tools: 0, files_changed: 0, model: None } if session == "a"));
+        let ran: Vec<_> = kairos_core::credit::agent_turns(&events).into_iter().map(|t| t.0).collect();
+        assert_eq!(ran, [(t - 59.0, from)]);
+        assert!(events.windows(2).all(|w| w[1].prev == w[0].hash));
+        rec.handle(Msg::Event(agent(t + 2000.0, "b", "done")));
+        assert_eq!(turn_ends(&logged(&dir)).last(), Some(&(t + 2000.0, "b", 40)));
+    }
+
+    #[test]
+    fn a_pause_made_longer_or_shorter_still_ends_the_turn_where_it_began() {
+        for untils in [[1000.0, 3000.0], [3000.0, 1000.0]] {
+            let (mut rec, dir) = recorder(&format!("turn-end-{}", untils[0]));
+            let t = now();
+            rec.handle(Msg::Event(agent(t - 60.0, "a", "prompt")));
+            rec.handle(Msg::Pause(t + untils[0]));
+            std::thread::sleep(Duration::from_millis(20));
+            rec.handle(Msg::Pause(t + untils[1]));
+            rec.handle(Msg::Event(agent(t + 500.0, "a", "done")));
+            rec.handle(Msg::Resume);
+            let events = logged(&dir);
+            assert_eq!(turn_ends(&events), [(paused_at(&events), "a", 0)]);
+        }
+    }
+
+    #[test]
+    fn a_turn_that_ended_in_a_pause_is_not_lost_when_kairosd_restarts_in_it() {
+        let (mut rec, dir) = recorder("turn-restart");
+        let t = now();
+        for s in ["a", "b"] {
+            rec.handle(Msg::Event(agent(t - 60.0, s, "prompt")));
+        }
+        rec.handle(Msg::Pause(t + 1000.0));
+        rec.handle(Msg::Event(agent(t + 20.0, "a", "done")));
+        rec.handle(Msg::Stop(std::sync::mpsc::channel().0));
+        drop(rec);
+        let mut rec = Recorder::open(&dir.0, status::shared(), false).unwrap();
+        assert!(rec.paused());
+        rec.handle(Msg::Event(agent(t + 30.0, "b", "done")));
+        rec.handle(Msg::Resume);
+        let events = logged(&dir);
+        let from = paused_at(&events);
+        assert_eq!(turn_ends(&events), [(from, "a", 0), (from, "b", 0)]);
+    }
+
+    #[test]
+    fn what_an_agent_did_in_a_pause_stays_out_when_it_is_read_after_the_pause() {
+        let dir = TestDir(std::env::temp_dir().join(format!("kairos-recorder-{}-read-late", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let t = now() - 3000.0;
+        let day: String = [agent(t - 60.0, "a", "prompt"), Event::new(t, None, Kind::Pause { until: t + 1000.0 })].iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
+        std::fs::write(dir.0.join(format!("events-{}.jsonl", Local::now().date_naive())), day).unwrap();
+        let mut rec = Recorder::open(&dir.0, status::shared(), false).unwrap();
+        assert!(!rec.paused());
+        for e in [agent(t + 100.0, "a", "done"), agent(t + 200.0, "a", "prompt"), agent(t + 300.0, "a", "done"), agent(t + 1100.0, "a", "prompt"), agent(t + 1200.0, "a", "done")] {
+            rec.handle(Msg::Event(e));
+        }
+        let events = logged(&dir);
+        let got: Vec<(f64, &str)> = events[2..].iter().map(|e| (e.ts, e.kind.name())).collect();
+        assert_eq!(got, [(t, "reply_done"), (t + 1100.0, "prompt"), (t + 1200.0, "reply_done")]);
+    }
+
+    #[test]
+    fn a_reply_from_just_before_a_pause_is_kept_whole() {
+        let (mut rec, dir) = recorder("turn-before");
+        let t = now();
+        rec.handle(Msg::Event(agent(t - 60.0, "a", "prompt")));
+        rec.handle(Msg::Pause(t + 1000.0));
+        rec.handle(Msg::Event(agent(t - 1.0, "a", "done")));
+        rec.handle(Msg::Resume);
+        assert_eq!(turn_ends(&logged(&dir)), [(t - 1.0, "a", 40)]);
     }
 }

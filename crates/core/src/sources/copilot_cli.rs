@@ -67,6 +67,8 @@ struct Sess {
     known: bool,
     path: PathBuf,
     vscode: bool,
+    /// Copilot started this one itself, to clean up after a session that ended.
+    detached: bool,
     session: String,
     cwd: Option<PathBuf>,
     model: Option<String>,
@@ -111,6 +113,9 @@ impl Sess {
         }
         if let Some(v) = d.get("copilotVersion").and_then(Value::as_str) {
             self.version = Some(v.to_string());
+        }
+        if matches!(e.get("type").and_then(Value::as_str), Some("session.start" | "session.resume")) {
+            self.detached = d.get("detachedFromSpawningParentSessionId").is_some_and(Value::is_string);
         }
     }
 
@@ -191,7 +196,7 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
         "session.start" | "session.resume" | "session.context_changed" => s.context(e),
         "user.message" => {
             let text = d.get("content").or_else(|| d.get("message")).and_then(Value::as_str).unwrap_or("");
-            if d.get("agentMode").and_then(Value::as_str) == Some("shell") {
+            if s.detached || d.get("agentMode").and_then(Value::as_str) == Some("shell") {
                 return;
             }
             // Loaded skills and scheduled prompts name their source. A person's have none, or `command-<id>`.
@@ -583,5 +588,13 @@ mod tests {
             assert_eq!(names(&run(&[START, USER, ASK, TOOL, DONE_TOOL, &from(source), FINAL])), ["prompt", "agent_start", "reply_done"], "{source}");
         }
         assert_eq!(names(&run(&[START, &from("command-review")])), ["prompt"]);
+    }
+
+    #[test]
+    fn a_run_copilot_starts_itself_at_exit_is_not_a_prompt() {
+        let own = START.replace(r#""copilotVersion""#, r#""detachedFromSpawningParentSessionId":"cli-0","copilotVersion""#);
+        assert!(run(&[&own, USER, ASK, TOOL, FINAL]).is_empty());
+        let resumed = START.replace("session.start", "session.resume");
+        assert_eq!(names(&run(&[&own, &resumed, USER])), ["prompt"]);
     }
 }

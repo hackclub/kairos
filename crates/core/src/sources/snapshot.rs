@@ -10,7 +10,7 @@ use crate::secret::digest_hash;
 use crate::shape::Shape;
 
 // Turns older than this are never emitted, so per-session progress can be forgotten after it.
-const KEEP: f64 = 14.0 * 86400.0;
+pub(crate) const KEEP: f64 = 14.0 * 86400.0;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Turn {
@@ -86,6 +86,11 @@ impl Snapshots {
             out.push(p);
         }
         out
+    }
+
+    /// Whether a prompt of this session at `ts` went out, or never will.
+    pub fn told(&self, session: &str, ts: f64) -> bool {
+        ts <= self.cutoff() || self.seen.get(session).is_some_and(|s| ts <= s.u)
     }
 
     pub fn emit(&mut self, session: &str, cwd: Option<&Path>, turns: &[Turn], out: &mut Vec<Found>) {
