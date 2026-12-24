@@ -1625,7 +1625,6 @@ fn drive_remote(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &P
 /// Sessions the second account had before T3 Code knew it, made with the agent's own CLI in a terminal while kairosd runs.
 fn before_account(h: &harness::Harness, cli: &Path, p: &crate::Place, env: &[(String, String)], url: &str, own: &Path) -> Result<()> {
     let project = p.run.join("oldproj");
-    crate::repo(&project)?;
     let scenario = Arc::new(scenario::before_account());
     let model = Model::start(scenario.clone(), project.clone())?;
     let old_url = format!("http://127.0.0.1:{}", model.port);
@@ -1884,6 +1883,10 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             fs::create_dir_all(mine.parent().context("no Library folder")?)?;
             std::os::unix::fs::symlink(&real, &mine)?;
         }
+    }
+    if scenario.name == "account" {
+        // Made while kairosd looks, its README would count as a file saved.
+        crate::repo(&p.run.join("oldproj"))?;
     }
     let person = Person::new(args.window)?;
     let mut daemon = crate::daemon(args, &p)?;
