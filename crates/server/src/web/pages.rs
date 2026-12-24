@@ -76,6 +76,7 @@ pub fn kind(class: &str) -> (&'static str, &'static str) {
         "terminal" => ("Terminal", "#c3c8f5"),
         "bridge" => ("Bridging time", "#a8e6a3"),
         "trip" => ("Trips", "#d0b3ff"),
+        "remote" => ("Phone and web", "#ffc2dd"),
         _ => ("Other", "#d9d6e8"),
     }
 }

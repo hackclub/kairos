@@ -69,7 +69,7 @@ pub fn synth(n: usize, projects: usize, seed: u64) -> Vec<Event> {
                     let mut p = ev(
                         t,
                         &project,
-                        Kind::Prompt { words: 8 + rng.below(60), pasted: false, model: Some("claude-opus-5-5".into()), session: session.clone(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None },
+                        Kind::Prompt { words: 8 + rng.below(60), pasted: false, model: Some("claude-opus-5-5".into()), session: session.clone(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None },
                     );
                     p.harness = Some("claude-code".into());
                     out.push(p);

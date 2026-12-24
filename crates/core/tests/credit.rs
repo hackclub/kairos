@@ -1,9 +1,9 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, credit_v18, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
-use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, GENESIS};
+use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, SentFrom, GENESIS};
 use kairos_core::project::{normalize_remote, origin_url};
 use kairos_core::{human_credits, last_turn, prompt_stats, total_secs, Turn};
 use serde_json::json;
@@ -21,7 +21,7 @@ fn present(ts: f64) -> Event {
 }
 
 fn prompt(ts: f64, words: usize, pasted: bool) -> Event {
-    ev(ts, Some("o/r"), Kind::Prompt { words, pasted, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None })
+    ev(ts, Some("o/r"), Kind::Prompt { words, pasted, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None })
 }
 
 fn reply(ts: f64, reply_words: usize) -> Event {
@@ -426,7 +426,7 @@ fn v4_docs_long_after_project_work_count_as_other() {
 fn v4_chats_outside_projects_count_as_other() {
     let mut events = vec![
         ev(0.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None }),
-        ev(200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }),
+        ev(200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }),
     ];
     events.extend(presents(60.0, 240.0));
     let c = credit_v4(&events);
@@ -493,7 +493,7 @@ fn v5_matches_v4_on_typing_reading_editing_and_terminal() {
         reply(700.0, 230),
         prompt(900.0, 40, false),
         ev(1000.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None }),
-        ev(1200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }),
+        ev(1200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }),
     ];
     events.extend(presents(60.0, 1300.0));
     let c = credit_v5(&events);
@@ -532,7 +532,7 @@ fn v4_two_agents_in_two_projects_at_once_are_credited_once_each() {
         e
     };
     let prompt =
-        |session: &str| Kind::Prompt { words: 35, pasted: false, model: None, session: session.into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None };
+        |session: &str| Kind::Prompt { words: 35, pasted: false, model: None, session: session.into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
     let start = |session: &str| Kind::AgentStart { session: session.into() };
     let done = |session: &str| Kind::ReplyDone {
         session: session.into(),
@@ -759,10 +759,102 @@ fn pinned_v16_events() -> Vec<Event> {
 }
 
 #[test]
-fn stored_credit_is_pinned_to_the_revision() {
+fn credit_v17_stays_what_revision_17_stored() {
     let events = pinned_v16_events();
+    let out = format!("{:?}{:?}", Rule::V17.apply(&events), agent_turns(&events));
+    assert_eq!(blake3::hash(out.as_bytes()).to_hex().to_string(), "6aaa8dc5f74aa2829110d8d3b95e4b001dd697a4ab6c9b9d1f7432ea48fb5774", "{out}");
+    assert_eq!(credit_v18(&events, &[]), credit_v17(&events, &[]), "with nothing sent from a phone or the web");
+}
+
+// pinned_v16_events plus what only v18 reads: a reply answered from a phone.
+fn pinned_v18_events() -> Vec<Event> {
+    let mut events = pinned_v16_events();
+    events.extend([reply(20000.0, 1150), sent_from(20600.0, 35, SentFrom::Phone)]);
+    events
+}
+
+fn sent_from(ts: f64, words: usize, from: SentFrom) -> Event {
+    let mut e = prompt(ts, words, false);
+    let Kind::Prompt { sent_from, .. } = &mut e.kind else { unreachable!() };
+    *sent_from = Some(from);
+    e
+}
+
+fn remote_secs(events: &[Event]) -> Vec<(f64, f64)> {
+    credit_v18(events, &[]).into_iter().filter(|c| c.class == CreditClass::Remote).map(|c| (c.start, c.end)).collect()
+}
+
+#[test]
+fn a_prompt_from_a_phone_earns_its_typing_and_a_fifth_of_the_reading() {
+    // 35 words take a minute to type, 1150 five minutes to read.
+    let events = [reply(0.0, 1150), sent_from(1000.0, 35, SentFrom::Phone)];
+    assert_eq!(remote_secs(&events), [(880.0, 1000.0)]);
+    assert_eq!(credit_v18(&events, &[])[0].project.as_deref(), Some("o/r"));
+    assert!(credit_v17(&events, &[]).is_empty());
+    assert_eq!(remote_secs(&[reply(0.0, 1150), sent_from(1000.0, 35, SentFrom::Web)]), [(880.0, 1000.0)]);
+    assert!(remote_secs(&[reply(0.0, 1150), prompt(1000.0, 35, false)]).is_empty(), "nothing says where it came from");
+    assert_eq!(remote_secs(&[reply(0.0, 1150), sent_from(1000.0, 1, SentFrom::Phone)]), [(940.0, 1000.0)], "one word is no typing");
+    assert_eq!(remote_secs(&[reply(0.0, 1150), sent_from(9000.0, 35, SentFrom::Phone)]), [(8940.0, 9000.0)], "a reply that old isn't read");
+}
+
+#[test]
+fn a_prompt_from_a_phone_never_earns_more_than_the_time_there_was() {
+    assert_eq!(remote_secs(&[reply(970.0, 1150), sent_from(1000.0, 35, SentFrom::Phone)]), [(970.0, 1000.0)], "since the reply");
+    let burst = [sent_from(1000.0, 35, SentFrom::Phone), sent_from(1010.0, 35, SentFrom::Phone)];
+    assert_eq!(total_secs(&remote_secs(&burst)), 70.0, "since the prompt before");
+    let mut queued = sent_from(1300.0, 35, SentFrom::Phone);
+    let Kind::Prompt { sent, .. } = &mut queued.kind else { unreachable!() };
+    *sent = Some(1100.0);
+    let events = [reply(500.0, 1150), sent_from(1000.0, 35, SentFrom::Phone), reply(1290.0, 1150), queued];
+    assert_eq!(remote_secs(&events), [(880.0, 1000.0), (1040.0, 1100.0)], "it waited for a reply that came after it was sent");
+    let long = [sent_from(5000.0, 9000, SentFrom::Phone)];
+    assert_eq!(total_secs(&remote_secs(&long)), 600.0);
+}
+
+#[test]
+fn time_measured_here_comes_before_a_phone_estimate_and_nothing_is_bridged_to_it() {
+    // Editing until 860 on this device, a phone prompt for the same project at 960.
+    let events = [
+        reply(500.0, 1150),
+        focus(800.0, Class::Editor, Some("o/r")),
+        present(860.0),
+        present(920.0),
+        ev(920.0, None, Kind::Idle {}),
+        sent_from(960.0, 35, SentFrom::Phone),
+    ];
+    let credits = credit_v18(&events, &[]);
+    let all: Vec<_> = credits.iter().map(|c| (c.start, c.end)).collect();
+    assert!((total_secs(&all) - 160.0).abs() < 1e-6 && credits.windows(2).all(|w| w[0].end <= w[1].start), "{credits:?}");
+    assert_eq!(remote_secs(&events), [(860.0, 960.0)]);
+    let before: Vec<_> = credit_v17(&events, &[]).iter().map(|c| (c.start, c.end)).collect();
+    assert_eq!(before, all[..1], "what was measured stays");
+}
+
+#[test]
+fn a_phone_prompt_is_not_typed_in_the_window_in_front_here() {
+    let mut events = in_an_agent_terminal(0.0, Some("o/r"), 100);
+    let typed: f64 = credit_v18(&events, &[]).iter().filter(|c| c.class == CreditClass::Typing).map(|c| c.end - c.start).sum();
+    assert!(typed > 0.0);
+    for e in &mut events {
+        if let Kind::Prompt { sent_from, .. } = &mut e.kind {
+            *sent_from = Some(SentFrom::Phone);
+        }
+    }
+    let credits = credit_v18(&events, &[]);
+    assert!(credits.iter().all(|c| c.class != CreditClass::Typing), "{credits:?}");
+}
+
+#[test]
+fn a_paused_kairos_estimates_nothing() {
+    let events = [ev(100.0, None, Kind::Pause { until: 50000.0 }), sent_from(1000.0, 35, SentFrom::Phone)];
+    assert!(remote_secs(&events).is_empty());
+}
+
+#[test]
+fn stored_credit_is_pinned_to_the_revision() {
+    let events = pinned_v18_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (17, "6aaa8dc5f74aa2829110d8d3b95e4b001dd697a4ab6c9b9d1f7432ea48fb5774".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (18, "699d0adafb25a9f90ffcd6737e0d3ff7e166468a49f03ed9191676bb221582a4".to_string()), "{out}");
 }
 
 // An agent terminal in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a 35
@@ -771,7 +863,7 @@ fn in_an_agent_terminal(t0: f64, shows: Option<&str>, typing: u32) -> Vec<Event>
     let mut events = vec![focus(t0, Class::AgentTerminal, shows)];
     let inputs = active(t0, typing);
     events.extend((1..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
-    events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }));
+    events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }));
     events.push(reply_of(t0 + 200.0, "cli", Some("o/r"), 230));
     events
 }
@@ -786,7 +878,7 @@ fn v16_a_prompt_typed_in_an_agent_terminal_that_shows_no_project_fits_it() {
     assert_eq!(typed_and_read(&credit_v15(&events)), (0.0, 0.0));
     let v16 = credit_v16(&events);
     assert_eq!(typed_and_read(&v16), (60.0, 180.0), "35 words at 35 wpm; 230 words at 230 wpm and 120 s to think");
-    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 17));
+    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 18));
     assert_eq!(Rule::V16.apply(&events), v16);
 }
 
@@ -799,7 +891,7 @@ fn in_t3_code(shows: Option<&str>, typing: u32) -> Vec<Event> {
 }
 
 fn t3_prompt(ts: f64, session: &str, via: Option<App>, sent: Option<f64>) -> Event {
-    ev(ts, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent })
+    ev(ts, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent, sent_from: None })
 }
 
 // What an agent on another device logs: a 35 word prompt at 100 and a 230 word reply at 200.
@@ -992,7 +1084,7 @@ fn v16_checks_the_seconds_before_a_queued_prompt_was_sent() {
     let queued = |sent: f64| {
         let mut events = in_an_agent_terminal(0.0, None, 100);
         events.retain(|e| !matches!(e.kind, Kind::Prompt { .. } | Kind::ReplyDone { .. }));
-        events.push(ev(300.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: Some(sent) }));
+        events.push(ev(300.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: Some(sent), sent_from: None }));
         events.push(reply_of(400.0, "cli", Some("o/r"), 230));
         events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         typed_and_read(&credit_v16(&events))
@@ -1029,7 +1121,7 @@ fn v16_a_reply_fits_the_terminal_only_within_an_hour_of_its_prompt() {
 #[test]
 fn v16_a_later_prompt_sent_from_elsewhere_ends_the_fit() {
     let mut events = in_an_agent_terminal(0.0, None, 100);
-    events.push(ev(400.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }));
+    events.push(ev(400.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "cli".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }));
     events.push(reply_of(500.0, "cli", Some("o/r"), 230));
     events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let c = credit_v16(&events);
@@ -1130,7 +1222,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V17);
+    assert_eq!(Rule::CURRENT, Rule::V18);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));
@@ -1148,7 +1240,7 @@ fn in_the_codex_app(t0: f64, front: App, shows: Option<&str>, typing: u32) -> Ve
     let mut events = vec![ev(t0, shows, Kind::Focus { class: Class::AgentApp, app: Some(front), testing: None })];
     let inputs = active(t0, typing);
     events.extend((1..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
-    events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "app".into(), shape: None, version: None, via: Some(App::CodexApp), permissions: None, text_hash: None, sent: None }));
+    events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "app".into(), shape: None, version: None, via: Some(App::CodexApp), permissions: None, text_hash: None, sent: None, sent_from: None }));
     events.push(reply_of(t0 + 200.0, "app", Some("o/r"), 230));
     events
 }
@@ -1617,7 +1709,7 @@ fn v6_saves_during_turns_of_harnesses_without_agent_edits_are_not_evidence_but_h
             ev(
                 150.0,
                 Some("o/r"),
-                Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None },
+                Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None },
             ),
             "cursor",
         ),
@@ -1716,7 +1808,7 @@ fn v8_while_an_agent_that_saves_through_the_editor_runs_its_saves_need_typed_lin
     }
     let mut elsewhere = editor_day(agent_turn("claude-code", 100.0, Some(500.0)));
     elsewhere.extend([
-        by(ev(100.0, Some("x/y"), Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None }), "cursor"),
+        by(ev(100.0, Some("x/y"), Kind::Prompt { words: 2, pasted: false, model: None, session: "c".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }), "cursor"),
         by(reply_of(500.0, "c", Some("x/y"), 10), "cursor"),
         editor_save(300.0, Some("src/a.rs"), Some(0), None),
     ]);
@@ -1795,7 +1887,7 @@ fn v7_a_turn_with_no_project_gates_only_editor_time_with_none() {
 fn v7_a_window_with_no_project_spends_no_projects_budget() {
     // eval/replay/repro/projectless-window: a reply in o/p and then the Claude app, which has no project, in front.
     let ask =
-        ev(-5.0, Some("o/p"), Kind::Prompt { words: 20, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None });
+        ev(-5.0, Some("o/p"), Kind::Prompt { words: 20, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None });
     let mut events = vec![ask, reply_of(0.0, "s1", Some("o/p"), 460), focus(1.0, Class::AgentApp, None)];
     events.extend(presents(60.0, 300.0));
     assert_eq!(secs_by(&credit_v6(&events), CreditClass::Reading, Some("o/p")), 240.0);
@@ -2082,7 +2174,7 @@ fn v10_one_reply_is_read_for_at_most_twenty_minutes() {
 }
 
 fn prompt_in(ts: f64, session: &str, project: Option<&str>) -> Event {
-    ev(ts, project, Kind::Prompt { words: 20, pasted: false, model: None, session: session.into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None })
+    ev(ts, project, Kind::Prompt { words: 20, pasted: false, model: None, session: session.into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None })
 }
 
 fn edit_in(ts: f64, session: &str, project: Option<&str>) -> Event {
@@ -2260,7 +2352,7 @@ fn v12_changes_nothing_without_an_agent() {
 // which the harness writes only when the turn ends, a few ms apart.
 fn queued_burst(sent: [Option<f64>; 3]) -> Vec<Event> {
     let queued = |ts: f64, sent: Option<f64>| {
-        ev(ts, Some("o/r"), Kind::Prompt { words: 8, pasted: false, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent })
+        ev(ts, Some("o/r"), Kind::Prompt { words: 8, pasted: false, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent, sent_from: None })
     };
     let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r")), prompt_in(880.0, "s", Some("o/r"))];
     events.extend((1..=20).map(|m| present_with(60.0 * f64::from(m), &"f".repeat(15))));
@@ -2305,7 +2397,7 @@ fn v13_no_one_types_a_queued_prompt_after_it_was_sent() {
     events.push(ev(
         1000.1,
         Some("o/r"),
-        Kind::Prompt { words: 8, pasted: false, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: Some(940.0) },
+        Kind::Prompt { words: 8, pasted: false, model: None, session: "s".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: Some(940.0), sent_from: None },
     ));
     events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     let between = |c: &[Credit]| secs_in(c, CreditClass::Typing, 940.0, 1000.1);

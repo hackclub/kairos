@@ -125,6 +125,7 @@ fn facts(v: &Value) -> Vec<Found> {
                     permissions: None,
                     text_hash: prompt_hash(session, prompt),
                     sent: v.get("sent").and_then(Value::as_f64),
+                    sent_from: None,
                 },
             });
         }
@@ -308,7 +309,7 @@ mod tests {
     #[test]
     fn a_labeled_prompt_keeps_its_flags_and_never_its_words() {
         let shape = crate::shape::Shape { labels: crate::labels::label("why is the build slow?"), ..Default::default() };
-        let kind = Kind::Prompt { words: 5, pasted: false, model: None, session: THREAD.into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None, sent: None };
+        let kind = Kind::Prompt { words: 5, pasted: false, model: None, session: THREAD.into(), shape: Some(shape), version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
         let written = serde_json::to_string(&line(Found { ts: 1.0, cwd: None, kind })).unwrap();
         assert!(written.contains(r#""question":true"#) && !written.contains("build slow"), "{written}");
     }

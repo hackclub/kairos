@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::antigravity;
-use crate::event::{App, Kind};
+use crate::event::{App, Kind, SentFrom};
 
 // T3 Code runs Claude Code, Codex, Pi and Antigravity, so the transcript shows one kind of prompt whether a
 // person typed it in the app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's
@@ -140,6 +140,7 @@ const FRESH_SECS: f64 = 15.0;
 struct Item {
     at: f64,
     typed: Option<bool>,
+    phone: bool,
     /// When the person sent it. One sent while the agent works waits in T3 Code's queue until `at`.
     sent: Option<f64>,
 }
@@ -154,7 +155,7 @@ impl T3Code {
         T3Code { dbs, unknown: HashSet::new() }
     }
 
-    /// Whether the prompt an agent got at `ts` in `session` is one a person typed in the T3 Code app. `after` is the
+    /// Whether the prompt an agent got at `ts` in `session` is one a person typed in the T3 Code app, on this device or a phone. `after` is the
     /// prompt before it in the session. `None` when T3 Code's store does not say: no store, a layout this does not
     /// know, a session it never heard of, or a store it has locked.
     pub fn typed(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
@@ -233,7 +234,7 @@ impl FromApp {
 
     /// `thread` is what T3 Code's store calls the session, when that isn't its id.
     pub fn note(&mut self, ts: f64, kind: &mut Kind, thread: Option<&str>) {
-        let Kind::Prompt { session, via: via @ None, sent, .. } = kind else { return };
+        let Kind::Prompt { session, via: via @ None, sent, sent_from, .. } = kind else { return };
         let wait = self.running();
         let Some(items) = self.t3.items(thread.unwrap_or(session), ts, wait) else { return };
         // Antigravity's times are whole seconds.
@@ -242,7 +243,11 @@ impl FromApp {
         if self.used.insert(session.clone(), item.at) == Some(item.at) || item.typed != Some(true) {
             return;
         }
-        *via = Some(App::T3Code);
+        if item.phone {
+            *sent_from = Some(SentFrom::Phone);
+        } else {
+            *via = Some(App::T3Code);
+        }
         if sent.is_none() {
             *sent = item.sent.filter(|at| *at < ts - 1.0);
         }
@@ -268,10 +273,10 @@ fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
         // A provider thread with no user message yet comes back as one row of nulls.
         let Some(at) = at else { continue };
         let typed = match (by.as_deref(), source.as_deref()) {
-            (Some(by), Some(source)) => Some(by == "user" && source == "web" && other.is_none()),
+            (Some(by), Some(source)) => Some(by == "user" && matches!(source, "web" | "mobile") && other.is_none()),
             _ => None,
         };
-        out.push(Item { at, typed, sent });
+        out.push(Item { at, typed, phone: source.as_deref() == Some("mobile"), sent });
     }
     out.sort_by(|a, b| a.at.total_cmp(&b.at));
     Ok(known.then_some(out))
@@ -413,7 +418,7 @@ pub(crate) mod tests {
         s.message("p1", 520, "user", "web", "");
         let mut app = FromApp::new(vec![s.path.clone()]);
         let mut note = |session: &str, thread: Option<&str>, at: u32, via: Option<App>| {
-            let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent: None };
+            let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent: None, sent_from: None };
             app.note(secs(at), &mut kind, thread);
             let Kind::Prompt { via, sent, .. } = kind else { unreachable!() };
             (via, sent.map(|t| (t - secs(0)).round()))
@@ -430,9 +435,12 @@ pub(crate) mod tests {
         assert_eq!(note("ses_1", None, 401, Some(App::CodexApp)), (Some(App::CodexApp), None));
         assert_eq!(note("header-id", Some("ses_1"), 11, None), (Some(App::T3Code), None), "Pi's is the path of its log");
         let mut app = FromApp::new(vec![s.path.clone()]);
-        let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None };
+        let mut kind = Kind::Prompt { words: 5, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
         app.note(secs(520 + 3600), &mut kind, None);
         assert!(matches!(kind, Kind::Prompt { via: None, .. }), "resumed in a terminal an hour later");
+        let mut app = FromApp::new(vec![s.path.clone()]);
+        app.note(secs(201), &mut kind, None);
+        assert!(matches!(kind, Kind::Prompt { via: None, sent_from: Some(SentFrom::Phone), .. }));
     }
 
     #[test]
@@ -574,7 +582,6 @@ pub(crate) mod tests {
             ("agent", "provider", ""),
             ("agent", "server", ""),
             ("system", "server", ""),
-            ("user", "mobile", ""),
             ("user", "mcp", ""),
             ("user", "server", ""),
             ("user", "web", r#","scheduledTaskId":"task-1""#),

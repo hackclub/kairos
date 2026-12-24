@@ -575,6 +575,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
             kind: Kind::Prompt {
                 words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root),
                 via: desktop.then_some(App::AntigravityApp), permissions: None, text_hash: prompt_hash(&c.id, req), sent: None,
+                sent_from: None,
             },
         });
         return;

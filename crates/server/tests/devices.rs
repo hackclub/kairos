@@ -618,7 +618,7 @@ async fn t3_code_and_a_pi(app: &TestApp, name: &str, ahead: f64, pi_first: bool)
         here.push(t0 + 60.0 * f64::from(m), None, Kind::Present { input: Some(input.into()), keys: None, injected: None });
     }
     let mut there = Chain::default();
-    let prompt = Kind::Prompt { words: 35, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: Some(App::T3Code), permissions: None, text_hash: None, sent: None };
+    let prompt = Kind::Prompt { words: 35, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: Some(App::T3Code), permissions: None, text_hash: None, sent: None, sent_from: None };
     there.push_from(t0 + 120.0 + ahead, Some("ada/bot"), "opencode", prompt);
     there.push_from(t0 + 240.0 + ahead, Some("ada/bot"), "opencode", Kind::ReplyDone { session: "ses_1".into(), reply_words: 230, tools: 1, files_changed: 0, model: None });
     let mut uploads = [(laptop, here, 0.0), (pi, there, ahead)];

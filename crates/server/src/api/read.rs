@@ -28,7 +28,7 @@ const HEARTBEAT_TIMEOUT: f64 = 120.0;
 const MAX_TIME: f64 = 253_402_300_799.0;
 const DAY: f64 = 86_400.0;
 // The order credit uses when it carves overlapping devices, so per-class seconds add up to the total.
-const CLASS_ORDER: &[&str] = &["typing", "editing", "terminal", "testing", "making", "reading", "bridge", "trip"];
+const CLASS_ORDER: &[&str] = &["typing", "editing", "terminal", "testing", "making", "reading", "bridge", "trip", "remote"];
 
 pub fn router() -> Router<St> {
     Router::new()
@@ -284,7 +284,7 @@ fn trust_json(trust: &str) -> Value {
 pub fn category(class: &str) -> &'static str {
     match class {
         // Bridging time and trips sit almost all between prompts and replies.
-        "typing" | "reading" | "bridge" | "trip" => "ai coding",
+        "typing" | "reading" | "bridge" | "trip" | "remote" => "ai coding",
         "terminal" | "editing" => "coding",
         "testing" => "running tests",
         "making" => "designing",
@@ -1283,7 +1283,7 @@ mod tests {
 
     #[test]
     fn classes_map_to_categories() {
-        for (c, cat) in [("typing", "ai coding"), ("reading", "ai coding"), ("editing", "coding"), ("terminal", "coding"), ("testing", "running tests"), ("making", "designing"), ("bridge", "ai coding"), ("trip", "ai coding")] {
+        for (c, cat) in [("typing", "ai coding"), ("reading", "ai coding"), ("editing", "coding"), ("terminal", "coding"), ("testing", "running tests"), ("making", "designing"), ("bridge", "ai coding"), ("trip", "ai coding"), ("remote", "ai coding")] {
             assert_eq!(category(c), cat);
         }
     }

@@ -769,6 +769,7 @@ impl OpenCode {
                         permissions: None,
                         text_hash: prompt_hash(sid, &u.text),
                         sent: u.sent.map(secs),
+                        sent_from: None,
                     },
                 });
             }
