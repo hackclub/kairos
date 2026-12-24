@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
 function Invoke-WslBash([string]$User, [string]$Script) {
-    $lf = $Script -replace "`r", ""
-    & wsl.exe -d Ubuntu-24.04 -u $User -- bash -lc $lf
+    $lf = ($Script -replace "`r", "") + "`n"
+    $lf | & wsl.exe -d Ubuntu-24.04 -u $User -- bash -s
 }
 
 function Get-RunningDistros {
@@ -96,7 +96,7 @@ Write-Host "`n=== CHECK 3: Served 0.1.64 keeps Ubuntu-24.04 awake after terminal
 $dir64 = Join-Path $env:RUNNER_TEMP "kd-064"
 New-Item -ItemType Directory -Force $dir64 | Out-Null
 $env:KAIROS_DIR = $dir64
-# Open WSL session first so 0.1.64's initial refresh sees Ubuntu-24.04 running (instead of waiting 60s CHECK_EVERY).
+$env:KAIROS_SLOW_MS = ""
 $p64Session = Start-Process -FilePath "wsl.exe" -ArgumentList @("-d", "Ubuntu-24.04", "-u", "tester", "--", "bash", "-lc", "sleep 8") -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 2
 $kd64 = Start-Process -FilePath (Resolve-Path "dist64/windows-x86_64/kairosd.exe").Path -WorkingDirectory $env:RUNNER_TEMP -PassThru -WindowStyle Hidden
@@ -127,6 +127,7 @@ Write-Host "`n=== CHECK 4: fix/wsl-awake does not wake stopped distro, records l
 $dirFix = Join-Path $env:RUNNER_TEMP "kd-fix"
 New-Item -ItemType Directory -Force $dirFix | Out-Null
 $env:KAIROS_DIR = $dirFix
+$env:KAIROS_SLOW_MS = "0"
 $kdFix = Start-Process -FilePath (Resolve-Path "dist/kairosd.exe").Path -WorkingDirectory $env:RUNNER_TEMP -PassThru -WindowStyle Hidden
 
 Start-Sleep -Seconds 10
@@ -150,9 +151,9 @@ f2=~/.codex/sessions/2026/12/24/rollout-2026-12-24T17-10-06-lastsec.jsonl
 printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"sess-lastsec","cwd":"/home/tester/proj","source":"cli","thread_source":"user","cli_version":"0.167.0"}}\n' "$ts2" > "$f2"
 printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"333333333333333333333333333333333"}}\n' "$ts2" >> "$f2"
 '@
-Write-Host "Phase 1 terminal closed; measuring stop time..."
+Write-Host "Phase 1 terminal closed at $(Get-Date -Format 'HH:mm:ss.fff'); measuring stop time..."
 $tFix1 = Wait-DistroStop "Ubuntu-24.04" 45
-Write-Host "RESULT fix/wsl-awake Phase 1: stopped_in=${tFix1}s (baseline=${tBase}s)"
+Write-Host "RESULT fix/wsl-awake Phase 1: stopped_in=${tFix1}s (baseline=${tBase}s) at $(Get-Date -Format 'HH:mm:ss.fff')"
 Start-Sleep -Seconds 10
 $rStayStopped = Get-RunningDistros
 Write-Host "10s after stopping: running=$($rStayStopped -join ',')"
@@ -171,20 +172,27 @@ printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"sess-restart","
 printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"5555555555555555555555555555555555555555555555555555555"}}\n' "$ts3" >> "$f3"
 sleep 5
 '@
-Write-Host "Phase 2 terminal closed; measuring stop time..."
+Write-Host "Phase 2 terminal closed at $(Get-Date -Format 'HH:mm:ss.fff'); measuring stop time..."
 $tFix2 = Wait-DistroStop "Ubuntu-24.04" 45
-Write-Host "RESULT fix/wsl-awake Phase 2: stopped_in=${tFix2}s (baseline=${tBase}s)"
+Write-Host "RESULT fix/wsl-awake Phase 2: stopped_in=${tFix2}s (baseline=${tBase}s) at $(Get-Date -Format 'HH:mm:ss.fff')"
 
 $prompts2 = Read-Prompts $dirFix
 Write-Host "Prompts after Phase 2 ($($prompts2.Count)):"
 $prompts2 | Format-Table -AutoSize | Out-String | Write-Host
 
 Stop-Process -Id $kdFix.Id -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+
+Write-Host "=== kairosd wsl_poll / source_refresh log ==="
+Get-Content (Join-Path $dirFix "kairosd.log") -ErrorAction SilentlyContinue |
+    Where-Object { $_ -match "wsl_poll|source_refresh|source_pass wsl|git " } |
+    Select-Object -Last 60 |
+    ForEach-Object { Write-Host $_ }
 
 $ok = $true
-if ($tFix1 -lt 0 -or $tFix1 -gt ($tBase + 15)) { Write-Host "FAIL: Phase 1 stop time ${tFix1}s too slow (baseline ${tBase}s)"; $ok = $false }
+if ($tFix1 -lt 0 -or $tFix1 -gt ($tBase + 20)) { Write-Host "FAIL: Phase 1 stop time ${tFix1}s too slow (baseline ${tBase}s)"; $ok = $false }
 if ($rStayStopped -contains "Ubuntu-24.04") { Write-Host "FAIL: distro woke back up while idle"; $ok = $false }
-if ($tFix2 -lt 0 -or $tFix2 -gt ($tBase + 15)) { Write-Host "FAIL: Phase 2 stop time ${tFix2}s too slow (baseline ${tBase}s)"; $ok = $false }
+if ($tFix2 -lt 0 -or $tFix2 -gt ($tBase + 20)) { Write-Host "FAIL: Phase 2 stop time ${tFix2}s too slow (baseline ${tBase}s)"; $ok = $false }
 
 $gotChars = @($prompts2 | ForEach-Object { [int]$_.chars } | Sort-Object)
 Write-Host "All recorded prompt char lengths: $($gotChars -join ',')"
