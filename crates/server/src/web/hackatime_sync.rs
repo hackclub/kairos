@@ -128,6 +128,7 @@ pub async fn callback(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Que
         }
     }
     tx.commit().await?;
+    st.hackatime_backoff.clear(s.user.id);
     match next {
         Some(n) => Ok(Redirect::to(&safe_next(Some(&n))).into_response()),
         None => Ok(back("hackatime_connected")),
@@ -142,6 +143,7 @@ pub struct CsrfOnly {
 pub async fn disconnect(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<CsrfOnly>) -> Res<Response> {
     s.check_csrf(&f.csrf)?;
     st.pool.get().await?.execute("DELETE FROM hackatime_links WHERE user_id = $1", &[&s.user.id]).await?;
+    st.hackatime_backoff.clear(s.user.id);
     Ok(back("hackatime_disconnected"))
 }
 
@@ -210,6 +212,7 @@ pub async fn toggle(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form(
     }
     set(&tx, s.user.id, &canonical, on).await?;
     tx.commit().await?;
+    st.hackatime_backoff.clear(s.user.id);
     match next {
         Some(n) => Ok(Redirect::to(&n).into_response()),
         None => Ok(Redirect::to(&format!("/settings?done={}#projects", if on { "hackatime_on" } else { "hackatime_off" })).into_response()),

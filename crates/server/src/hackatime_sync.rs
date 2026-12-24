@@ -34,6 +34,9 @@ const STEP: i64 = 60;
 const BATCH: usize = 100;
 const PER_RUN: usize = 2000;
 const NAME_MAX: usize = 200;
+const BACKOFF_BASE: f64 = 600.0;
+// Well under LATE (7 days), so beats from a failing streak still send once it works again.
+const BACKOFF_MAX: f64 = 4.0 * 3600.0;
 pub const PREFIX: &str = "kairos - ";
 // Hackatime refuses beats outside 2001..2033.
 const EPOCH_MIN: i64 = 1_000_000_000;
@@ -651,6 +654,33 @@ async fn sync_user(st: &St, user_id: i64, username: &str, tz: Tz, token: &str, c
     Ok(Step::Done(sent))
 }
 
+#[derive(Default)]
+pub struct Backoff(std::sync::Mutex<HashMap<i64, (u32, f64)>>);
+
+impl Backoff {
+    fn wait_for(failures: u32) -> f64 {
+        let mult = 1u64 << failures.saturating_sub(1).min(10);
+        (BACKOFF_BASE * mult as f64).min(BACKOFF_MAX)
+    }
+
+    fn ready(&self, user_id: i64, now: f64) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&user_id).is_none_or(|&(_, next_at)| now >= next_at)
+    }
+
+    fn fail(&self, user_id: i64, now: f64) -> Option<f64> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(user_id).or_insert((0, 0.0));
+        entry.0 = entry.0.saturating_add(1);
+        let wait = Self::wait_for(entry.0);
+        entry.1 = now + wait;
+        (entry.0 == 1).then_some(wait)
+    }
+
+    pub fn clear(&self, user_id: i64) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&user_id);
+    }
+}
+
 /// One pass over everyone signed in to Hackatime, sending what has settled by `now`. Returns the beats sent.
 pub async fn run(st: &St, now: f64) -> Result<usize> {
     let Some(key) = st.hackatime_key.as_ref() else { return Ok(0) };
@@ -675,15 +705,27 @@ pub async fn run(st: &St, now: f64) -> Result<usize> {
     let mut sent = 0;
     for r in users {
         let (user_id, enc, username): (i64, Vec<u8>, String) = (r.get(0), r.get(1), r.get(2));
+        if !st.hackatime_backoff.ready(user_id, now) {
+            continue;
+        }
         let tz: Tz = r.get::<_, String>(3).parse().unwrap_or(chrono_tz::UTC);
         let Ok(token) = open(key, user_id, &enc) else {
-            tracing::warn!(user_id, "a stored hackatime token did not open");
+            if let Some(wait) = st.hackatime_backoff.fail(user_id, now) {
+                tracing::warn!(user_id, retry_secs = wait as i64, "a stored hackatime token did not open");
+            }
             continue;
         };
         match sync_user(st, user_id, &username, tz, &token, cutoff).await {
-            Ok(Step::Done(n)) => sent += n,
+            Ok(Step::Done(n)) => {
+                st.hackatime_backoff.clear(user_id);
+                sent += n;
+            }
             Ok(Step::Busy) => break,
-            Err(e) => tracing::warn!(user_id, error = format!("{e:#}"), "hackatime sync failed"),
+            Err(e) => {
+                if let Some(wait) = st.hackatime_backoff.fail(user_id, now) {
+                    tracing::warn!(user_id, retry_secs = wait as i64, error = format!("{e:#}"), "hackatime sync failed");
+                }
+            }
         }
     }
     if let Some(ms) = crate::util::slow_since(started) {
@@ -997,5 +1039,24 @@ mod tests {
         let whole = [(0, 600), (1000, 1000 + end)];
         assert!(credited(&sent).iter().all(|c| inside(&whole, *c)));
         assert_eq!(total(&credited(&sent)), (600 - 120) + end);
+    }
+
+    #[test]
+    fn backoff_waits_longer_and_warns_once_per_streak() {
+        let b = Backoff::default();
+        assert!(b.ready(1, 0.0));
+        let mut t = 1000.0;
+        let expected = [600.0, 1200.0, 2400.0, 4800.0, 9600.0, 14_400.0, 14_400.0];
+        for (i, &wait) in expected.iter().enumerate() {
+            let warned = b.fail(1, t);
+            assert_eq!(warned, (i == 0).then_some(wait), "failure {}", i + 1);
+            assert!(!b.ready(1, t + wait - 1.0), "failure {} waits {wait}s", i + 1);
+            assert!(b.ready(1, t + wait), "failure {} retries at {wait}s", i + 1);
+            assert!(b.ready(2, t), "other people keep their own schedule");
+            t += wait;
+        }
+        b.clear(1);
+        assert!(b.ready(1, t));
+        assert_eq!(b.fail(1, t), Some(600.0));
     }
 }
