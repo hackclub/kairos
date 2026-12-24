@@ -706,9 +706,6 @@ fn clear(old: &Path) -> Result<()> {
             stop.push(app::codex_package());
         }
         app::stop_under(&stop);
-        if let Ok(o) = Command::new("powershell").args(["-NoProfile", "-Command", "Get-CimInstance Win32_Service | Where-Object { $_.PathName -like '*codex*' } | ForEach-Object { \"$($_.Name) $($_.State) $($_.ProcessId) $($_.StartMode) $($_.PathName)\" }"]).output() {
-            eprintln!("lab: TRY service {}", String::from_utf8_lossy(&o.stdout).trim());
-        }
         sleep(Duration::from_millis(500));
     }
     if let Some(by) = held {
@@ -804,16 +801,6 @@ fn daemon_with_home(args: &Args, p: &Place, home: &Path) -> Result<Daemon> {
     daemon.stdin(Stdio::null()).stdout(log("kairosd.out")?).stderr(log("kairosd.err")?);
     for k in STRAY_ENV {
         daemon.env_remove(k);
-    }
-    let odd = std::env::var("SHARD").is_ok_and(|s| s.parse::<u32>().is_ok_and(|n| n % 2 == 1));
-    if p.run.to_string_lossy().contains("opencode-1") {
-        let watch = "1..200 | ForEach-Object { $t = (Get-Date).ToUniversalTime().ToString('HH:mm:ss.f'); Get-Process opencode* | ForEach-Object { \"$t $($_.Id) $($_.ProcessName) cpu=$($_.CPU) threads=$($_.Threads.Count) ws=$([int]($_.WS/1MB))\" }; Get-CimInstance Win32_Process | Where-Object { $_.Name -notmatch 'svchost|opencode' -and $_.CreationDate -gt (Get-Date).AddSeconds(-3) } | ForEach-Object { \"$t   new $($_.ProcessId) of $($_.ParentProcessId) $($_.CommandLine)\" }; Start-Sleep 1 }";
-        let _ = Command::new("powershell").args(["-NoProfile", "-Command", watch]).stdin(Stdio::null()).stdout(log("watch.txt")?).stderr(Stdio::null()).spawn();
-        if odd {
-            println!("lab: TRY without kairosd");
-            daemon = Command::new("ping");
-            daemon.args(["-n", "900", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        }
     }
     let mut child = daemon.spawn().context("starting kairosd")?;
     sleep(Duration::from_secs(1));
