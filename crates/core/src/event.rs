@@ -423,6 +423,22 @@ pub enum Kind {
         at: f64,
         to: String,
     },
+    /// A prompt an older kairosd recorded without saying it came from another device, or not at all, found in the agent's
+    /// log later. `at` is the `ts` it has or would have had, `reply_at` and `reply_words` the reply before it. Adds no
+    /// time on its own, only through `credit::with_late` once it is approved.
+    LatePrompt {
+        at: f64,
+        session: String,
+        words: usize,
+        pasted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent: Option<f64>,
+        sent_from: SentFrom,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_words: Option<usize>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -493,6 +509,7 @@ impl Kind {
             Kind::Frame { .. } => "frame",
             Kind::FrameDeleted { .. } => "frame_deleted",
             Kind::FrameProject { .. } => "frame_project",
+            Kind::LatePrompt { .. } => "late_prompt",
             Kind::Unknown => "unknown",
         }
     }

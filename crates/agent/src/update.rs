@@ -181,7 +181,7 @@ fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     }
 }
 
-fn quiet(cmd: &mut Command) -> &mut Command {
+pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
     #[cfg(windows)]
     {

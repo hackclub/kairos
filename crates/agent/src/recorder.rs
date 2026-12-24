@@ -342,8 +342,8 @@ impl Recorder {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
-            // What the person does on the frames page still counts while paused.
-            Msg::Event(e) if matches!(e.kind, Kind::FrameDeleted { .. } | Kind::FrameProject { .. }) => self.write(e),
+            // What the person does on the frames page still counts while paused, and a late prompt is about an earlier time.
+            Msg::Event(e) if matches!(e.kind, Kind::FrameDeleted { .. } | Kind::FrameProject { .. } | Kind::LatePrompt { .. }) => self.write(e),
             Msg::Event(e) | Msg::Hook(e) if self.paused() => {
                 if matches!(e.kind, Kind::Focus { .. }) {
                     self.held_focus = Some(e);

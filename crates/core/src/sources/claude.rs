@@ -805,6 +805,7 @@ impl Source for Claude {
     fn start_at(&mut self, t: f64) {
         self.tail.start_at(t);
         self.cut = Some(t);
+        self.t3.read_all();
     }
 
     fn restore(&mut self, state: &Value) {

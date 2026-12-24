@@ -691,6 +691,7 @@ impl Source for Codex {
 
     fn start_at(&mut self, t: f64) {
         self.tail.start_at(t);
+        self.t3.read_all();
         self.listed = true;
         self.seed(self.rollouts(), t);
     }

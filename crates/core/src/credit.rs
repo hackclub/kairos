@@ -60,6 +60,8 @@ pub const READ_MAX_SECS: f64 = 1200.0;
 /// nothing there shows how long the person looked. With typing by word count it comes to about 10% under what the same
 /// prompts earn when they're typed at the computer.
 pub const REMOTE_READ_SHARE: f64 = 0.2;
+/// A late prompt and a recorded one of the same session this close are the same prompt.
+pub const LATE_SAME_SECS: f64 = 1.0;
 /// kairosd takes a frame every this many seconds, so one covers at most this much before it.
 pub const FRAME_SECS: f64 = 30.0;
 /// credit_v11 labels an agent event that names no project with the one its session's edits prove: when the turn's own
@@ -613,6 +615,60 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
         return out;
     }
     resolve(vec![out, remote])
+}
+
+/// Puts prompts found later among `events` as if they had been recorded right away: one that was recorded gets where it was
+/// sent from, one that wasn't is added with the reply before it.
+pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
+    if late.is_empty() {
+        return;
+    }
+    let mut known: HashMap<(bool, String), Vec<(f64, usize)>> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let Kind::Prompt { session, .. } | Kind::ReplyDone { session, .. } = &e.kind {
+            known.entry((matches!(e.kind, Kind::Prompt { .. }), session.clone())).or_default().push((e.ts, i));
+        }
+    }
+    for l in late {
+        let Kind::LatePrompt { at, session, words, pasted, sent, sent_from, reply_at, reply_words } = &l.kind else { continue };
+        if !at.is_finite() || *at >= l.ts {
+            continue;
+        }
+        let find = |prompt: bool, ts: f64| {
+            known.get(&(prompt, session.clone())).and_then(|k| k.iter().find(|k| (k.0 - ts).abs() < LATE_SAME_SECS)).map(|k| k.1)
+        };
+        if let Some(i) = find(true, *at) {
+            if let Kind::Prompt { sent: s, sent_from: f, .. } = &mut events[i].kind {
+                *f = f.or(Some(*sent_from));
+                *s = s.or(*sent);
+            }
+            continue;
+        }
+        let reply = reply_at.filter(|t| t < at && find(false, *t).is_none()).zip(*reply_words);
+        let mut add = |ts: f64, kind: Kind| {
+            known.entry((matches!(kind, Kind::Prompt { .. }), session.clone())).or_default().push((ts, events.len()));
+            events.push(Event { harness: l.harness.clone(), ..Event::new(ts, l.project.clone(), kind) });
+        };
+        if let Some((ts, reply_words)) = reply {
+            add(ts, Kind::ReplyDone { session: session.clone(), reply_words, tools: 0, files_changed: 0, model: None });
+        }
+        add(
+            *at,
+            Kind::Prompt {
+                words: *words,
+                pasted: *pasted,
+                model: None,
+                session: session.clone(),
+                shape: None,
+                version: None,
+                via: None,
+                permissions: None,
+                text_hash: None,
+                sent: *sent,
+                sent_from: Some(*sent_from),
+            },
+        );
+    }
 }
 
 // A prompt whose log says it came from another device or app, and nothing here shows it was typed in that app's own window.
@@ -1832,6 +1888,7 @@ pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
                 | Kind::Frame { .. }
                 | Kind::FrameDeleted { .. }
                 | Kind::FrameProject { .. }
+                | Kind::LatePrompt { .. }
         )
     };
     let times: Vec<f64> = ev.iter().filter(|e| !about_the_device(&e.kind)).map(|e| e.ts).collect();

@@ -1,6 +1,6 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, credit_v18, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, Credit, CreditClass, Rule,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, credit_v18, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, with_late, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, SentFrom, GENESIS};
@@ -2481,4 +2481,41 @@ fn a_session_started_in_home_earns_under_the_folder_the_agent_moved_to() {
     assert_eq!(both(&under_home, None), (60.0, 180.0));
     assert_eq!(both(&under_app, Some("o/app")), (60.0, 180.0), "the same typing and reading, now with a project");
     assert_eq!(both(&under_app, None), (0.0, 0.0));
+}
+
+#[test]
+fn late_prompts_add_what_they_would_have_added_when_recorded() {
+    let from_phone = |ts: f64| {
+        let mut p = prompt(ts, 40, false);
+        if let Kind::Prompt { sent_from, .. } = &mut p.kind {
+            *sent_from = Some(SentFrom::Phone);
+        }
+        p
+    };
+    let late = |at: f64, reply_at: f64| {
+        let kind = Kind::LatePrompt { at, session: "s".into(), words: 40, pasted: false, sent: None, sent_from: SentFrom::Phone, reply_at: Some(reply_at), reply_words: Some(400) };
+        ev(1e6, Some("o/r"), kind)
+    };
+    let live = [reply(1000.0, 400), from_phone(2000.0), agent_start(2001.0), reply(3000.0, 400), from_phone(4000.0)];
+    let expected = credit_v18(&live, &[]);
+    assert!(total_credit_secs(&expected) > 60.0);
+
+    // The first was recorded without where it came from, of the second nothing was recorded.
+    let old = vec![reply(1000.0, 400), prompt(2000.0, 40, false), agent_start(2001.0)];
+    let held = [late(2000.4, 1000.0), late(4000.0, 3000.0)];
+    let mut waiting = old.clone();
+    waiting.extend(held.clone());
+    assert_eq!(credit_v18(&waiting, &[]), credit_v18(&old, &[]), "nothing until it is approved");
+    assert_eq!(agent_runtime(&waiting), agent_runtime(&old));
+
+    let mut one = old.clone();
+    with_late(&mut one, &held[..1]);
+    let mut all = old.clone();
+    with_late(&mut all, &held);
+    assert!(total_credit_secs(&credit_v18(&old, &[])) < total_credit_secs(&credit_v18(&one, &[])));
+    assert_eq!(credit_v18(&all, &[]), expected);
+
+    let mut twice = old.clone();
+    with_late(&mut twice, &[held.clone(), held].concat());
+    assert_eq!(credit_v18(&twice, &[]), expected, "sent twice, counted once");
 }
