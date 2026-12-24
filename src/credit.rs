@@ -8,9 +8,9 @@ use kairos_core::event::{Event, Kind};
 
 use crate::person::Person;
 
-type Span = (f64, f64);
+pub type Span = (f64, f64);
 
-fn union(mut list: Vec<Span>) -> Vec<Span> {
+pub fn union(mut list: Vec<Span>) -> Vec<Span> {
     list.retain(|s| s.1 > s.0);
     list.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<Span> = Vec::new();
@@ -23,11 +23,11 @@ fn union(mut list: Vec<Span>) -> Vec<Span> {
     out
 }
 
-fn meet(a: &[Span], b: &[Span]) -> Vec<Span> {
+pub fn meet(a: &[Span], b: &[Span]) -> Vec<Span> {
     union(a.iter().flat_map(|x| b.iter().map(move |y| (x.0.max(y.0), x.1.min(y.1)))).collect())
 }
 
-fn secs(list: &[Span]) -> f64 {
+pub fn secs(list: &[Span]) -> f64 {
     list.iter().map(|s| s.1 - s.0).sum::<f64>() + 0.0
 }
 

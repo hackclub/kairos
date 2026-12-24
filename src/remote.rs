@@ -211,7 +211,7 @@ pub fn check(kd: &Path, mine: &[Value], scenario: &Scenario, sent: &[Sent], away
     let prompts: Vec<&Value> = mine.iter().filter(|e| e["kind"] == "prompt").collect();
     let events = credit::read(kd, &mut problems)?;
     let credits = Rule::CURRENT.apply(&events);
-    let mut phone_ends = Vec::new();
+    let mut due: Vec<(usize, (f64, f64))> = Vec::new();
     for (&i, p) in people.iter().zip(&prompts) {
         let (turn, n) = (&scenario.turns[i], i + 1);
         let ts = p["ts"].as_f64().unwrap_or(0.0);
@@ -229,27 +229,32 @@ pub fn check(kd: &Path, mine: &[Value], scenario: &Scenario, sent: &[Sent], away
         if !phone {
             continue;
         }
-        phone_ends.push(ts);
         let session = &p["session"];
         let reply = mine.iter().rfind(|e| e["kind"] == "reply_done" && e["session"] == *session && e["ts"].as_f64().is_some_and(|t| t < ts));
         let words = turn.prompt.split_whitespace().count() as f64;
         let read = reply.and_then(|r| r["reply_words"].as_f64()).unwrap_or(0.0);
         let whole = 60.0 * words / TYPE_WPM + READ_SHARE * 60.0 * read / READ_WPM;
-        let want = reply.and_then(|r| r["ts"].as_f64()).map_or(whole, |r| whole.min(ts - r));
-        let got: f64 = credits.iter().filter(|c| c.class.as_str() == "remote" && (c.end - ts).abs() < 1.0).map(|c| c.end - c.start).sum();
-        notes.push(format!("turn {n}, from the phone: {got:.1} s of remote credit, {want:.1} s expected"));
-        if (got - want).abs() > 1.0 {
+        let start = reply.and_then(|r| r["ts"].as_f64()).map_or(ts - whole, |r| r.max(ts - whole));
+        due.push((n, (start, ts)));
+    }
+    // Two prompts sent soon after each other can want the same seconds, which count once.
+    let remote = credit::union(credits.iter().filter(|c| c.class.as_str() == "remote").map(|c| (c.start, c.end)).collect());
+    let all_due = credit::union(due.iter().map(|d| d.1).collect());
+    for &(n, span) in &due {
+        let (got, want) = (credit::secs(&credit::meet(&remote, &[span])), span.1 - span.0);
+        notes.push(format!("turn {n}, from the phone: {got:.1} s of remote credit, its words and the reply before it make {want:.1} s"));
+        if got < want - 1.0 {
             problems.push(format!("turn {n}: {got:.1} s of remote credit, its words and the reply before it make {want:.1} s"));
         }
     }
+    let over = credit::secs(&remote) - credit::secs(&credit::meet(&remote, &all_due));
+    if over > 1.0 {
+        problems.push(format!("{over:.1} s of remote credit is more than the phone's prompts make"));
+    }
     let first = sent.first().map_or(0.0, |s| s.0);
     for c in &credits {
-        let remote = c.class.as_str() == "remote";
-        if remote && !phone_ends.iter().any(|t| (c.end - t).abs() < 1.0) {
-            problems.push(format!("{:.1} s of remote credit at +{:.0} s, where no phone prompt was sent", c.end - c.start, c.end - first));
-        }
         let over = c.end.min(away.1) - c.start.max(away.0);
-        if !remote && window && over > 0.5 {
+        if c.class.as_str() != "remote" && window && over > 0.5 {
             problems.push(format!("{over:.1} s of {} credit at +{:.0} s, while nobody was at the computer", c.class.as_str(), c.start - first));
         }
     }

@@ -66,4 +66,3 @@ t3code latest account
 t3code-codex latest account
 opencode 1.x fork
 opencode 2.x fork
-claude-code latest remote-control
