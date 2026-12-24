@@ -461,14 +461,19 @@ fn antigravity(_home: &Path, _project: &Path, model_url: &str, _version: &str) -
     Ok(Launch { args, resume, env: vars(&env), after: Vec::new(), archive: false })
 }
 
-/// Google's manifest of the newest agy for this machine.
-fn antigravity_manifest() -> Result<Value> {
-    let os = match OS {
+/// Google's manifest of the newest agy for `os` and `arch`.
+pub fn antigravity_manifest_for(os: &str, arch: &str) -> Result<Value> {
+    let os = match os {
         "macos" => "darwin",
         other => other,
     };
-    let url = format!("{ANTIGRAVITY}/{os}_{}.json", if ARCH == "aarch64" { "arm64" } else { "amd64" });
+    let url = format!("{ANTIGRAVITY}/{os}_{}.json", if arch == "aarch64" { "arm64" } else { "amd64" });
     serde_json::from_str(&output(Command::new("curl").args(["-fsSL", "--retry", "3", &url]))?).context("agy's manifest")
+}
+
+/// Google's manifest of the newest agy for this machine.
+fn antigravity_manifest() -> Result<Value> {
+    antigravity_manifest_for(OS, ARCH)
 }
 
 pub fn find(id: &str) -> Result<&'static Harness> {

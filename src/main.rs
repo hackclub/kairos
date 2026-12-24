@@ -1065,9 +1065,25 @@ fn linux_codex(h: &Harness, args: &Args, root: &Path) -> Result<(PathBuf, String
     Ok((archive, version))
 }
 
+fn linux_antigravity(args: &Args, root: &Path) -> Result<(PathBuf, String)> {
+    let manifest = harness::antigravity_manifest_for("linux", "amd64")?;
+    let version = manifest["version"].as_str().filter(|v| !v.is_empty()).context("agy's manifest has no version")?.to_string();
+    if args.version != "latest" && args.version != version {
+        bail!("Google only hands out the newest agy, {version}, not {}", args.version);
+    }
+    let url = manifest["url"].as_str().context("agy's manifest has no url")?;
+    let dir = tools_dir(root)?.join(format!("antigravity-linux-{version}"));
+    fs::create_dir_all(&dir)?;
+    let archive = dir.join("agy.tar.gz");
+    if !archive.exists() {
+        harness::output(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&archive).arg(url)).with_context(|| url.to_string())?;
+    }
+    Ok((archive, version))
+}
+
 fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, String)> {
     let distro = wsl_distro()?;
-    let (archive, version) = linux_codex(h, args, root)?;
+    let (archive, version) = if h.id == "antigravity" { linux_antigravity(args, root)? } else { linux_codex(h, args, root)? };
     let linux_home = if args.scenario == "wsl-ssh" { over::WSL_HOME.into() } else { wsl_sh(&distro, "printf '%s' \"$HOME\"", &[])? };
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let run = root.join(format!("{}-{version}-{stamp}-wsl", h.id));
@@ -1078,16 +1094,37 @@ fn wsl_setup(h: &Harness, args: &Args, root: &Path) -> Result<(Wsl, Place, Strin
     let win_project = PathBuf::from(format!(r"\\wsl$\{distro}{}", linux_project.replace('/', r"\")));
     let archive_win = archive.to_string_lossy().replace('\\', "/");
     let archive_linux = wsl_run(&distro, &["wslpath", "-u", &archive_win])?;
-    let linux_bin_dir = format!("{linux_home}/.kairos-lab/codex-{version}");
-    let linux_bin = format!("{linux_bin_dir}/bin/codex");
-    let install = r#"set -eu
+    let (linux_bin_dir, linux_bin, install, init) = if h.id == "antigravity" {
+        let dir = format!("{linux_home}/.kairos-lab/antigravity-{version}");
+        let bin = format!("{dir}/agy");
+        let install = r#"set -eu
+mkdir -p "$1"
+rm -rf "$1"/*
+tar -xzf "$2" -C "$1" antigravity
+mv "$1/antigravity" "$1/agy"
+chmod +x "$1/agy"
+"$1/agy" --version || true"#;
+        let init = r#"set -eu
+rm -rf "$2/.gemini/antigravity-cli"
+mkdir -p "$2/.gemini/antigravity-cli" "$1"
+cd "$1"
+git init -q -b main
+git config user.name lab
+git config user.email lab@example.invalid
+printf '# demo\n' > README.md
+git add -A
+git commit -q -m init"#;
+        (dir, bin, install, init)
+    } else {
+        let dir = format!("{linux_home}/.kairos-lab/codex-{version}");
+        let bin = format!("{dir}/bin/codex");
+        let install = r#"set -eu
 mkdir -p "$1"
 rm -rf "$1"/*
 tar -xzf "$2" -C "$1"
 chmod +x "$1/bin/"*
 "$1/bin/codex" --version"#;
-    let reported = wsl_sh(&distro, install, &[&linux_bin_dir, &archive_linux])?;
-    let init = r#"set -eu
+        let init = r#"set -eu
 rm -rf "$2/.codex"
 mkdir -p "$2/.codex" "$1"
 cd "$1"
@@ -1097,6 +1134,9 @@ git config user.email lab@example.invalid
 printf '# demo\n' > README.md
 git add -A
 git commit -q -m init"#;
+        (dir, bin, install, init)
+    };
+    let reported = wsl_sh(&distro, install, &[&linux_bin_dir, &archive_linux])?;
     wsl_sh(&distro, init, &[&linux_project, &linux_home])?;
     let wslpath = wsl_run(&distro, &["wslpath", "-w", &linux_home]).unwrap_or_default();
     eprintln!(
@@ -1104,7 +1144,7 @@ git commit -q -m init"#;
         win_home.display(),
         win_home.is_dir(),
     );
-    eprintln!("lab: wsl codex={linux_bin} version={reported}");
+    eprintln!("lab: wsl {}={linux_bin} version={reported}", h.bin);
     let w = Wsl { distro, linux_home, linux_project, linux_bin };
     let p = Place { run, home: win_home, project: win_project, kd };
     Ok((w, p, version))
@@ -1247,8 +1287,8 @@ fn run() -> Result<bool> {
             println!("SKIP {} {} {}: WSL only runs on Windows", h.id, args.version, args.scenario);
             return Ok(true);
         }
-        if h.id != "codex" {
-            bail!("the wsl scenario only supports codex, not {}", h.id);
+        if h.id != "codex" && h.id != "antigravity" {
+            bail!("the wsl scenario only supports codex and antigravity, not {}", h.id);
         }
     }
     // Runs the agent in a pane of tmux or screen, whose server runs it away from the window.
@@ -1553,7 +1593,7 @@ fn run() -> Result<bool> {
         }
         for e in &mine {
             let dt = e["ts"].as_f64().unwrap_or(0.0) - t0;
-            println!("  codex +{dt:.1}s kind={} project={}", e["kind"], e["project"]);
+            println!("  {} +{dt:.1}s kind={} project={}", h.id, e["kind"], e["project"]);
         }
         for (a, b) in &done.closed {
             println!("  closed +{:.1}s..+{:.1}s", a - t0, b - t0);

@@ -1,1 +1,2 @@
 codex latest wsl
+antigravity latest wsl
