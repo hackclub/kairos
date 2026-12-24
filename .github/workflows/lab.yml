@@ -28,6 +28,6 @@ jobs:
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
-      - name: prove fix/wsl-awake against 0.1.64
+      - name: isolate what kept Ubuntu awake after logs-wsl stopped polling
         shell: pwsh
-        run: ./prove-awake.ps1
+        run: ./probe-watch.ps1
