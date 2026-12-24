@@ -21,7 +21,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_m
 
 use super::backend::{absent, running, Running};
 use super::owner;
-use super::session::SessionEnv;
+use super::session::{self, SessionEnv};
 use crate::platform::Foreground;
 
 pub const COSMIC: &str = "cosmic";
@@ -229,6 +229,10 @@ fn start(env: &SessionEnv, fg: Sender<Option<Foreground>>, name: &'static str, b
     // One round for the windows, one for what each of them says about itself.
     for _ in 0..2 {
         queue.roundtrip(&mut state)?;
+    }
+    // At login the desktop's own socket can come a moment after its Wayland one. By the time it answers, it's there.
+    if session::discover().is_some_and(|e| has_its_own(&e)) {
+        return Err(absent("a desktop with its own backend"));
     }
     let windows = owner::spawn(env.clone(), socket, state.windows.clone(), fg);
     let (handle, life) = running(name);

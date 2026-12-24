@@ -196,6 +196,15 @@ fn sway_focus_follows_focused_windows() {
     assert!(run.is_alive());
 }
 
+#[test]
+#[ignore = "needs Sway, see tests/linux-desktops"]
+fn sway_found_before_its_own_socket_keeps_its_own_backend() {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap();
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap();
+    let early = SessionEnv::from_pairs(&[("XDG_RUNTIME_DIR", &dir), ("WAYLAND_DISPLAY", &display)]);
+    assert!(toplevels::start_wlr(&early, mpsc::channel().0).is_err());
+}
+
 /// Whichever of the two this desktop has.
 fn toplevel_backend(tx: mpsc::Sender<Option<Foreground>>) -> Running {
     let env = session_env();
