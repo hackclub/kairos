@@ -45,6 +45,7 @@ use crate::{now, Msg};
 
 const POLL: Duration = Duration::from_secs(1);
 const IDLE_MS: u32 = 60_000;
+const WSL_SETTLED_MS: f64 = 5000.0;
 const PSEUDO_CONSOLE: &str = "PseudoConsoleWindow";
 // ConEmu's window, and the view of each tab inside it.
 const CONEMU_WINDOW: &str = "VirtualConsoleClass";
@@ -637,7 +638,12 @@ pub fn wsl_processes() -> Vec<crate::wsl::Process> {
         if std::iter::successors(snap.tree.parent(pid), |&p| snap.tree.parent(p)).take(8).any(|p| p == me) {
             continue;
         }
-        out.push(crate::wsl::Process { host, args: command_line(pid) });
+        let args = command_line(pid);
+        // One just starting or exiting can't be read either, and says nothing about what it holds.
+        if args.is_empty() && process_created_ms(pid).is_none_or(|at| now() * 1000.0 - (at as f64) < WSL_SETTLED_MS) {
+            continue;
+        }
+        out.push(crate::wsl::Process { host, args });
     }
     out
 }
