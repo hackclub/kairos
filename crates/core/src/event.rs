@@ -96,6 +96,7 @@ pub enum App {
     OpencodeDesktop,
     AntigravityApp,
     T3Code,
+    AmpApp,
     #[serde(other)]
     Unknown,
 }

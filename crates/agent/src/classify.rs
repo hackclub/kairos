@@ -232,13 +232,20 @@ pub fn agent_app(name: &str, wclass: &str) -> Option<App> {
         Some(App::AntigravityApp)
     } else if is_one_of(T3_CODE, name) || is_one_of(T3_CODE, &wclass) {
         Some(App::T3Code)
+    } else if is_amp_app(name, &wclass) {
+        Some(App::AmpApp)
     } else {
         None
     }
 }
 
+// Amp.exe on Windows. The CLI is `amp` too, and never has a window of its own.
+fn is_amp_app(name: &str, wclass: &str) -> bool {
+    name == "amp" || [name, wclass].iter().any(|n| is_one_of(&["amp-desktop", "com.ampcode.amp"], n))
+}
+
 fn is_agent_app(name: &str, wclass: &str) -> bool {
-    !is_editor_app(name, wclass) && (is_one_of(AGENT_APPS, name) || is_one_of(AGENT_APPS, wclass) || wclass == "claude")
+    !is_editor_app(name, wclass) && (is_one_of(AGENT_APPS, name) || is_one_of(AGENT_APPS, wclass) || wclass == "claude" || is_amp_app(name, wclass))
 }
 
 pub fn is_agent_title(title: &str) -> bool {
@@ -914,6 +921,10 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
             if !g.ex.roots.is_empty() {
                 let _ = titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g));
             }
+            return (Class::AgentApp, None);
+        }
+        if is_amp_app(name, &wclass) {
+            // Its window has every thread, and the runner it starts works in all their folders.
             return (Class::AgentApp, None);
         }
         return (Class::AgentApp, titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g)));
@@ -1767,10 +1778,22 @@ mod tests {
             ("antigravity-ide", "", None),
             ("antigravity-cli", "", None),
             ("electron", "com.google.antigravity-ide", None),
+            ("amp", "", Some(App::AmpApp)),
+            ("amp", "com.ampcode.amp.macos", Some(App::AmpApp)),
+            ("amp-desktop", "amp-desktop", Some(App::AmpApp)),
+            ("ampere", "", None),
         ];
         for (name, wclass, app) in cases {
             assert_eq!(agent_app(name, wclass), app, "{name} {wclass}");
         }
+    }
+
+    #[test]
+    fn an_amp_window_takes_no_project_from_the_runner_it_starts() {
+        let dir = repo("amp-app");
+        let f = Fake::new(&[(1, 0, "amp"), (2, 1, "amp-executor"), (3, 2, "node")]).cwd(3, &dir);
+        let Classified { class, project, .. } = classify_with(&f, 1, "Amp", "Fix the login");
+        assert_eq!((class, project), (Class::AgentApp, None));
     }
 
     #[test]
