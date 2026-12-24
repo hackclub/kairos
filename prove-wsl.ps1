@@ -279,7 +279,8 @@ class SlowWsl {
 "@
     Set-Content -Path $csPath -Value $csCode
     $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    & $csc /nologo /out:(Join-Path $hangDir 'wsl.exe') $csPath
+    $outExe = Join-Path $hangDir 'wsl.exe'
+    & $csc /nologo "/out:$outExe" $csPath
     if ($LASTEXITCODE -ne 0) { throw "csc failed to compile slow wsl.exe" }
 
     # Pre-launch Notepad so switching to it is an instant SetForegroundWindow call.
