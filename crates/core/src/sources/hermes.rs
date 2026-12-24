@@ -398,6 +398,11 @@ fn rows(c: &Connection, after: i64) -> rusqlite::Result<Vec<Row>> {
     rows.collect()
 }
 
+// Ids start over in a store that was deleted and made again. In the same one they never go back, whatever is deleted.
+fn remade(c: &Connection, after: i64) -> bool {
+    c.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'messages'", [], |r| r.get::<_, i64>(0)).is_ok_and(|seq| seq < after)
+}
+
 fn open(db: &Path) -> Option<Connection> {
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     c.busy_timeout(Duration::from_secs(5)).ok()?;
@@ -436,7 +441,16 @@ impl Hermes {
             return;
         }
         let after = match self.cursors.get(db) {
-            Some(&after) => after,
+            Some(&after) => match self.since.filter(|_| remade(&c, after)) {
+                Some(since) => {
+                    // Only what was written since the last look, in case an older copy was put back.
+                    let old = c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE timestamp < ?1", [since - 5.0], |r| r.get(0));
+                    let Ok(old) = old else { return };
+                    self.cursors.insert(db.to_path_buf(), old);
+                    old
+                }
+                None => after,
+            },
             None => {
                 let fresh = self.since.is_some_and(|s| std::fs::metadata(db).map_or(0.0, |m| snapshot::mtime(&m)) >= s - 5.0);
                 let last = c.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0)).unwrap_or(0);
@@ -754,6 +768,36 @@ mod tests {
         old.c.execute_batch("ALTER TABLE messages DROP COLUMN message_uid").unwrap();
         let mut src = Hermes::new(vec![old.dir.clone()]);
         assert!(src.poll().is_empty() && src.state()["stores"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_store_made_again_is_read_from_its_start_and_a_deleted_chat_changes_nothing() {
+        let mut db = Db::new("remade");
+        let s = "20261124_153012_a1b2c3";
+        let mut src = started(&mut db, "cli");
+        let now = snapshot::now();
+        let at = |secs: f64| (now + secs).to_string();
+        for _ in 0..5 {
+            db.row(s, "user", Some("one more thing"), &[("ts", &at(1.0))]);
+        }
+        src.poll();
+        db.c.execute("DELETE FROM messages WHERE id > 2", []).unwrap();
+        assert!(src.poll().is_empty(), "nothing is read twice");
+
+        db.c = Connection::open_in_memory().unwrap();
+        std::fs::remove_file(db.dir.join("state.db")).unwrap();
+        db.c = Connection::open(db.dir.join("state.db")).unwrap();
+        db.c.execute_batch(SCHEMA).unwrap();
+        db.session(s, "cli", Some("/home/u/proj"), "{}", None);
+        db.row(s, "user", Some("an old prompt put back"), &[("ts", "1795534000.0")]);
+        db.row(s, "user", Some("hello from the new store"), &[("ts", &at(2.0))]);
+        let out = src.poll();
+        let prompts: Vec<&Found> = out.iter().filter(|f| f.kind.name() == "prompt").collect();
+        assert_eq!(prompts.len(), 1);
+        assert!(matches!(prompts[0].kind, Kind::Prompt { words: 5, .. }));
+        assert!(src.poll().is_empty());
+        db.row(s, "user", Some("and again"), &[("ts", &at(3.0))]);
+        assert_eq!(names(&src.poll()).last(), Some(&"prompt"));
     }
 
     // Real rows: Hermes 0.23.4 driven against a fake model in its classic CLI, its TUI and `hermes chat -q`. Interactive
