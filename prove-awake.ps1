@@ -1,5 +1,10 @@
 $ErrorActionPreference = 'Stop'
 
+function Invoke-WslBash([string]$User, [string]$Script) {
+    $lf = $Script -replace "`r", ""
+    & wsl.exe -d Ubuntu-24.04 -u $User -- bash -lc $lf
+}
+
 function Get-RunningDistros {
     $out = & wsl.exe --list --running --quiet 2>$null
     if (-not $out) { return @() }
@@ -47,7 +52,7 @@ function Read-Prompts([string]$Dir) {
 }
 
 Write-Host "=== SETUP ==="
-& wsl.exe -d Ubuntu-24.04 -u root -- bash -lc @'
+Invoke-WslBash "root" @'
 id -u tester >/dev/null 2>&1 || useradd -m -s /bin/bash tester
 su - tester -c '
 rm -rf ~/.codex/sessions ~/proj ~/bg_real.log
@@ -66,7 +71,7 @@ git commit -q -m init || true
 Start-Sleep -Seconds 2
 
 Write-Host "`n=== CHECK 1: Real sleeping background process after wsl.exe exits ==="
-& wsl.exe -d Ubuntu-24.04 -u tester -- bash -lc @'
+Invoke-WslBash "tester" @'
 rm -f ~/bg_real.log
 nohup sh -c 'for i in $(seq 1 25); do echo "$i $(date +%s)" >> ~/bg_real.log; sleep 2; done' </dev/null >/dev/null 2>&1 &
 sleep 1
@@ -76,8 +81,8 @@ for ($s = 0; $s -le 30; $s += 5) {
     if ($s -gt 0) { Start-Sleep -Seconds 5 }
     Show-WslHosts "bg-t=${s}s"
 }
-$bgOut = & wsl.exe -d Ubuntu-24.04 -u tester -- bash -lc 'wc -l ~/bg_real.log 2>/dev/null; cat ~/bg_real.log 2>/dev/null'
-Write-Host "bg_real.log after waking distro:`n$bgOut"
+$bgOut = Invoke-WslBash "tester" 'wc -l ~/bg_real.log 2>/dev/null; cat ~/bg_real.log 2>/dev/null'
+Write-Host "bg_real.log after waking distro:`n$($bgOut -join "`n")"
 & wsl.exe --terminate Ubuntu-24.04
 Start-Sleep -Seconds 2
 
@@ -91,16 +96,18 @@ Write-Host "`n=== CHECK 3: Served 0.1.64 keeps Ubuntu-24.04 awake after terminal
 $dir64 = Join-Path $env:RUNNER_TEMP "kd-064"
 New-Item -ItemType Directory -Force $dir64 | Out-Null
 $env:KAIROS_DIR = $dir64
+# Open WSL session first so 0.1.64's initial refresh sees Ubuntu-24.04 running (instead of waiting 60s CHECK_EVERY).
+$p64Session = Start-Process -FilePath "wsl.exe" -ArgumentList @("-d", "Ubuntu-24.04", "-u", "tester", "--", "bash", "-lc", "sleep 8") -PassThru -WindowStyle Hidden
+Start-Sleep -Seconds 2
 $kd64 = Start-Process -FilePath (Resolve-Path "dist64/windows-x86_64/kairosd.exe").Path -WorkingDirectory $env:RUNNER_TEMP -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 3
-
-& wsl.exe -d Ubuntu-24.04 -u tester -- bash -lc @'
+Invoke-WslBash "tester" @'
 ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 f=~/.codex/sessions/2026/12/24/rollout-2026-12-24T17-00-00-sess064.jsonl
 printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"sess-064","cwd":"/home/tester/proj","source":"cli","thread_source":"user","cli_version":"0.167.0"}}\n' "$ts" > "$f"
 printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"0123456789"}}\n' "$ts" >> "$f"
-sleep 5
 '@
+$p64Session.WaitForExit()
 Write-Host "0.1.64 terminal closed; waiting up to 45s..."
 $t64 = Wait-DistroStop "Ubuntu-24.04" 45
 Write-Host "RESULT 0.1.64: stopped_in=${t64}s (-1 means stayed awake past 45s)"
@@ -112,7 +119,7 @@ if ($t64 -ne -1) { throw "Expected 0.1.64 to keep Ubuntu-24.04 awake past 45s, b
 
 & wsl.exe --terminate Ubuntu-24.04
 Start-Sleep -Seconds 2
-& wsl.exe -d Ubuntu-24.04 -u tester -- rm -rf /home/tester/.codex/sessions/2026/12/24/rollout-2026-12-24T17-00-00-sess064.jsonl
+& wsl.exe -d Ubuntu-24.04 -u tester -- rm -f /home/tester/.codex/sessions/2026/12/24/rollout-2026-12-24T17-00-00-sess064.jsonl
 & wsl.exe --terminate Ubuntu-24.04
 Start-Sleep -Seconds 2
 
@@ -131,7 +138,7 @@ if ($rWhileStopped -contains "Ubuntu-24.04") {
 }
 
 Write-Host "--- Phase 1: open WSL, write prompt 1, wait 6s, write last-second prompts right before closing ---"
-& wsl.exe -d Ubuntu-24.04 -u tester -- bash -lc @'
+Invoke-WslBash "tester" @'
 f=~/.codex/sessions/2026/12/24/rollout-2026-12-24T17-10-00-p1.jsonl
 ts1=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"sess-p1","cwd":"/home/tester/proj","source":"cli","thread_source":"user","cli_version":"0.167.0"}}\n' "$ts1" > "$f"
@@ -155,7 +162,7 @@ Write-Host "Prompts after Phase 1 ($($prompts1.Count)):"
 $prompts1 | Format-Table -AutoSize | Out-String | Write-Host
 
 Write-Host "--- Phase 2: restart WSL, write prompt immediately on start, then close ---"
-& wsl.exe -d Ubuntu-24.04 -u tester -- bash -lc @'
+Invoke-WslBash "tester" @'
 f=~/.codex/sessions/2026/12/24/rollout-2026-12-24T17-10-00-p1.jsonl
 ts3=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"44444444444444444444444444444444444444444444"}}\n' "$ts3" >> "$f"
