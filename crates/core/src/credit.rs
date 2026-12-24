@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -1344,6 +1344,257 @@ fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, para
     out
 }
 
+fn is_t3_typed(r: &Reply) -> bool {
+    matches!(r.here, Some(Here::App(App::T3Code) | Here::Unnamed))
+}
+
+#[derive(Default)]
+struct UnnamedBuckets {
+    t3_typed: BTreeSet<usize>,
+    proj_none: BTreeSet<usize>,
+    term_borrowed: BTreeSet<usize>,
+    all: BTreeSet<usize>,
+}
+
+impl UnnamedBuckets {
+    fn insert(&mut self, i: usize, r: &Reply, v7: bool) {
+        if is_t3_typed(r) {
+            self.t3_typed.insert(i);
+        } else if r.project.is_none() {
+            if v7 {
+                self.proj_none.insert(i);
+            }
+        } else if v7 && r.here == Some(Here::Terminal) {
+            self.term_borrowed.insert(i);
+        }
+        if !v7 {
+            self.all.insert(i);
+        }
+    }
+
+    fn remove(&mut self, i: usize, r: &Reply, v7: bool) {
+        if is_t3_typed(r) {
+            self.t3_typed.remove(&i);
+        } else if r.project.is_none() {
+            if v7 {
+                self.proj_none.remove(&i);
+            }
+        } else if v7 && r.here == Some(Here::Terminal) {
+            self.term_borrowed.remove(&i);
+        }
+        if !v7 {
+            self.all.remove(&i);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.t3_typed.is_empty() && self.proj_none.is_empty() && self.term_borrowed.is_empty() && self.all.is_empty()
+    }
+
+    fn best(&self, span_class: Class, v7: bool) -> Option<(u8, usize)> {
+        if let Some(&i) = self.t3_typed.first() {
+            return Some((0, i));
+        }
+        if !v7 {
+            return self.all.first().map(|&i| (1, i));
+        }
+        if let Some(&i) = self.proj_none.first() {
+            return Some((1, i));
+        }
+        if span_class == Class::AgentTerminal {
+            return self.term_borrowed.first().map(|&i| (2, i));
+        }
+        None
+    }
+}
+
+struct LiveReplies<'a> {
+    v7: bool,
+    has_unnamed: bool,
+    by_until: BTreeSet<(crate::OrdF64, usize)>,
+    all: BTreeSet<usize>,
+    proj_none: BTreeSet<usize>,
+    by_project: HashMap<&'a str, BTreeSet<usize>>,
+    by_app: HashMap<App, BTreeSet<usize>>,
+    by_app_project: HashMap<(App, &'a str), BTreeSet<usize>>,
+    term_borrowed: BTreeSet<usize>,
+    unnamed: UnnamedBuckets,
+    by_session: HashMap<&'a str, UnnamedBuckets>,
+    by_label: HashMap<&'a str, UnnamedBuckets>,
+}
+
+impl<'a> LiveReplies<'a> {
+    fn new(v7: bool, has_unnamed: bool) -> Self {
+        Self {
+            v7,
+            has_unnamed,
+            by_until: BTreeSet::new(),
+            all: BTreeSet::new(),
+            proj_none: BTreeSet::new(),
+            by_project: HashMap::new(),
+            by_app: HashMap::new(),
+            by_app_project: HashMap::new(),
+            term_borrowed: BTreeSet::new(),
+            unnamed: UnnamedBuckets::default(),
+            by_session: HashMap::new(),
+            by_label: HashMap::new(),
+        }
+    }
+
+    fn remove_from<K: Eq + std::hash::Hash>(map: &mut HashMap<K, BTreeSet<usize>>, key: &K, i: usize) {
+        if let Some(set) = map.get_mut(key) {
+            set.remove(&i);
+            if set.is_empty() {
+                map.remove(key);
+            }
+        }
+    }
+
+    fn min_first(a: Option<&BTreeSet<usize>>, b: Option<&BTreeSet<usize>>) -> Option<usize> {
+        match (a.and_then(|s| s.first().copied()), b.and_then(|s| s.first().copied())) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
+    }
+
+    fn insert(&mut self, i: usize, r: &Reply<'a>) {
+        self.by_until.insert((crate::OrdF64(r.until), i));
+        if !self.v7 {
+            self.all.insert(i);
+        }
+        match r.project {
+            None => {
+                self.proj_none.insert(i);
+            }
+            Some(p) => {
+                self.by_project.entry(p).or_default().insert(i);
+            }
+        }
+        match r.here {
+            Some(Here::App(app)) => {
+                self.by_app.entry(app).or_default().insert(i);
+                if let Some(p) = r.project {
+                    self.by_app_project.entry((app, p)).or_default().insert(i);
+                }
+            }
+            Some(Here::Terminal) if r.project.is_some() => {
+                self.term_borrowed.insert(i);
+            }
+            _ => {}
+        }
+        if self.has_unnamed {
+            self.unnamed.insert(i, r, self.v7);
+            self.by_session.entry(r.session).or_default().insert(i, r, self.v7);
+            if let Some(l) = r.label {
+                self.by_label.entry(l).or_default().insert(i, r, self.v7);
+            }
+        }
+    }
+
+    fn remove(&mut self, i: usize, r: &Reply<'a>) {
+        self.by_until.remove(&(crate::OrdF64(r.until), i));
+        if !self.v7 {
+            self.all.remove(&i);
+        }
+        match r.project {
+            None => {
+                self.proj_none.remove(&i);
+            }
+            Some(p) => Self::remove_from(&mut self.by_project, &p, i),
+        }
+        match r.here {
+            Some(Here::App(app)) => {
+                Self::remove_from(&mut self.by_app, &app, i);
+                if let Some(p) = r.project {
+                    Self::remove_from(&mut self.by_app_project, &(app, p), i);
+                }
+            }
+            Some(Here::Terminal) if r.project.is_some() => {
+                self.term_borrowed.remove(&i);
+            }
+            _ => {}
+        }
+        if self.has_unnamed {
+            self.unnamed.remove(i, r, self.v7);
+            if let Some(b) = self.by_session.get_mut(r.session) {
+                b.remove(i, r, self.v7);
+                if b.is_empty() {
+                    self.by_session.remove(r.session);
+                }
+            }
+            if let Some(l) = r.label {
+                if let Some(b) = self.by_label.get_mut(l) {
+                    b.remove(i, r, self.v7);
+                    if b.is_empty() {
+                        self.by_label.remove(l);
+                    }
+                }
+            }
+        }
+    }
+
+    fn min_until(&self) -> Option<f64> {
+        self.by_until.first().map(|&(crate::OrdF64(u), _)| u)
+    }
+
+    fn pop_expired(&mut self, x: f64, replies: &[Reply<'a>]) {
+        while let Some(&(crate::OrdF64(until), i)) = self.by_until.first() {
+            if until > x {
+                break;
+            }
+            self.remove(i, &replies[i]);
+        }
+    }
+
+    fn best(&self, span: &Span, last: Option<(&str, Option<&str>)>) -> Option<usize> {
+        if unnamed(span) {
+            if let Some((s, p)) = last {
+                let by_s = self.by_session.get(s).and_then(|b| b.best(span.class, self.v7));
+                let by_p = p.and_then(|l| self.by_label.get(l)).and_then(|b| b.best(span.class, self.v7));
+                if let Some((_, i)) = [by_s, by_p].into_iter().flatten().min() {
+                    return Some(i);
+                }
+            }
+            return self.unnamed.best(span.class, self.v7).map(|(_, i)| i);
+        }
+        let app = span.app;
+        if let Some(sp) = span.project {
+            let agent = is_agent(span.class);
+            if let Some(app) = app {
+                if agent {
+                    if let Some(&i) = self.by_app_project.get(&(app, sp)).and_then(|s| s.first()) {
+                        return Some(i);
+                    }
+                }
+                if let Some(&i) = self.by_app.get(&app).and_then(|s| s.first()) {
+                    return Some(i);
+                }
+            }
+            if agent {
+                if let Some(&i) = self.by_project.get(sp).and_then(|s| s.first()) {
+                    return Some(i);
+                }
+            }
+            return Self::min_first(self.by_project.get(sp), Some(&self.proj_none));
+        }
+        if let Some(app) = app {
+            if let Some(&i) = self.by_app.get(&app).and_then(|s| s.first()) {
+                return Some(i);
+            }
+        }
+        if !self.v7 {
+            return self.all.first().copied();
+        }
+        if let Some(&i) = self.proj_none.first() {
+            return Some(i);
+        }
+        if span.class == Class::AgentTerminal {
+            return self.term_borrowed.first().copied();
+        }
+        None
+    }
+}
+
 // Each second goes to one reply. A reply's budget is spent only by seconds a work window showing its project was in
 // front, so time elsewhere pauses it. Where several want a second, the one whose project the agent window in front
 // shows comes first, then the oldest. In a T3 Code window that names no project (credit_v17) the thread the person last
@@ -1364,19 +1615,21 @@ fn reading_credits_v6<'a>(
     let sends = t3_sends(ev, labels, typed, params.lookback_secs);
     let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
     let mut next = 0;
-    let mut live: Vec<usize> = Vec::new();
+    let mut live = LiveReplies::new(v7, spans.iter().any(|s| is_work(s.class) && unnamed(s)));
     let mut out = Vec::new();
     for span in spans.iter().filter(|s| is_work(s.class)) {
         for (start, end) in within(presence, span.start, span.end) {
             let mut x = start;
             while x < end {
                 while next < replies.len() && replies[next].from <= x {
-                    live.push(next);
+                    if replies[next].until > x && left[next] > EPS {
+                        live.insert(next, &replies[next]);
+                    }
                     next += 1;
                 }
-                live.retain(|&i| replies[i].until > x && left[i] > EPS);
+                live.pop_expired(x, &replies);
                 let upcoming = replies.get(next).map_or(f64::MAX, |r| r.from);
-                let mut stop = live.iter().map(|&i| replies[i].until).fold(end.min(upcoming), f64::min);
+                let mut stop = live.min_until().map_or(end.min(upcoming), |u| end.min(upcoming).min(u));
                 let mut last = None;
                 if unnamed(span) {
                     let sent = sends.partition_point(|s| s.0 <= x);
@@ -1388,24 +1641,16 @@ fn reading_credits_v6<'a>(
                 }
                 let mut at = x;
                 while at < stop {
-                    let strong = |i: usize| is_agent(span.class) && span.project.is_some() && replies[i].project == span.project;
-                    let typed_here = |i: usize| matches!(replies[i].here, Some(Here::App(_) | Here::Unnamed)) && is_here(span, replies[i].here);
-                    // credit_v16: one that fits only because it was typed in an agent terminal that shows no project comes
-                    // after those whose project the window fits.
-                    let borrowed = |i: usize| replies[i].here == Some(Here::Terminal) && !project_fits(replies[i].project, span.project, v7);
-                    let behind = |i: usize| last.is_some_and(|(s, p)| replies[i].session != s && (p.is_none() || replies[i].label != p));
-                    let Some(i) = live
-                        .iter()
-                        .copied()
-                        .filter(|&i| left[i] > EPS && fits(span, replies[i].project, replies[i].here, v7))
-                        .min_by_key(|&i| (behind(i), !typed_here(i), !strong(i), borrowed(i), i))
-                    else {
+                    let Some(i) = live.best(span, last) else {
                         break;
                     };
                     let take = left[i].min(stop - at);
                     let credit = Credit { start: at, end: at + take, project: replies[i].project.map(str::to_string), class: CreditClass::Reading };
                     out.push((credit, replies[i].label));
                     left[i] -= take;
+                    if left[i] <= EPS {
+                        live.remove(i, &replies[i]);
+                    }
                     at += take;
                 }
                 x = stop;
@@ -1702,15 +1947,20 @@ fn borrow_projects(mut credits: Vec<Credit>, anchors: &[(f64, &str)]) -> Vec<Cre
 
 fn pause_windows(ev: &[&Event], v7: bool) -> Vec<Interval> {
     let mut out = Vec::new();
-    for (i, e) in ev.iter().enumerate() {
-        if let Kind::Pause { until } = e.kind {
-            let resumed = ev[i + 1..].iter().find(|r| matches!(r.kind, Kind::Resume {})).map_or(f64::MAX, |r| r.ts);
-            let end = if v7 { until.min(resumed).min(e.ts + PAUSE_MAX_SECS) } else { until.min(resumed) };
-            if end > e.ts {
-                out.push((e.ts, end));
+    let mut next_resume = f64::MAX;
+    for e in ev.iter().rev() {
+        match e.kind {
+            Kind::Pause { until } => {
+                let end = if v7 { until.min(next_resume).min(e.ts + PAUSE_MAX_SECS) } else { until.min(next_resume) };
+                if end > e.ts {
+                    out.push((e.ts, end));
+                }
             }
+            Kind::Resume {} => next_resume = e.ts,
+            _ => {}
         }
     }
+    out.reverse();
     union(out)
 }
 
@@ -2551,6 +2801,248 @@ mod parity {
                 let presents = vec![(EPOCH + 100.0 + frac - PRESENT_SECS, EPOCH + 100.0 + frac, Some(m))];
                 assert_eq!(ibits(&typing_base(&presents, &presence)), ibits(&typing_base_reference(&presents, &presence)), "mask {m:#x} frac {frac}");
             }
+        }
+    }
+
+    fn pause_windows_reference(ev: &[&Event], v7: bool) -> Vec<Interval> {
+        let mut out = Vec::new();
+        for (i, e) in ev.iter().enumerate() {
+            if let Kind::Pause { until } = e.kind {
+                let resumed = ev[i + 1..].iter().find(|r| matches!(r.kind, Kind::Resume {})).map_or(f64::MAX, |r| r.ts);
+                let end = if v7 { until.min(resumed).min(e.ts + PAUSE_MAX_SECS) } else { until.min(resumed) };
+                if end > e.ts {
+                    out.push((e.ts, end));
+                }
+            }
+        }
+        union(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reading_credits_v6_reference<'a>(
+        ev: &[&'a Event],
+        labels: &[Option<&'a str>],
+        spans: &[Span],
+        presence: &[Interval],
+        typed: &Typed,
+        params: &V6Params,
+        v7: bool,
+        v10: bool,
+        v14: bool,
+        v16: bool,
+    ) -> Labeled<'a> {
+        let replies = replies(ev, labels, typed, params, v7, v10, v14, v16);
+        let sends = t3_sends(ev, labels, typed, params.lookback_secs);
+        let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
+        let mut next = 0;
+        let mut live: Vec<usize> = Vec::new();
+        let mut out = Vec::new();
+        for span in spans.iter().filter(|s| is_work(s.class)) {
+            for (start, end) in within(presence, span.start, span.end) {
+                let mut x = start;
+                while x < end {
+                    while next < replies.len() && replies[next].from <= x {
+                        live.push(next);
+                        next += 1;
+                    }
+                    live.retain(|&i| replies[i].until > x && left[i] > EPS);
+                    let upcoming = replies.get(next).map_or(f64::MAX, |r| r.from);
+                    let mut stop = live.iter().map(|&i| replies[i].until).fold(end.min(upcoming), f64::min);
+                    let mut last = None;
+                    if unnamed(span) {
+                        let sent = sends.partition_point(|s| s.0 <= x);
+                        stop = sends.get(sent).map_or(stop, |s| stop.min(s.0));
+                        if let Some(&(at, session, project)) = sent.checked_sub(1).map(|i| &sends[i]).filter(|s| x < s.0 + HERE_CARRY_SECS) {
+                            last = Some((session, project));
+                            stop = stop.min(at + HERE_CARRY_SECS);
+                        }
+                    }
+                    let mut at = x;
+                    while at < stop {
+                        let strong = |i: usize| is_agent(span.class) && span.project.is_some() && replies[i].project == span.project;
+                        let typed_here = |i: usize| matches!(replies[i].here, Some(Here::App(_) | Here::Unnamed)) && is_here(span, replies[i].here);
+                        let borrowed = |i: usize| replies[i].here == Some(Here::Terminal) && !project_fits(replies[i].project, span.project, v7);
+                        let behind = |i: usize| last.is_some_and(|(s, p)| replies[i].session != s && (p.is_none() || replies[i].label != p));
+                        let Some(i) = live
+                            .iter()
+                            .copied()
+                            .filter(|&i| left[i] > EPS && fits(span, replies[i].project, replies[i].here, v7))
+                            .min_by_key(|&i| (behind(i), !typed_here(i), !strong(i), borrowed(i), i))
+                        else {
+                            break;
+                        };
+                        let take = left[i].min(stop - at);
+                        let credit = Credit { start: at, end: at + take, project: replies[i].project.map(str::to_string), class: CreditClass::Reading };
+                        out.push((credit, replies[i].label));
+                        left[i] -= take;
+                        at += take;
+                    }
+                    x = stop;
+                }
+            }
+        }
+        out
+    }
+
+    fn lbits(list: &[(Credit, Option<&str>)]) -> Vec<(u64, u64, Option<String>, CreditClass, Option<String>)> {
+        list.iter().map(|(c, l)| (c.start.to_bits(), c.end.to_bits(), c.project.clone(), c.class, l.map(str::to_string))).collect()
+    }
+
+    #[test]
+    fn pause_windows_matches_reference() {
+        for seed in 0..40_000u64 {
+            let mut rng = Rng::new(seed);
+            let base = bases()[seed as usize % 2];
+            let n = rng.below(50);
+            let p = pool(&mut rng, base, n.max(4));
+            let mut events: Vec<Event> = (0..n)
+                .map(|_| {
+                    let ts = rng.pick(&p);
+                    let kind = match rng.below(10) {
+                        0..=3 => {
+                            let until = match rng.below(9) {
+                                0 => ts - 10.0,
+                                1 => ts,
+                                2 => ts + 1e-7,
+                                3 => ts + PAUSE_MAX_SECS,
+                                4 => f64::MAX,
+                                5 => f64::INFINITY,
+                                6 => f64::NAN,
+                                7 => rng.pick(&p),
+                                _ => ts + rng.below(200_000) as f64,
+                            };
+                            Kind::Pause { until }
+                        }
+                        4..=6 => Kind::Resume {},
+                        _ => Kind::Idle {},
+                    };
+                    Event::new(ts, None, kind)
+                })
+                .collect();
+            if rng.chance(0.5) {
+                events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            }
+            let ev: Vec<&Event> = events.iter().collect();
+            for v7 in [false, true] {
+                assert_eq!(ibits(&pause_windows(&ev, v7)), ibits(&pause_windows_reference(&ev, v7)), "seed {seed} v7 {v7}");
+            }
+        }
+    }
+
+    #[test]
+    fn reading_credits_v6_matches_reference() {
+        const ALL_APPS: [Option<App>; 8] = [
+            None,
+            Some(App::ClaudeDesktop),
+            Some(App::CodexApp),
+            Some(App::OpencodeDesktop),
+            Some(App::AntigravityApp),
+            Some(App::T3Code),
+            Some(App::AmpApp),
+            Some(App::Unknown),
+        ];
+        const ALL_CLASSES: [Class; 11] = [
+            Class::AgentTerminal,
+            Class::Editor,
+            Class::Testing,
+            Class::BrowserUnknown,
+            Class::Other,
+            Class::Terminal,
+            Class::AgentApp,
+            Class::WebAgent,
+            Class::Docs,
+            Class::Making,
+            Class::Unknown,
+        ];
+        const SESSIONS: [&str; 6] = ["s0", "s1", "s2", "s3", "s4", "s5"];
+        const PROJS: [Option<&str>; 4] = [None, Some("a"), Some("b"), Some("c")];
+        let params = V6Params::default();
+        for seed in 0..40_000u64 {
+            let mut rng = Rng::new(seed);
+            let base = bases()[seed as usize % 2];
+            let pool_n = 6 + rng.below(30);
+            let p = pool(&mut rng, base, pool_n);
+            let n_events = rng.below(80);
+            let mut events: Vec<Event> = (0..n_events)
+                .map(|_| {
+                    let ts = rng.pick(&p);
+                    let project = rng.pick(&PROJS).map(str::to_string);
+                    let kind = match rng.below(10) {
+                        0..=3 => {
+                            let session = rng.pick(&SESSIONS).to_string();
+                            let reply_words = match rng.below(6) {
+                                0 => 0,
+                                1 => 1,
+                                2 => 50,
+                                3 => 500,
+                                _ => rng.below(5000),
+                            };
+                            Kind::ReplyDone { session, reply_words, tools: 0, files_changed: 0, model: None }
+                        }
+                        4..=6 => {
+                            let session = rng.pick(&SESSIONS).to_string();
+                            let via = rng.pick(&ALL_APPS);
+                            let sent = rng.chance(0.4).then(|| ts - rng.below(20) as f64);
+                            Kind::Prompt {
+                                words: rng.below(40),
+                                pasted: rng.chance(0.2),
+                                model: None,
+                                session,
+                                shape: None,
+                                version: None,
+                                via,
+                                permissions: None,
+                                text_hash: None,
+                                sent,
+                                sent_from: None,
+                            }
+                        }
+                        7..=8 => {
+                            let class = rng.pick(&ALL_CLASSES);
+                            let app = rng.pick(&ALL_APPS);
+                            Kind::Focus { class, app, testing: None }
+                        }
+                        _ => Kind::Present { input: None, keys: None, injected: None },
+                    };
+                    Event::new(ts, project, kind)
+                })
+                .collect();
+            if rng.chance(0.85) {
+                events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+            }
+            let ev: Vec<&Event> = events.iter().collect();
+            let labels: Vec<Option<&str>> = ev.iter().map(|e| {
+                if rng.chance(0.3) { rng.pick(&PROJS) } else { e.project.as_deref() }
+            }).collect();
+            let mut starts: Vec<f64> = (0..1 + rng.below(16)).map(|_| rng.pick(&p)).collect();
+            starts.sort_by(|a, b| a.total_cmp(b));
+            let focus: Vec<(f64, Class, Option<&str>)> = starts.iter().map(|&t| (t, rng.pick(&ALL_CLASSES), rng.pick(&PROJS))).collect();
+            let mut app_ts: Vec<f64> = (0..rng.below(6)).map(|_| rng.pick(&p)).collect();
+            app_ts.sort_by(|a, b| a.total_cmp(b));
+            let apps: Vec<(f64, Option<App>)> = app_ts.iter().map(|&t| (t, rng.pick(&ALL_APPS))).collect();
+            let spans = focus_spans(&focus, &apps);
+            let (touch, zero) = (rng.chance(0.5), rng.chance(0.3));
+            let presence = list(&mut rng, &p, 0.6, touch, zero, true);
+            let typed: Typed = ev
+                .iter()
+                .filter_map(|e| {
+                    let Kind::Prompt { session, .. } = &e.kind else { return None };
+                    let here = match rng.below(10) {
+                        0..=3 => return None,
+                        4 => Here::Unnamed,
+                        5 => Here::Terminal,
+                        6 => Here::App(App::T3Code),
+                        7 => Here::App(App::ClaudeDesktop),
+                        8 => Here::App(App::CodexApp),
+                        _ => Here::App(App::Unknown),
+                    };
+                    Some(((session.as_str(), e.ts.to_bits()), here))
+                })
+                .collect();
+            let (v7, v10, v14, v16) = (rng.chance(0.6), rng.chance(0.5), rng.chance(0.5), rng.chance(0.5));
+            let new = reading_credits_v6(&ev, &labels, &spans, &presence, &typed, &params, v7, v10, v14, v16);
+            let old = reading_credits_v6_reference(&ev, &labels, &spans, &presence, &typed, &params, v7, v10, v14, v16);
+            assert_eq!(lbits(&new), lbits(&old), "seed {seed} flags ({v7},{v10},{v14},{v16})");
         }
     }
 }

@@ -130,7 +130,7 @@ pub fn total_secs(iv: &[Interval]) -> f64 {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct OrdF64(f64);
+pub(crate) struct OrdF64(pub(crate) f64);
 
 impl PartialEq for OrdF64 {
     fn eq(&self, other: &Self) -> bool {
