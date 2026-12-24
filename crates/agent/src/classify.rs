@@ -884,6 +884,8 @@ pub struct Classified {
     pub testing: Option<Testing>,
     pub terminal: Terminal,
     pub godot_project: Option<PathBuf>,
+    /// What it runs or shows is in a folder `kairos exclude` keeps out.
+    pub excluded: bool,
 }
 
 pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, terminal: Terminal, ex: &Exclusions) -> Classified {
@@ -891,12 +893,12 @@ pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, termi
     let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None) };
     let (class, project) = classify_parts(p, pid, &app, wclass, title, terminal == Terminal::Yes, &g);
     if g.hit.get() {
-        return Classified { class: Class::Other, project: None, app, testing: None, terminal, godot_project: None };
+        return Classified { class: Class::Other, project: None, app, testing: None, terminal, godot_project: None, excluded: true };
     }
     let testing = if class == Class::Testing { g.tested.get() } else { None };
     // By program name only: `godot_holds` finds Godot by name, so a Godot it can't find must not get the addon.
     let godot_project = (class == Class::Editor && is_godot(&app, "")).then(|| godot_editor_dir(p, pid, &g)).flatten();
-    Classified { class, project, app, testing, terminal, godot_project }
+    Classified { class, project, app, testing, terminal, godot_project, excluded: false }
 }
 
 fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, terminal: bool, g: &Guard) -> (Class, Option<Project>) {

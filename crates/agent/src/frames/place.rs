@@ -1,20 +1,23 @@
 //! Which project a making app's window is in, from the file its title names. Titles never leave this computer: only the
 //! project id goes into the log. A full path names its project. A bare file name names the one known project folder
-//! that holds a file of that name, and nothing when none or several do.
+//! that holds a file of that name, and nothing when none or several do. A file in a folder `kairos exclude` keeps out
+//! gives no frames.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{project_of, Project};
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 const ROOTS: usize = 32;
 const CACHE_FOR: Duration = Duration::from_secs(600);
 const MAX_ENTRIES: usize = 30_000;
 const MAX_DEPTH: usize = 8;
+const MAX_EXCLUDED: usize = 200_000;
 const SKIP: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".next", "Library", "Temp", "obj"];
 const CUTS: &[&str] = &[" - ", " — ", " – ", " | ", "[", "]", "(", ")", "*", "•", "\"", "<", ">"];
 
@@ -23,11 +26,20 @@ pub enum Place {
     Project(Project),
     /// The file is in a folder `kairos exclude` keeps out.
     Excluded,
+    /// Its name is still being looked for.
+    Looking,
     Unknown,
 }
 
+#[derive(Default)]
+struct Searches {
+    ex: Exclusions,
+    found: HashMap<Vec<String>, (Instant, Place)>,
+    running: bool,
+}
+
 static KNOWN: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
-static NAMES: Mutex<Option<HashMap<String, (Instant, Place)>>> = Mutex::new(None);
+static SEARCHES: Mutex<Option<Searches>> = Mutex::new(None);
 
 /// A project folder the person worked in, newest first.
 pub fn note_root(root: &Path, id: &str) {
@@ -47,67 +59,99 @@ pub fn known_projects() -> Vec<String> {
 }
 
 pub fn of_title(title: &str, ex: &Exclusions) -> Place {
+    if spells_excluded(title, ex) {
+        return Place::Excluded;
+    }
     for path in paths(title) {
         if ex.covers(&path) {
             return Place::Excluded;
+        }
+        if !path.exists() {
+            continue;
         }
         if let Some(p) = project_of(&path) {
             return if ex.covers(&p.root) { Place::Excluded } else { Place::Project(p) };
         }
     }
-    let roots = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut found = Place::Unknown;
-    for name in names(title) {
-        match named(&name, &roots, ex) {
-            Place::Unknown => {}
-            place => found = place,
-        }
-        if found != Place::Unknown {
-            break;
-        }
+    let names = names(title);
+    if names.is_empty() {
+        return Place::Unknown;
     }
-    found
+    named(names, ex)
 }
 
-fn named(name: &str, roots: &[(PathBuf, String)], ex: &Exclusions) -> Place {
-    let mut cache = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = cache.get_or_insert_with(HashMap::new);
-    cache.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
-    if let Some((_, place)) = cache.get(name) {
-        return place.clone();
-    }
-    let place = search(name, roots, ex);
-    cache.insert(name.to_string(), (Instant::now(), place.clone()));
-    place
+/// `paths` ends a path at a bracket or a dash, which a folder's name can have.
+fn spells_excluded(title: &str, ex: &Exclusions) -> bool {
+    ex.roots.iter().filter_map(|r| r.to_str()).any(|r| title.match_indices(r).any(|(i, _)| title[i + r.len()..].starts_with(['/', '\\'])))
 }
 
-fn search(name: &str, roots: &[(PathBuf, String)], ex: &Exclusions) -> Place {
-    let mut hits: Vec<&(PathBuf, String)> = Vec::new();
-    let mut excluded = false;
-    for found in roots {
-        let (root, id) = found;
-        if ex.covers(root) {
-            continue;
-        }
-        let walk = WalkDir::new(root).max_depth(MAX_DEPTH).into_iter().filter_entry(|e| !e.file_type().is_dir() || !SKIP.iter().any(|s| e.file_name() == *s));
+/// Looks through the folders on a thread of its own, since big ones take seconds. An answer older than `CACHE_FOR` still
+/// holds while it is looked up again.
+fn named(names: Vec<String>, ex: &Exclusions) -> Place {
+    let mut held = SEARCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let s = held.get_or_insert_with(Searches::default);
+    if s.ex != *ex {
+        s.ex = ex.clone();
+        s.found.clear();
+    }
+    s.found.retain(|_, (at, _)| at.elapsed() < 2 * CACHE_FOR);
+    let known = s.found.get(&names).cloned();
+    if !s.running && known.as_ref().is_none_or(|(at, _)| at.elapsed() >= CACHE_FOR) {
+        s.running = true;
+        let ex = ex.clone();
+        thread::spawn(move || {
+            let roots = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let place = search(&names, &roots, &ex);
+            let mut held = SEARCHES.lock().unwrap_or_else(|e| e.into_inner());
+            let s = held.get_or_insert_with(Searches::default);
+            s.running = false;
+            if s.ex == ex {
+                s.found.insert(names, (Instant::now(), place));
+            }
+        });
+    }
+    known.map_or(Place::Looking, |(_, place)| place)
+}
+
+/// The place of the first name that has one. A name an excluded folder also holds is excluded, and so is one found
+/// nowhere when the excluded folders are too big to look all the way through.
+fn search(names: &[String], roots: &[(PathBuf, String)], ex: &Exclusions) -> Place {
+    let which = |entry: &DirEntry| names.iter().position(|n| entry.file_type().is_file() && entry.file_name() == n.as_str());
+    let mut hits: Vec<Vec<&(PathBuf, String)>> = vec![Vec::new(); names.len()];
+    let mut excluded = vec![false; names.len()];
+    for found in roots.iter().filter(|(root, _)| !ex.covers(root)) {
+        let walk = WalkDir::new(&found.0).max_depth(MAX_DEPTH).into_iter().filter_entry(|e| !e.file_type().is_dir() || !SKIP.iter().any(|s| e.file_name() == *s));
         for entry in walk.take(MAX_ENTRIES).flatten() {
-            if entry.file_type().is_file() && entry.file_name() == name {
-                if ex.covers(entry.path()) {
-                    excluded = true;
-                } else if !hits.iter().any(|(_, i)| i == id) {
-                    hits.push(found);
-                }
+            let Some(n) = which(&entry) else { continue };
+            if ex.covers(entry.path()) {
+                excluded[n] = true;
+            } else if !hits[n].iter().any(|(_, id)| *id == found.1) {
+                hits[n].push(found);
             }
         }
     }
-    match (hits.as_slice(), excluded) {
-        ([(root, id)], false) => Place::Project(Project { id: id.clone(), root: root.clone() }),
-        ([], true) => Place::Excluded,
-        _ => Place::Unknown,
+    let mut left = MAX_EXCLUDED;
+    for entry in ex.roots.iter().filter(|r| r.is_absolute()).flat_map(WalkDir::new).take(MAX_EXCLUDED) {
+        left -= 1;
+        if let Some(n) = entry.ok().as_ref().and_then(which) {
+            excluded[n] = true;
+        }
+    }
+    for (hits, excluded) in hits.iter().zip(excluded) {
+        match hits.as_slice() {
+            _ if excluded => return Place::Excluded,
+            [(root, id)] => return Place::Project(Project { id: id.clone(), root: root.clone() }),
+            _ => {}
+        }
+    }
+    if left == 0 && hits.iter().all(Vec::is_empty) {
+        Place::Excluded
+    } else {
+        Place::Unknown
     }
 }
 
-/// Absolute paths in a title that exist on this computer.
+/// Absolute paths in a title.
 fn paths(title: &str) -> Vec<PathBuf> {
     let b = title.as_bytes();
     let mut out = Vec::new();
@@ -128,7 +172,7 @@ fn paths(title: &str) -> Vec<PathBuf> {
             },
             None => PathBuf::from(raw),
         };
-        if path.components().count() > 1 && path.exists() && !out.contains(&path) {
+        if path.components().count() > 1 && !out.contains(&path) {
             out.push(path);
         }
     }
@@ -208,12 +252,46 @@ mod tests {
         fs::write(b.join("same.kra"), "x").unwrap();
         fs::write(b.join("node_modules").join("hidden.kra"), "x").unwrap();
         let roots = vec![(a.clone(), "ada/a".to_string()), (b.clone(), "ada/b".to_string())];
+        let search = |name: &str, roots: &[(PathBuf, String)], ex: &Exclusions| search(&[name.to_string()], roots, ex);
         let none = Exclusions::default();
         assert_eq!(search("ship.kra", &roots, &none), Place::Project(Project { id: "ada/a".into(), root: a.clone() }));
         assert_eq!(search("same.kra", &roots, &none), Place::Unknown, "two projects hold it");
         assert_eq!(search("hidden.kra", &roots, &none), Place::Unknown);
         let ex = Exclusions { roots: vec![a.join("ship.kra")] };
         assert_eq!(search("ship.kra", &roots, &ex), Place::Excluded);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    fn settled(title: &str, ex: &Exclusions) -> Place {
+        for _ in 0..1000 {
+            match of_title(title, ex) {
+                Place::Looking => thread::sleep(Duration::from_millis(10)),
+                place => return place,
+            }
+        }
+        panic!("still looking for {title}");
+    }
+
+    #[test]
+    fn a_name_in_an_excluded_folder_is_excluded() {
+        let home = std::env::temp_dir().join(format!("kairos-place-out-{}", std::process::id()));
+        let (art, private) = (home.join("art"), home.join("private (old)"));
+        fs::create_dir_all(&art).unwrap();
+        fs::create_dir_all(private.join("node_modules")).unwrap();
+        fs::write(art.join("both.kra"), "x").unwrap();
+        fs::write(private.join("both.kra"), "x").unwrap();
+        fs::write(private.join("node_modules").join("diary.kra"), "x").unwrap();
+        let none = Exclusions::default();
+        assert_eq!(settled("diary.kra - Krita", &none), Place::Unknown);
+        let ex = Exclusions { roots: vec![private.clone()] };
+        assert_eq!(settled("diary.kra - Krita", &ex), Place::Excluded, "an answer from before the folder was excluded doesn't hold");
+        let roots = vec![(art.clone(), "ada/art".to_string())];
+        assert_eq!(search(&["both.kra".into()], &roots, &ex), Place::Excluded, "it may be the excluded one");
+        assert_eq!(of_title("nowhere.kra - Krita", &ex), Place::Looking, "the focus thread doesn't wait");
+        assert_eq!(settled("nowhere.kra - Krita", &ex), Place::Unknown);
+        assert_eq!(settled(&format!("Blender [{}]", private.join("gone.blend").display()), &ex), Place::Excluded, "a bracket in the folder's name");
+        let ex = Exclusions { roots: vec![dirs::home_dir().unwrap().join("kairos-private")] };
+        assert_eq!(settled("a.kra (~/kairos-private/old (2)/a.kra)", &ex), Place::Excluded, "a path cut short");
         fs::remove_dir_all(&home).unwrap();
     }
 }

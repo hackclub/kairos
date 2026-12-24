@@ -55,7 +55,7 @@ pub fn run(status: Shared, tx: Sender<Msg>, dir: PathBuf) -> anyhow::Result<()> 
 impl Controller {
     pub fn view(&self) -> View {
         let mut s = self.status.read().map(|g| g.clone()).unwrap_or_default();
-        s.frames = crate::frames::on() && crate::frames::page::url().is_some();
+        s.frames = crate::frames::page_url(&self.dir).is_some();
         let now = now();
         View { items: menu_model(&s, now), tooltip: tooltip(&s), paused: is_paused(&s, now) }
     }

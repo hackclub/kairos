@@ -7,7 +7,7 @@ pub mod page;
 mod place;
 mod share;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,14 +21,18 @@ use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
 use kairos_core::account::{self, Account};
 use kairos_core::event::{Class, Event, Kind, Pointer, Testing, GRID_H, GRID_W};
+use kairos_core::exclude::Exclusions;
+use kairos_core::paths::frames_kept;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
-pub use place::{known_projects, note_root, of_title, Place};
+use place::of_title;
+pub use place::{known_projects, note_root, Place};
 
-use crate::classify::{is_browser, is_one_of, is_terminal, normalize, titles_matter};
+use crate::classify::{is_browser, is_one_of, is_terminal, normalize, titles_matter, Classified, Terminal};
 use crate::diag::diag;
 use crate::http::{self, Fresh};
+use crate::platform::Foreground;
 use crate::status::Shared;
 use crate::{now, platform, Msg};
 
@@ -183,6 +187,8 @@ pub struct Target {
     pub testing: Option<Testing>,
     /// A terminal's window, or one of an app that runs a shell and may show it.
     pub terminal: bool,
+    /// Where the file its title names is.
+    pub file: Place,
     /// When the window came to front.
     pub since: f64,
 }
@@ -191,12 +197,15 @@ static TARGET: Mutex<Option<Target>> = Mutex::new(None);
 static INPUT: AtomicU64 = AtomicU64::new(0);
 static APPS_ON: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
-/// The focus thread calls this on every look, so a window that stays in front keeps when it came to front.
+/// The focus thread calls this on every look, so a window that stays in front keeps when it came to front. One that
+/// changes class or showed an excluded file starts over, or a frame would cover time that wasn't making.
 pub fn set_target(t: Option<Target>) {
     let mut held = TARGET.lock().unwrap_or_else(|e| e.into_inner());
     let t = t.map(|mut t| {
-        if let Some(old) = held.as_ref().filter(|o| o.window == t.window && o.pid == t.pid) {
-            t.since = old.since;
+        if let Some(old) = held.as_ref().filter(|o| o.window == t.window && o.pid == t.pid && o.file != Place::Excluded) {
+            if old.class == t.class || old.file == Place::Looking || t.file == Place::Looking {
+                t.since = old.since;
+            }
         }
         t
     });
@@ -228,8 +237,29 @@ fn listed(name: &str, wclass: &str, extra: &[String]) -> Option<String> {
     find(APPS).or_else(|| find(&extra))
 }
 
+/// Where the file a window shows is, while frames are on. A making app gets a class of its own and that file's project. An
+/// excluded file, or one still being looked for, leaves it Other, and no frames are taken of either.
+pub fn file_of(c: &mut Classified, fg: &Foreground, ex: &Exclusions) -> Place {
+    let making = c.class == Class::Other && c.terminal != Terminal::Yes && making_app(&c.app, &fg.wclass).is_some();
+    if !making && !(c.class == Class::Testing && !c.terminal.has_shell() && on()) {
+        return Place::Unknown;
+    }
+    let file = match of_title(&fg.title, ex) {
+        Place::Unknown if c.excluded => Place::Excluded,
+        file => file,
+    };
+    if making {
+        match &file {
+            Place::Excluded | Place::Looking => {}
+            Place::Project(p) => (c.class, c.project) = (Class::Making, Some(p.clone())),
+            Place::Unknown => c.class = Class::Making,
+        }
+    }
+    file
+}
+
 /// While frames are on, the list entry a window of class Other matches: such a window is a making app's.
-pub fn making_app(name: &str, wclass: &str) -> Option<String> {
+fn making_app(name: &str, wclass: &str) -> Option<String> {
     listed(name, wclass, &apps_on()?)
 }
 
@@ -237,6 +267,9 @@ pub fn making_app(name: &str, wclass: &str) -> Option<String> {
 /// list entry when it has one, else its program name). Own means its file is in the project or a runtime started there
 /// runs it, so a player or editor merely started from the project's folder gets no frames.
 pub fn pick(t: &Target, extra: &[String]) -> Option<String> {
+    if matches!(t.file, Place::Excluded | Place::Looking) {
+        return None;
+    }
     match t.class {
         Class::Making => listed(&t.name, &t.wclass, extra),
         Class::Testing if t.project.is_some() => {
@@ -271,6 +304,11 @@ fn apps_on() -> Option<Vec<String>> {
 
 pub fn on() -> bool {
     APPS_ON.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// The frames page, while frames are on or there are pictures left to look at and delete.
+pub fn page_url(dir: &Path) -> Option<String> {
+    page::url().filter(|_| on() || frames_kept(dir))
 }
 
 /// The projects whose frames go to the server.
@@ -362,7 +400,7 @@ fn poll(dir: PathBuf) {
                 set(&dir, settings);
                 told = None;
                 if !want.is_empty() {
-                    match share::send(&acct, client.get(), &dir, &want) {
+                    match share::send(&acct, client.get(), &dir, &shared(), &want) {
                         Ok(_) => share_told = None,
                         Err(e) => {
                             if share_told.as_ref() != Some(&e) {
@@ -422,6 +460,22 @@ pub fn note_in(day: &Path, line: &Line) -> Result<()> {
 /// A day's index, lines that don't read skipped.
 pub fn lines(day: &Path) -> Vec<Line> {
     fs::read_to_string(day.join(INDEX)).map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
+}
+
+/// The pictures of a day the person deleted, and the project they put others in.
+fn edits(index: &[Line]) -> (HashSet<&str>, HashMap<&str, &str>) {
+    let mut deleted = HashSet::new();
+    let mut put = HashMap::new();
+    for l in index {
+        match &l.kind {
+            Kind::FrameDeleted { picture, .. } => {
+                deleted.insert(picture.as_str());
+            }
+            Kind::FrameProject { pictures, to, .. } => put.extend(pictures.iter().map(|h| (h.as_str(), to.as_str()))),
+            _ => {}
+        }
+    }
+    (deleted, put)
 }
 
 /// Writes the picture as a JPEG named by its blake3, which is what goes into the log.
@@ -496,15 +550,15 @@ impl Taker {
     }
 
     fn tick(&mut self, status: &Shared, tx: &Sender<Msg>, ts: f64) -> bool {
+        if ts - self.pruned > 3600.0 {
+            prune(&self.dir, Local::now().date_naive());
+            self.pruned = ts;
+        }
         let Some(extra) = apps_on() else {
             self.seen.clear();
             self.trail = Trail::default();
             return true;
         };
-        if ts - self.pruned > 3600.0 {
-            prune(&self.dir, Local::now().date_naive());
-            self.pruned = ts;
-        }
         let Some((t, app, backend)) = Taker::ready(status, ts, &extra) else {
             self.trail = Trail::default();
             return true;
@@ -576,7 +630,7 @@ mod tests {
 
     fn t(name: &str, wclass: &str, class: Class, project: Option<&str>) -> Target {
         let testing = (class == Class::Testing).then_some(Testing::Program);
-        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into), testing, terminal: false, since: 0.0 }
+        Target { window: 1, pid: 2, name: name.into(), wclass: wclass.into(), class, project: project.map(Into::into), testing, terminal: false, file: Place::Unknown, since: 0.0 }
     }
 
     #[test]
@@ -626,6 +680,74 @@ mod tests {
         set_target(Some(Target { window: 9, since: 160.0, ..t("blender", "Blender", Class::Making, None) }));
         assert_eq!(target().unwrap().since, 160.0);
         set_target(None);
+    }
+
+    #[test]
+    fn an_excluded_file_leaves_a_making_app_without_frames() {
+        let _g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("kairos-frames-excluded-{}", std::process::id()));
+        let private = dir.join("private");
+        fs::create_dir_all(&private).unwrap();
+        set(&dir, Some(Settings::default()));
+        let ex = Exclusions { roots: vec![private.clone()] };
+        let see = |class, excluded, title: String| {
+            let mut c = Classified { class, project: None, app: "krita".into(), testing: None, terminal: Terminal::No, godot_project: None, excluded };
+            let fg = Foreground { pid: 2, wclass: "krita".into(), title, sessions: Vec::new(), window: 1 };
+            let file = file_of(&mut c, &fg, &ex);
+            (c.class, file)
+        };
+        let inside = private.join("a.kra").display().to_string();
+        assert_eq!(see(Class::Other, false, "Krita".into()), (Class::Making, Place::Unknown));
+        assert_eq!(see(Class::Other, false, inside.clone()), (Class::Other, Place::Excluded));
+        assert_eq!(see(Class::Other, true, "Krita".into()), (Class::Other, Place::Excluded), "started in an excluded folder, with a title that names no file");
+        assert_eq!(see(Class::Testing, false, inside.clone()), (Class::Testing, Place::Excluded), "started from a project");
+        set(&dir, None);
+        assert_eq!(see(Class::Testing, false, inside), (Class::Testing, Place::Unknown), "off");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_starts_over_when_it_wasnt_making() {
+        let _g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let at = |since, class, file| Target { since, file, ..t("krita", "krita", class, None) };
+        set_target(Some(at(100.0, Class::Other, Place::Looking)));
+        assert_eq!(pick(&target().unwrap(), &[]), None);
+        set_target(Some(at(101.0, Class::Making, Place::Unknown)));
+        assert_eq!(target().unwrap().since, 100.0, "it was only being looked up");
+        set_target(Some(at(110.0, Class::Other, Place::Excluded)));
+        set_target(Some(at(120.0, Class::Other, Place::Looking)));
+        set_target(Some(at(121.0, Class::Making, Place::Unknown)));
+        assert_eq!(target().unwrap().since, 120.0, "an excluded file was open until then");
+        set_target(Some(at(130.0, Class::Testing, Place::Unknown)));
+        assert_eq!(target().unwrap().since, 130.0);
+        let excluded = Target { file: Place::Excluded, ..t("krita", "krita", Class::Testing, Some("game")) };
+        assert_eq!(pick(&excluded, &[]), None, "started from a project, with an excluded file open");
+        set_target(None);
+    }
+
+    #[test]
+    fn with_frames_off_old_pictures_still_go_and_the_page_opens_while_any_are_left() {
+        let _g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("kairos-frames-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        page::Page::new(dir.clone(), 9, tx.clone()).unwrap();
+        set(&dir, None);
+        assert_eq!(page_url(&dir), None, "nothing to see");
+        let img = Image { w: 8, h: 8, rgb: vec![128; 192] };
+        let (old, new) = (now() - (KEEP_DAYS + 2) as f64 * 86_400.0, now());
+        keep(&dir, old, &img).unwrap();
+        keep(&dir, new, &img).unwrap();
+        Taker::new(dir.clone(), fake, here, often).tick(&crate::status::shared(), &tx, new);
+        assert!(!day_dir(&dir, old).exists());
+        assert!(page_url(&dir).is_some());
+        fs::remove_dir_all(day_dir(&dir, new)).unwrap();
+        assert_eq!(page_url(&dir), None);
+        set(&dir, Some(Settings::default()));
+        assert!(page_url(&dir).is_some(), "on");
+        set(&dir, None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! file in the data folder), so other web pages and other people on the computer can't see the pictures. The person
 //! looks over their frames there, deletes a picture (and its making time) and puts frames in a project.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tiny_http::{Header, Request, Response};
 
-use super::{lines, note_in, shared, Line, DIR};
+use super::{edits, lines, note_in, shared, Line, DIR};
 use crate::diag::diag;
 use crate::{now, Msg};
 
@@ -230,17 +230,7 @@ struct Shown {
 fn day(dir: &Path, day: &str) -> serde_json::Value {
     let folder = dir.join(DIR).join(day);
     let index = lines(&folder);
-    let mut deleted: HashSet<&str> = HashSet::new();
-    let mut put: HashMap<&str, &str> = HashMap::new();
-    for l in &index {
-        match &l.kind {
-            Kind::FrameDeleted { picture, .. } => {
-                deleted.insert(picture);
-            }
-            Kind::FrameProject { pictures, to, .. } => put.extend(pictures.iter().map(|h| (h.as_str(), to.as_str()))),
-            _ => {}
-        }
-    }
+    let (deleted, put) = edits(&index);
     let share: HashSet<String> = shared().into_iter().collect();
     let mut frames = Vec::new();
     let mut projects = recent_projects(dir);
@@ -389,18 +379,20 @@ fn put_in(p: &Page, put: Put) -> Answer {
     let folder = p.dir.join(DIR).join(&put.day);
     let index = lines(&folder);
     let wanted: HashSet<&str> = put.pictures.iter().map(String::as_str).collect();
-    let taken: Vec<(f64, &str)> = index
-        .iter()
-        .filter_map(|l| match &l.kind {
-            Kind::Frame { picture: Some(h), .. } if wanted.contains(h.as_str()) => Some((l.ts, h.as_str())),
-            _ => None,
-        })
-        .collect();
+    // Two frames of a day can have the same picture.
+    let mut taken: BTreeMap<&str, f64> = BTreeMap::new();
+    for l in &index {
+        if let Kind::Frame { picture: Some(h), .. } = &l.kind {
+            if wanted.contains(h.as_str()) {
+                taken.entry(h).or_insert(l.ts);
+            }
+        }
+    }
     if taken.len() != wanted.len() {
         return Answer::error(404, "no such pictures");
     }
-    let at = taken.iter().map(|t| t.0).fold(f64::INFINITY, f64::min);
-    let kind = Kind::FrameProject { pictures: taken.iter().map(|t| t.1.to_string()).collect(), at, to: project };
+    let at = taken.values().copied().fold(f64::INFINITY, f64::min);
+    let kind = Kind::FrameProject { pictures: taken.keys().map(|h| h.to_string()).collect(), at, to: project };
     if let Err(e) = note_in(&folder, &Line { ts: now(), project: None, kind: kind.clone() }) {
         diag!("kairosd: could not note frames put in a project: {e:#}");
     }
@@ -531,6 +523,30 @@ mod tests {
         let shown = json_of(&get(&p, &format!("day/{day}")));
         assert_eq!(shown["frames"].as_array().unwrap().len(), 2, "the deleted one is gone");
         assert_eq!(get(&p, &format!("pic/{day}/{b}.jpg")).status, 404);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_taken_twice_in_a_day_moves_and_goes_as_one() {
+        let dir = std::env::temp_dir().join(format!("kairos-page-twice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (p, rx) = page(&dir);
+        let ts = 1_800_000_000.0;
+        let a = keep(&dir, ts, &Image { w: 8, h: 8, rgb: vec![10; 192] }).unwrap();
+        for at in [ts, ts + 60.0] {
+            let kind = Kind::Frame { app: "krita".into(), change: Some(0.5), picture: Some(a.clone()), front: Some(30.0), pointer: None };
+            note(&dir, ts, &Line { ts: at, project: None, kind }).unwrap();
+        }
+        let day = day_dir(&dir, ts).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(post(&p, "project", &json!({ "day": day, "pictures": [a], "project": "ada/ship" }).to_string()).status, 200);
+        match rx.try_recv().unwrap() {
+            Msg::Event(Event { kind: Kind::FrameProject { pictures, at, .. }, .. }) => assert_eq!((pictures, at), (vec![a.clone()], ts)),
+            _ => panic!("not a frame_project"),
+        }
+        let shown = json_of(&get(&p, &format!("day/{day}")));
+        assert!(shown["frames"].as_array().unwrap().iter().all(|f| f["project"] == "ada/ship"), "{shown}");
+        assert_eq!(post(&p, "delete", &json!({ "day": day, "picture": a }).to_string()).status, 200);
+        assert_eq!(json_of(&get(&p, &format!("day/{day}")))["frames"], json!([]));
         fs::remove_dir_all(&dir).unwrap();
     }
 

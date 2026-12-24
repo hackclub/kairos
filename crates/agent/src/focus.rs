@@ -6,7 +6,7 @@ use std::time::Duration;
 use kairos_core::event::{App, Class, Event, Kind, Testing};
 
 use crate::browser::BrowserState;
-use crate::classify::{agent_app, runs_children, Terminal};
+use crate::classify::{agent_app, runs_children};
 use crate::exclusions::Excluded;
 use crate::frames::{self, Place, Target};
 use crate::godot;
@@ -18,6 +18,7 @@ const RECHECK: Duration = Duration::from_secs(15);
 // An agent or a dev server started in the terminal or editor in front changes its class without changing the window,
 // and a desktop agent can switch projects in the same window.
 const RECHECK_HOST: Duration = Duration::from_secs(3);
+const RECHECK_LOOKING: Duration = Duration::from_millis(500);
 
 pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>, godot: godot::Handle) {
     thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded, godot));
@@ -47,14 +48,9 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
             Some(fg) => {
                 let ex = excluded.current();
                 let mut c = platform::classify(fg, &ex);
-                // While frames are on, a making app is a window of its own class, in the project of the file its title
-                // names. A file in an excluded folder leaves it Other, so no frames are taken of it.
-                if c.class == Class::Other && c.terminal != Terminal::Yes && frames::making_app(&c.app, &fg.wclass).is_some() {
-                    match frames::of_title(&fg.title, &ex) {
-                        Place::Excluded => {}
-                        Place::Project(p) => (c.class, c.project) = (Class::Making, Some(p)),
-                        Place::Unknown => c.class = Class::Making,
-                    }
+                let file = frames::file_of(&mut c, fg, &ex);
+                if file == Place::Looking {
+                    recheck = RECHECK_LOOKING;
                 }
                 if let Some(dir) = &c.godot_project {
                     godot.saw(dir.clone());
@@ -71,11 +67,12 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     project: c.project.as_ref().map(|p| p.id.clone()),
                     testing: c.testing,
                     terminal: c.terminal.has_shell(),
+                    file,
                     since: now(),
                 }));
                 let app = agent_app(&c.app, &fg.wclass);
                 if c.terminal.has_shell() || runs_children(&c.app, &fg.wclass) || matches!(app, Some(App::OpencodeDesktop | App::AntigravityApp)) || (app == Some(App::T3Code) && c.project.is_none() && !fg.title.is_empty()) {
-                    recheck = RECHECK_HOST;
+                    recheck = recheck.min(RECHECK_HOST);
                 }
                 if let Some(p) = &c.project {
                     if watch.send(Watch::Root(p.root.clone(), p.id.clone())).is_err() {

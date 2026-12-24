@@ -1073,7 +1073,7 @@ async fn frames(
     let project = aliases::canonical_list(&c, t.user.id, &[name]).await?.pop().unwrap_or_default();
     let shown = timelapse::shown(&c, t.user.id, &project, after, FRAMES_PAGE).await?;
     let link = timelapse::url(&st, t.user.id, &project);
-    let next = shown.last().filter(|_| shown.len() as i64 == FRAMES_PAGE).map(|f| f.ts);
+    let next = shown.last().filter(|_| shown.len() as i64 >= FRAMES_PAGE).map(|f| f.ts);
     let frames: Vec<Value> = shown
         .iter()
         .map(|f| json!({ "time": iso(f.ts), "app": f.app, "picture": link.as_ref().map(|l| format!("{l}?pic={}", f.picture)) }))

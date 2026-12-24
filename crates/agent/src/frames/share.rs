@@ -1,36 +1,46 @@
-//! Sends the server the pictures it asks for: frames of the projects the person shares. The server only asks for
-//! pictures this device kept, and checks each against its blake3.
+//! Sends the server the pictures it asks for, only ones this device has in a project the person shares. The server checks
+//! each against its blake3.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use kairos_core::account::Account;
+use kairos_core::event::Kind;
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 
-use super::DIR;
+use super::{edits, lines, DIR};
 
-/// Every kept picture by its name.
-fn kept(dir: &Path) -> HashMap<String, PathBuf> {
-    let mut out = HashMap::new();
-    let Ok(days) = fs::read_dir(dir.join(DIR)) else { return out };
+/// Every kept picture by its name, and which of them this computer's own index has in a project the person shares.
+fn kept(dir: &Path, share: &[String]) -> (HashMap<String, PathBuf>, HashSet<String>) {
+    let (mut kept, mut shared) = (HashMap::new(), HashSet::new());
+    let Ok(days) = fs::read_dir(dir.join(DIR)) else { return (kept, shared) };
     for day in days.flatten() {
         let Ok(files) = fs::read_dir(day.path()) else { continue };
         for f in files.flatten() {
             let path = f.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jpg")) {
-                out.insert(name.to_string(), path.clone());
+                kept.insert(name.to_string(), path.clone());
+            }
+        }
+        let index = lines(&day.path());
+        let (deleted, put) = edits(&index);
+        for l in &index {
+            let Kind::Frame { picture: Some(picture), .. } = &l.kind else { continue };
+            let project = put.get(picture.as_str()).copied().or(l.project.as_deref());
+            if !deleted.contains(picture.as_str()) && project.is_some_and(|p| share.iter().any(|s| s == p)) {
+                shared.insert(picture.clone());
             }
         }
     }
-    out
+    (kept, shared)
 }
 
 /// Uploads what it can and tells the server which pictures are gone. Stops at the first answer that means later.
-pub fn send(acct: &Account, client: &Client, dir: &Path, want: &[String]) -> Result<usize, String> {
+pub fn send(acct: &Account, client: &Client, dir: &Path, share: &[String], want: &[String]) -> Result<usize, String> {
     let base = format!("{}/api/v1/frames", acct.server.trim_end_matches('/'));
-    let kept = kept(dir);
+    let (kept, shared) = kept(dir, share);
     let mut sent = 0;
     let mut gone = Vec::new();
     for picture in want {
@@ -39,6 +49,10 @@ pub fn send(acct: &Account, client: &Client, dir: &Path, want: &[String]) -> Res
             gone.push(picture.clone());
             continue;
         };
+        // Moved or deleted here a moment ago, and the server hasn't heard yet.
+        if !shared.contains(picture) {
+            continue;
+        }
         let res = client
             .post(format!("{base}/{picture}"))
             .bearer_auth(&acct.token)
@@ -74,6 +88,8 @@ mod tests {
 
     use tiny_http::{Response, Server};
 
+    use crate::frames::{note_in, Line};
+
     use super::*;
 
     #[test]
@@ -85,6 +101,23 @@ mod tests {
         let jpg = vec![0xff, 0xd8, 0xff, 1, 2, 3];
         let kept = blake3::hash(&jpg).to_hex().to_string();
         fs::write(day.join(format!("{kept}.jpg")), &jpg).unwrap();
+        let frame = |picture: &str, project: Option<&str>| {
+            let kind = Kind::Frame { app: "krita".into(), change: None, picture: Some(picture.into()), front: Some(30.0), pointer: None };
+            note_in(&day, &Line { ts: 1.0, project: project.map(Into::into), kind }).unwrap();
+        };
+        frame(&kept, Some("ada/ship"));
+        let extra = |n: u8| {
+            let jpg = vec![0xff, 0xd8, 0xff, n];
+            let name = blake3::hash(&jpg).to_hex().to_string();
+            fs::write(day.join(format!("{name}.jpg")), &jpg).unwrap();
+            name
+        };
+        let (private, nowhere, moved, unlisted) = (extra(1), extra(2), extra(3), extra(4));
+        frame(&private, Some("ada/diary"));
+        frame(&nowhere, None);
+        frame(&moved, Some("ada/ship"));
+        let kind = Kind::FrameProject { pictures: vec![moved.clone()], at: 1.0, to: "ada/diary".into() };
+        note_in(&day, &Line { ts: 2.0, project: None, kind }).unwrap();
         let broken = "b".repeat(64);
         fs::write(day.join(format!("{broken}.jpg")), b"not it").unwrap();
         let missing = "a".repeat(64);
@@ -103,8 +136,8 @@ mod tests {
         });
         let acct = Account { server: url, token: "tok".into(), username: "ada".into() };
         let client = Client::new();
-        let want = vec![missing.clone(), kept.clone(), broken.clone()];
-        assert_eq!(send(&acct, &client, &dir, &want), Ok(1));
+        let want = vec![missing.clone(), private, nowhere, moved, unlisted, kept.clone(), broken.clone()];
+        assert_eq!(send(&acct, &client, &dir, &["ada/ship".into()], &want), Ok(1));
 
         let (path, auth, body) = rx.recv().unwrap();
         assert_eq!(path, format!("/api/v1/frames/{kept}"));
