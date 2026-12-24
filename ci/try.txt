@@ -1,10 +1,3 @@
 opencode 1.x two
-opencode 1.x two
-opencode 1.x two
-opencode 1.x two
-opencode 1.x two
-opencode 1.x
-opencode 1.19.6
-opencode 1.x fork
-opencode 1.x fork
 codex-app latest
+opencode 1.x
