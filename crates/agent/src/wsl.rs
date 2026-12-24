@@ -81,9 +81,6 @@ impl Cache {
         if !active {
             return (e.got.clone(), false);
         }
-        if e.heard.is_some_and(|h| at.saturating_duration_since(h) >= HOLD) {
-            e.got = None;
-        }
         let spawn = !e.asking && e.at.is_none_or(|t| at.saturating_duration_since(t) >= FRESH);
         if spawn {
             e.asking = true;
@@ -702,11 +699,11 @@ mod tests {
         let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(9), false);
         assert!(got.is_some() && !spawn, "idle stops spawning probes");
 
-        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(12), true);
-        assert!(got.is_some() && spawn, "input resumes probing while still within HOLD");
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(609), true);
+        assert!(got.is_some() && spawn, "after 10 minutes idle, input returns stale answer and starts a fresh probe");
 
-        cache.finish(&target, t0 + Duration::from_secs(16), None);
-        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(17), true);
+        cache.finish(&target, t0 + Duration::from_secs(610), None);
+        let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(611), true);
         assert!(got.is_none() && !spawn, "failed probe past HOLD expires the stale answer");
     }
 }
