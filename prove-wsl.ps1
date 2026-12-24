@@ -284,20 +284,17 @@ class SlowWsl {
     & $csc /nologo "/out:$outExe" $csPath
     if ($LASTEXITCODE -ne 0) { throw "csc failed to compile slow wsl.exe" }
 
-    # Capture WT HWND while it is in front, then pre-launch Notepad and bring WT back to the front.
-    $wtHwnd = [WinUi]::GetForegroundWindow()
-    $np2 = Start-Process notepad.exe -PassThru
-    Start-Sleep -Seconds 2
-    [WinUi]::SetForegroundWindow($wtHwnd) | Out-Null
+    # Keep Windows Terminal in front (do not open Notepad yet, or Windows blocks SetForegroundWindow).
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '0')
     Start-Sleep -Seconds 1
     $env:KAIROS_DIR = $hangData
     $kairosd = Start-Process -FilePath (Join-Path $hangDir 'kairosd.exe') -PassThru
     Start-Sleep -Seconds 2
 
-    # Switch to Tab 1 (✳ Claude Code) in the foreground WT window so ActiveTabs narrows to 1 tab and triggers the slow probe.
-    [WinUi]::SetForegroundWindow($wtHwnd) | Out-Null
+    # Switch to Tab 1 (✳ Claude Code) so ActiveTabs narrows to 1 tab and triggers the slow probe.
     Start-Process wt.exe -ArgumentList @('-w', 'wslproof', 'focus-tab', '-t', '1')
+    Start-Sleep -Milliseconds 500
+    [WinUi]::SendText(" ")
 
     # Wait until slow wsl.exe is invoked with '-e' (probe is actively hanging!)
     $sawProbe = $false
@@ -310,16 +307,22 @@ class SlowWsl {
     }
     if (-not $sawProbe) {
         $txt = if (Test-Path $hangLog) { Get-Content $hangLog -Raw } else { "(no log)" }
+        Write-Host "  fgTitle=[$([WinUi]::ForegroundTitle())]"
+        Read-FocusEvents $hangData | ForEach-Object { Write-Host "    ts=$($_.ts) class=$($_.class) project=$($_.project)" }
         throw "C FAILED: slow wsl.exe probe was never invoked! log=[$txt]"
     }
     Write-Host "  Slow wsl.exe probe is actively hanging: $((Get-Content $hangLog | Select-Object -Last 1))"
-    # Wait briefly for kairosd to record the titled Claude tab (agent_terminal) while the probe hangs.
     $null = Wait-Focus $hangData "C1: titled Claude tab counted while probe hangs" 0 "agent_terminal" "" 3
 
-    # While probe is still hanging (it sleeps 10s, timeout is 2s), IMMEDIATELY focus Notepad and time the switch!
+    # While probe is hanging (it sleeps 10s, timeout is 2s), launch Notepad and measure from the
+    # moment Notepad actually becomes the foreground window until kairosd writes class=other.
     $beforeHang = @(Read-FocusEvents $hangData).Count
+    $np2 = Start-Process notepad.exe -PassThru
+    $waitFg = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $waitFg -and ([WinUi]::ForegroundTitle() -notmatch 'Notepad')) {
+        Start-Sleep -Milliseconds 20
+    }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    [WinUi]::SetForegroundWindow($np2.MainWindowHandle) | Out-Null
     $deadline = (Get-Date).AddSeconds(8)
     $switchedMs = -1
     while ((Get-Date) -lt $deadline) {
