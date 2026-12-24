@@ -148,7 +148,9 @@ fn turns(session: &Value, file_time: f64) -> Vec<Turn> {
         };
         let (words_typed, pasted) = prompt_stats(text);
         let Some(ts) = ms(r.get("timestamp")) else { continue };
-        if words_typed == 0 {
+        let variables = r.pointer("/variableData/variables").and_then(Value::as_array);
+        let image = variables.into_iter().flatten().any(|v| v.get("kind").and_then(Value::as_str) == Some("image"));
+        if words_typed == 0 && !image {
             continue;
         }
         let mut t = Turn { ts, words: words_typed, pasted, shape: Some(prompt_shape(text)), digest: Some(digest(text)), ..Turn::default() };
@@ -496,6 +498,19 @@ mod tests {
         assert_eq!((turns[0].started, turns[0].done), (Some(t0), Some(t0 + 30.0)));
         assert_eq!((turns[1].started, turns[1].done), (None, Some(t0 + 40.0)));
         assert_eq!(turns[2].done, Some(t0 + 75.0));
+    }
+
+    #[test]
+    fn an_image_sent_without_text_is_a_prompt_with_no_words() {
+        let mut r = request("r1", 100.0, "");
+        r["variableData"] = json!({ "variables": [{ "kind": "file", "name": "a.rs" }] });
+        r["response"] = json!([{ "value": "That is a cat." }]);
+        r["modelState"] = json!({ "value": 1, "completedAt": 109_000.0 });
+        assert!(turns(&json!({ "requests": [r.clone()] }), 110.0).is_empty());
+        r["variableData"]["variables"].as_array_mut().unwrap().push(json!({ "kind": "image", "name": "Pasted Image", "mimeType": "image/png" }));
+        let turns = turns(&json!({ "requests": [r] }), 110.0);
+        assert_eq!(turns.len(), 1);
+        assert_eq!((turns[0].words, turns[0].pasted, turns[0].reply_words, turns[0].done), (0, false, 4, Some(109.0)));
     }
 
     #[test]

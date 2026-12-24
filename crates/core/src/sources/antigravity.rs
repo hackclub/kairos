@@ -59,6 +59,15 @@ fn request(content: &str) -> &str {
     &rest[..end]
 }
 
+// The app notes the images sent with a prompt after its words, and newer versions list them as `media`.
+fn has_image(e: &Value, content: &str) -> bool {
+    let noted = content.rfind("</USER_REQUEST>").is_some_and(|i| {
+        content[i..].split("The user has uploaded ").skip(1).any(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(" image"))
+    });
+    let media = e.get("media").and_then(Value::as_array).into_iter().flatten();
+    noted || media.filter_map(|m| m.get("mime_type")?.as_str()).any(|t| t.starts_with("image/"))
+}
+
 // A voice handoff is written by the app's voice agent. It quotes the conversation as `[time] user: "words"` (what the
 // person said, the same lines the app saves in voice_chats/<conversation>.json) and `[time] talker: "words"` (the voice
 // agent). Only the person's lines count. A line that doesn't parse, like one cut by the transcript, adds nothing.
@@ -558,7 +567,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
             Some(spoken) => ((spoken, false), None),
             None => (prompt_stats(req), Some(prompt_shape(req))),
         };
-        if words == 0 && voice.is_none() {
+        if words == 0 && voice.is_none() && !has_image(e, content) {
             return;
         }
         c.armed = true;
@@ -858,6 +867,19 @@ mod tests {
     fn system_lines_and_bare_metadata_are_not_prompts() {
         let meta = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-19T10:00:00Z","content":"<USER_REQUEST>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"}"#;
         assert!(run(&[SYS, meta, PLAN, DONE]).is_empty());
+    }
+
+    #[test]
+    fn an_image_sent_without_text_is_a_prompt_with_no_words() {
+        let empty = USER.replace("please fix the failing parser test now", "");
+        let noted = empty.replace(r"<ADDITIONAL_METADATA>\n", r"<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s):\n- /b/media__1.png\n");
+        let listed = empty.replace(r#""content""#, r#""media":[{"mime_type":"image/png","uri":"file:///b/media__1.png"}],"content""#);
+        for user in [noted, listed] {
+            let out = run(&[&user, PLAN, DONE]);
+            assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+            assert!(matches!(&out[0].kind, Kind::Prompt { words: 0, pasted: false, .. }));
+        }
+        assert!(run(&[&empty.replace(r#""content""#, r#""media":[{"mime_type":"audio/wav","uri":"x"}],"content""#), PLAN, DONE]).is_empty());
     }
 
     fn write(p: &Path, text: &str) {

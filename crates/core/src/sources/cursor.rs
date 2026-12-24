@@ -84,7 +84,8 @@ SELECT id, key,
     CASE WHEN json_valid(json_extract(v, '$.toolFormerData.params')) THEN
         json_extract(json_extract(v, '$.toolFormerData.params'), '$.cwd') END,
     CASE WHEN json_valid(json_extract(v, '$.toolFormerData.result')) THEN
-        substr(json_extract(json_extract(v, '$.toolFormerData.result'), '$.output'), 1, 4096) END
+        substr(json_extract(json_extract(v, '$.toolFormerData.result'), '$.output'), 1, 4096) END,
+    COALESCE(json_array_length(v, '$.images'), 0) > 0
 FROM j"
         )
     };
@@ -126,6 +127,7 @@ struct Row {
     command: Option<String>,
     command_dir: Option<String>,
     output: Option<String>,
+    image: bool,
 }
 
 fn time_of(v: &Value) -> Option<f64> {
@@ -334,6 +336,7 @@ fn row_of(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         command: r.get(17).ok().flatten(),
         command_dir: r.get(18).ok().flatten(),
         output: r.get(19).ok().flatten(),
+        image: r.get(20).unwrap_or(false),
     })
 }
 
@@ -427,7 +430,7 @@ impl Cursor {
         match r.ty {
             Some(1) => {
                 let (words, pasted) = prompt_stats(&text);
-                if words == 0 {
+                if words == 0 && !r.image {
                     return;
                 }
                 b.user = true;
@@ -854,6 +857,26 @@ mod tests {
         assert_eq!(names(&out), ["reply_done"]);
         assert!(matches!(&out[0].kind, Kind::ReplyDone { reply_words: 6, tools: 1, files_changed: 1, .. }), "{:?}", out[0].kind);
         assert!(src.poll().is_empty());
+    }
+
+    #[test]
+    fn an_image_sent_without_text_is_a_prompt_with_no_words() {
+        let f = Fixture::new("image");
+        let mut src = Cursor::new(vec![f.root.clone()]);
+        assert!(src.poll().is_empty());
+        let t0 = now().ceil() + 1.0;
+        f.put("composerData:c6", json!({ "composerId": "c6", "status": "completed" }));
+        f.put("bubbleId:c6:u0", json!({ "_v": 3, "type": 1, "text": "", "images": [], "createdAt": (t0 - 0.5) * 1000.0 }));
+        f.put("bubbleId:c6:u1", json!({ "_v": 3, "type": 1, "text": "", "images": [{ "uuid": "i1" }], "createdAt": t0 * 1000.0 }));
+        f.put("bubbleId:c6:r1", json!({ "_v": 3, "type": 2, "text": "That is a cat.", "createdAt": (t0 + 1.0) * 1000.0 }));
+        let out = src.poll();
+        assert_eq!(names(&out), ["prompt"]);
+        assert_eq!(out[0].ts, t0);
+        assert!(matches!(&out[0].kind, Kind::Prompt { words: 0, pasted: false, .. }));
+        settle(&mut src);
+        let out = src.poll();
+        assert_eq!(names(&out), ["reply_done"]);
+        assert!(matches!(&out[0].kind, Kind::ReplyDone { reply_words: 4, .. }));
     }
 
     #[test]

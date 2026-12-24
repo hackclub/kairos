@@ -84,6 +84,12 @@ fn text(parts: &[&Value]) -> String {
         .join("\n")
 }
 
+// The terminal keeps an image in the message itself, an editor's session keeps only a note of it.
+fn has_image(e: &Value, parts: &[&Value]) -> bool {
+    let noted = e.pointer("/systemPayload/attachmentReferences").and_then(Value::as_array).into_iter().flatten();
+    parts.iter().filter_map(|p| p.pointer("/inlineData/mimeType")).chain(noted.filter_map(|r| r.get("mimeType"))).any(|t| t.as_str().is_some_and(|t| t.starts_with("image/")))
+}
+
 // A paste goes in between <clipboard-paste> marks, with a note of Qwen Code's own for the model after the last one.
 fn unmarked(prompt: &str) -> String {
     const MARK: &str = "</clipboard-paste>";
@@ -164,7 +170,7 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
             }
             let prompt = unmarked(&text(&ps));
             let (w, pasted) = prompt_stats(&prompt);
-            if w == 0 {
+            if w == 0 && !has_image(e, &ps) {
                 return;
             }
             let last = t.last_ts;
@@ -410,6 +416,20 @@ mod tests {
             &done("zz", "success", diff),
         ]);
         assert!(summary(&out).is_empty());
+    }
+
+    #[test]
+    fn an_image_sent_without_text_is_a_prompt_with_no_words() {
+        const TEXT: &str = r#"{"text":"please fix the failing parser test now"}"#;
+        let inline = USER.replace(TEXT, r#"{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}}"#);
+        let empty = USER.replace(TEXT, r#"{"text":""}"#);
+        let noted = empty.replace(r#""message""#, r#""systemPayload":{"displayText":"","attachmentReferences":[{"type":"image","attachmentId":"a","mimeType":"image/png","size":9}]},"message""#);
+        for user in [inline, noted] {
+            let out = run(&[&user, CALL, RESULT, DONE]);
+            assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+            assert!(matches!(&out[0].kind, Kind::Prompt { words: 0, pasted: false, .. }));
+        }
+        assert!(run(&[&empty, CALL, RESULT, DONE]).is_empty());
     }
 
     // As Qwen Code 0.28.7 writes them (lab run, 2026-11-27), cut down.

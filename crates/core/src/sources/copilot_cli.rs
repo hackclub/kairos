@@ -199,7 +199,9 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
                 return;
             }
             let (words, pasted) = prompt_stats(text);
-            if words == 0 {
+            let mut attached = d.get("attachments").and_then(Value::as_array).into_iter().flatten();
+            let image = attached.any(|a| a.get("mimeType").and_then(Value::as_str).is_some_and(|t| t.starts_with("image/")));
+            if words == 0 && !image {
                 return;
             }
             // A session can be picked up again in the other one.
@@ -555,6 +557,18 @@ mod tests {
             feed(&mut s, &serde_json::from_str(&l).unwrap(), &mut out);
         }
         assert_eq!(work(&out), ["cli-1 commit abc1234 in /w/p"]);
+    }
+
+    #[test]
+    fn an_image_sent_without_text_is_a_prompt_with_no_words() {
+        let sent = |mime: &str| {
+            let attached = format!(r#""attachments":[{{"type":"blob","assetId":"sha256:x","mimeType":"{mime}"}}],"agentMode""#);
+            USER.replace("please fix the failing parser test now", "").replace(r#""agentMode""#, &attached)
+        };
+        let out = run(&[START, &sent("image/png"), ASK, TOOL, DONE_TOOL, FINAL]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        assert!(matches!(&out[0].kind, Kind::Prompt { words: 0, pasted: false, .. }));
+        assert!(run(&[START, &sent("application/pdf"), ASK, TOOL, DONE_TOOL, FINAL]).is_empty());
     }
 
     #[test]

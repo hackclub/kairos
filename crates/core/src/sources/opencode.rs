@@ -303,6 +303,7 @@ struct MsgRow {
     text: Option<String>,
     app: bool,
     wake: bool,
+    image: bool,
 }
 
 struct PartRow {
@@ -447,14 +448,16 @@ impl Schema {
             Schema::Legacy => {
                 "SELECT id, time_created, json_extract(data, '$.role') = 'user', json_extract(data, '$.time.completed'),
                     json_extract(data, '$.finish'), COALESCE(json_type(data, '$.error') = 'object', 0),
-                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0, 0
+                    json_extract(data, '$.modelID'), json_extract(data, '$.agent'), NULL, 0, 0, 0
                  FROM message WHERE session_id = ?1 AND time_created >= ?2 ORDER BY time_created, id"
             }
             Schema::V2 { .. } => {
                 "SELECT id, time_created, type = 'user', json_extract(data, '$.time.completed'),
                     json_extract(data, '$.finish'), COALESCE(json_type(data, '$.error') = 'object', 0),
                     json_extract(data, '$.model.id'), json_extract(data, '$.agent'), json_extract(data, '$.text'),
-                    COALESCE(json_type(data, '$.metadata') = 'object', 0), type = 'synthetic'
+                    COALESCE(json_type(data, '$.metadata') = 'object', 0), type = 'synthetic',
+                    CASE WHEN type = 'user' AND trim(json_extract(data, '$.text')) = '' THEN EXISTS (
+                        SELECT 1 FROM json_each(data, '$.files') f WHERE json_extract(data, f.fullkey || '.mime') LIKE 'image/%') ELSE 0 END
                  FROM session_message WHERE session_id = ?1 AND time_created >= ?2
                     AND (type IN ('user', 'assistant') OR (type = 'synthetic' AND json_extract(data, '$.text') LIKE '<background-result%'))
                  ORDER BY seq"
@@ -474,6 +477,7 @@ impl Schema {
                 text: r.get(8).ok().flatten(),
                 app: r.get::<_, i64>(9).unwrap_or(0) != 0,
                 wake: r.get::<_, i64>(10).unwrap_or(0) != 0,
+                image: r.get::<_, i64>(11).unwrap_or(0) != 0,
             })
         })?;
         rows.collect()
@@ -483,7 +487,7 @@ impl Schema {
         let sql = match self {
             Schema::Legacy => {
                 "SELECT message_id, json_extract(data, '$.type'),
-                    CASE WHEN json_extract(data, '$.type') = 'text' THEN json_extract(data, '$.text') END,
+                    CASE json_extract(data, '$.type') WHEN 'text' THEN json_extract(data, '$.text') WHEN 'file' THEN json_extract(data, '$.mime') END,
                     COALESCE(json_extract(data, '$.synthetic') OR json_extract(data, '$.ignored'), 0),
                     json_extract(data, '$.tool'), COALESCE(json_extract(data, '$.state.input.filePath'), json_extract(data, '$.state.input.path')),
                     json_extract(data, '$.state.input.patchText'), json_extract(data, '$.files'),
@@ -527,6 +531,7 @@ struct Msg {
     created: i64,
     sent: Option<i64>,
     text: String,
+    image: bool,
     completed: Option<i64>,
     finish: Option<String>,
     errored: bool,
@@ -573,6 +578,7 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
             created: r.created,
             sent,
             text: r.text.unwrap_or_default(),
+            image: r.image,
             completed: r.completed,
             finish: r.finish,
             errored: r.error,
@@ -595,6 +601,7 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
                     m.words += words(&text);
                 }
             }
+            "file" if m.user => m.image |= p.text.is_some_and(|mime| mime.starts_with("image/")),
             "tool" => {
                 m.tools.push(p.ts.unwrap_or(m.created));
                 let name = p.tool.as_deref().unwrap_or("");
@@ -611,7 +618,7 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
             _ => {}
         }
     }
-    msgs.retain(|m| !m.user || !m.text.trim().is_empty());
+    msgs.retain(|m| !m.user || m.image || !m.text.trim().is_empty());
     msgs
 }
 
@@ -1377,6 +1384,35 @@ mod tests {
             let out = src.poll();
             let prompts: Vec<f64> = out.iter().filter(|f| f.kind.name() == "prompt").map(|f| f.ts).collect();
             assert_eq!(prompts, [3000.0, 3005.0]);
+        }
+    }
+
+    #[test]
+    fn an_image_sent_without_text_is_a_prompt_with_no_words() {
+        for v2 in [false, true] {
+            let db = Db::new(&format!("image-{v2}"), v2);
+            history(&db);
+            let mut src = OpenCode::new(db.path.clone());
+            src.poll();
+            let send = |id: &str, at: i64, mime: &str| {
+                if v2 {
+                    let files = json!([{ "data": "iVBORw0KGgo=", "mime": mime, "source": { "type": "inline" } }]);
+                    db.msg("s1", id, at, &json!({ "text": "", "files": files, "time": { "created": at } }).to_string());
+                } else {
+                    db.user("s1", id, at, "");
+                    db.part("s1", id, &format!("{id}-f"), at, &json!({ "type": "file", "mime": mime, "url": "data:x" }).to_string());
+                }
+            };
+            send("m3", 2_000_000, "image/png");
+            db.assistant("s1", "m4", 2_000_100, None);
+            db.text("s1", "m4", 1, 2_000_200, "That is a cat.");
+            db.finish("m4", 2_000_100, 2_010_000, "stop");
+            let out = src.poll();
+            assert_eq!(names(&out), ["prompt", "reply_done"], "v2 {v2}");
+            assert!(matches!(&out[0].kind, Kind::Prompt { words: 0, pasted: false, .. }));
+            assert_eq!(reply(&out[1]), (2010.0, 4));
+            send("m5", 3_000_000, "text/plain");
+            assert!(src.poll().is_empty(), "v2 {v2}");
         }
     }
 
