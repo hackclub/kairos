@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::classify::{is_one_of, terminal_window, Procs, Terminal};
+use crate::classify::{is_one_of, terminal_window, Procs, Terminal, Tree};
 use crate::now;
 use crate::platform::Foreground;
 
@@ -112,6 +112,11 @@ impl Learner {
         self.times.clear();
     }
 
+    /// The windows of a terminal that quit are gone, and the next one may show their sessions (iTerm2's tabs, a tmux pane).
+    fn forget_quit(&mut self, running: &Tree) {
+        self.learned.retain(|_, (owner, ..)| running.parent(*owner).is_some());
+    }
+
     /// One look at the terminal `owner` with `window` in front: its devices, each with the top processes of its session,
     /// and their access times. `typed` is whether a key was pressed since the last look, true where the system can't
     /// tell keys from other input.
@@ -210,6 +215,7 @@ fn run<P: Procs>(rx: &Receiver<Option<Foreground>>, out: &Sender<Option<Foregrou
                 old => {
                     let scanning = std::time::Instant::now();
                     let procs = old.map_or_else(hooks.scan, |l| l.procs);
+                    learner.forget_quit(procs.tree());
                     let terminal = terminal_window(&procs, fg.pid, &fg.wclass);
                     let (sessions, away) = if terminal == Terminal::Yes { sessions(&procs, fg.pid) } else { (Vec::new(), false) };
                     crate::slow::note("proc_scan", "terminal", scanning);
@@ -335,7 +341,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::classify::Tree;
 
     const OWNER: u32 = 10;
     const W1: u64 = 101;
@@ -631,6 +636,34 @@ mod tests {
         let ttys = HashMap::from([(OWNER, 7009), (21, 7009), (22, 7009), (30, T1), (31, T1)]);
         let got = sessions(&Fake { tree, ttys, names: HashMap::new() }, OWNER);
         assert_eq!(got, (vec![(T1, vec![30])], false));
+    }
+
+    static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static READ: std::sync::Mutex<f64> = std::sync::Mutex::new(50.0);
+
+    // iTerm2 (10) quit and the next one (99) shows the same two shells.
+    fn restarted() -> Fake {
+        let owner = if QUIT.load(std::sync::atomic::Ordering::Relaxed) { 99 } else { OWNER };
+        let mut tree = Tree::default();
+        for (pid, parent) in [(owner, 1), (20, owner), (30, owner)] {
+            tree.insert(pid, parent);
+        }
+        Fake { tree, ttys: HashMap::from([(20, T1), (30, T2)]), names: HashMap::from([(99, "iterm2")]) }
+    }
+
+    #[test]
+    fn a_session_the_next_terminal_shows_again_is_learned_by_its_new_window() {
+        let (out, reports) = channel();
+        let atime = |tty| Some(if tty == T1 { *READ.lock().unwrap() } else { 60.0 });
+        let tx = spawn(out, Hooks { scan: restarted, atime, typed: |_| true });
+        let next = || reports.recv_timeout(Duration::from_secs(5)).expect("a report").unwrap().sessions;
+        for (owner, window) in [(OWNER, W1), (99, W2)] {
+            QUIT.store(owner == 99, std::sync::atomic::Ordering::Relaxed);
+            tx.send(Some(Foreground { pid: owner, wclass: String::new(), title: String::new(), sessions: Vec::new(), window })).unwrap();
+            assert_eq!(next(), vec![owner]);
+            *READ.lock().unwrap() = now() + 3.0;
+            assert_eq!(next(), vec![20]);
+        }
     }
 
     static TIMES: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([50.0, 60.0]);
