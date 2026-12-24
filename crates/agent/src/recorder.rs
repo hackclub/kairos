@@ -473,6 +473,7 @@ impl Recorder {
             Msg::PresenceReady => {
                 diag!("kairosd: presence detection active");
                 self.active = true;
+                crate::wsl::set_present(true);
                 self.stop_input();
                 self.start_presence();
             }
@@ -481,23 +482,27 @@ impl Recorder {
             Msg::Input(t) if !self.paused() => {
                 self.input.push(t);
                 crate::frames::saw_input(t);
+                crate::wsl::saw_input(t);
             }
             // A reading only shows the newest input, so a key press that a mouse move overtook arrives here alone.
             Msg::Keys(t) if !self.paused() => {
                 self.keys.push(t);
                 self.input.push(t);
                 crate::frames::saw_input(t);
+                crate::wsl::saw_input(t);
             }
             Msg::Injected(t) if !self.paused() => self.injected.push(t),
             Msg::Input(_) | Msg::Keys(_) | Msg::Injected(_) => {}
             Msg::PresenceLost => {
                 self.stop();
                 self.active = false;
+                crate::wsl::set_present(false);
                 self.stop_input();
                 self.next_present = None;
             }
             Msg::Resumed => {
                 self.active = true;
+                crate::wsl::set_present(true);
                 self.start_presence();
             }
             Msg::Idled => {

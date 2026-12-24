@@ -28,6 +28,8 @@ pub use macos::{classify, godot_holds, process_cwd, spawn};
 #[allow(unused_imports)]
 pub use windows::{classify, godot_holds, process_cwd, spawn};
 #[cfg(windows)]
+pub(crate) use windows::idle_ms;
+#[cfg(windows)]
 pub use windows_capture::{capture, pointer, pointer_every};
 
 /// A picture of the window in front for frames, None when `window` of `pid` is no longer in front.
