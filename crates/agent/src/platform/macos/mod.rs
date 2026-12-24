@@ -39,7 +39,7 @@ pub fn godot_holds(dir: &Path) -> bool {
 }
 
 pub fn spawn(sinks: Sinks) -> Backends {
-    let hooks = ttys::Hooks { scan: procs::LibProc::scan, atime: procs::tty_atime, typed: typed_within };
+    let hooks = ttys::Hooks { scan: procs::LibProc::scan, atime: procs::tty_atime, typed: typed_within, read: None };
     let foreground = ttys::spawn(sinks.foreground, hooks);
     thread::spawn(move || focus(foreground));
     let idle = if spawn_idle(sinks.events) { "cgeventsource" } else { "none" };

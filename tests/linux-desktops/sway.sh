@@ -12,6 +12,7 @@ wait_for sh -c 'ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock'
 check sway_focus_follows_focused_windows
 check sway_found_before_its_own_socket_keeps_its_own_backend
 check ext_idle_notify_reports_idle
+check a_playing_video_is_nobodys_input
 check supervisor_selects_the_desktops_backends KAIROS_EXPECT_BACKENDS=sway,ext-idle-notify
 
 foot -a probe sleep 600 &
