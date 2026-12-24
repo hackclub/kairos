@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kairos_core::sources::wsl::{distro_root, windows_path, Copied, Wsl};
-use kairos_core::sources::{claude, codex, opencode, Source};
+use kairos_core::sources::{antigravity, claude, codex, opencode, Source};
 use serde_json::Value;
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -168,8 +168,8 @@ fn file_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect()
 }
 
-/// Claude Code, Codex and OpenCode as they keep their logs in a Linux home. OpenCode's database is read from a copy in
-/// `copies`.
+/// Claude Code, Codex, OpenCode and Antigravity as they keep their logs in a Linux home. OpenCode's database is read from
+/// a copy in `copies`.
 fn readers(distro: &str, home: &str, copies: &Path) -> Vec<Box<dyn Source>> {
     let Some(win) = windows_path(&distro_root(distro), home) else { return Vec::new() };
     let db = [".local", "share", "opencode", "opencode.db"].iter().fold(win.clone(), |p, c| p.join(c));
@@ -179,6 +179,7 @@ fn readers(distro: &str, home: &str, copies: &Path) -> Vec<Box<dyn Source>> {
         inside(Box::new(claude::Claude::in_wsl(vec![win.join(".claude").join("projects")], distro_root(distro)))),
         inside(Box::new(codex::Codex::without_t3(vec![win.join(".codex").join("sessions")]))),
         inside(Box::new(Copied::new(db, copy.clone(), Box::new(opencode::OpenCode::new(copy))))),
+        inside(Box::new(antigravity::Antigravity::in_wsl(vec![win.join(".gemini").join("antigravity-cli")]))),
     ]
 }
 
@@ -267,6 +268,7 @@ mod tests {
                 ("claude_code@wsl:Ubuntu:/home/ada", "claude-code"),
                 ("codex@wsl:Ubuntu:/home/ada", "codex"),
                 ("opencode@wsl:Ubuntu:/home/ada", "opencode"),
+                ("antigravity@wsl:Ubuntu:/home/ada", "antigravity"),
             ]
         );
     }
