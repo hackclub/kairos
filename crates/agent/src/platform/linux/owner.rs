@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
@@ -34,6 +35,8 @@ const RESCAN: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(3600);
 // How long a program can take from its start to its first window.
 const FRESH: f64 = 30.0;
+
+const INFO_MAX: u64 = 64 * 1024;
 
 const INTERPRETERS: &[&str] = &["python", "python2", "python3", "java", "node", "bash", "sh", "dash", "perl", "ruby", "gjs"];
 const SANDBOX: &[&str] = &["bwrap", "flatpak", "xdg-dbus-proxy", "sh", "bash"];
@@ -403,7 +406,18 @@ fn started(pid: u32) -> Option<f64> {
 
 /// The app id in the file Flatpak puts at the root of every sandbox.
 fn flatpak(pid: u32) -> Option<String> {
-    let info = fs::read_to_string(format!("/proc/{pid}/root/.flatpak-info")).ok()?;
+    flatpak_app(Path::new(&format!("/proc/{pid}/root/.flatpak-info")))
+}
+
+/// Any container can have a file of that name, so it may be a pipe nobody writes to, or huge.
+fn flatpak_app(path: &Path) -> Option<String> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut info = Vec::new();
+    file.take(INFO_MAX).read_to_end(&mut info).ok()?;
+    let info = String::from_utf8_lossy(&info);
     let app = info.split("[Application]").nth(1)?.lines().skip(1).take_while(|l| !l.starts_with('[')).find_map(|l| l.strip_prefix("name="))?;
     Some(app.trim().to_string())
 }
@@ -841,6 +855,37 @@ mod tests {
         let procs = [proc(40, 1, 480.0, "wl-copy"), proc(41, 1, 481.0, "wl-paste"), proc(50, 1, 500.0, "mygame-bin")];
         assert_eq!(newcomer(&procs, &HashSet::from([40, 41, 50]), &HashSet::from([50]), Some(501.0)), Owner::Unknown, "the game's second window");
         assert_eq!(newcomer(&procs, &HashSet::from([40, 41, 50]), &HashSet::new(), Some(501.0)), Owner::Is(50));
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("kairos-owner-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_flatpak_info_file_is_only_read_when_it_is_one() {
+        let dir = Folder::new("flatpak");
+        let (real, huge, pipe) = (dir.0.join("real"), dir.0.join("huge"), dir.0.join("pipe"));
+        fs::write(&real, "[Application]\nname=org.gnome.Builder\nruntime=x\n[Context]\nname=no\n").unwrap();
+        assert_eq!(flatpak_app(&real).as_deref(), Some("org.gnome.Builder"));
+        fs::write(&huge, format!("{}[Application]\nname=late\n", "x\n".repeat(INFO_MAX as usize))).unwrap();
+        assert_eq!(flatpak_app(&huge), None);
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (tx, rx) = channel();
+        thread::spawn(move || tx.send(flatpak_app(&pipe)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None), "a pipe nobody writes to");
     }
 
     #[test]
