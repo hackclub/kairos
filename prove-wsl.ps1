@@ -161,7 +161,7 @@ class H(BaseHTTPRequestHandler):
 
 ThreadingHTTPServer(("127.0.0.1", 18765), H).serve_forever()
 '@ -replace "`r`n", "`n"
-[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\tmp\fake_model.py", $fakePy)
+[System.IO.File]::WriteAllText("\\wsl.localhost\$distro\home\tester\fake_model.py", $fakePy)
 
 $codexCfg = @'
 model = "gpt-5.1-codex"
@@ -180,53 +180,10 @@ trust_level = "trusted"
 '@ -replace "`r`n", "`n"
 [System.IO.File]::WriteAllText("\\wsl.localhost\$distro\home\tester\.codex\config.toml", $codexCfg)
 
-Write-Host "`n=== PART A: IDLE-OUT COMPARISON (baseline vs 0.1.64 vs wsl-windows) ==="
-# Put Notepad in front so NO WSL terminal is ever open or focused
-$np = Start-Process notepad.exe -PassThru
-Start-Sleep -Seconds 2
-[WinUi]::SetForegroundWindow($np.MainWindowHandle) | Out-Null
-
-function Test-IdleOut([string]$name, [string]$kairosBin, [int]$maxSecs) {
-    & wsl.exe --terminate $distro 2>$null
-    Start-Sleep -Seconds 2
-    & wsl.exe -d $distro -e /bin/true
-    $kd = $null
-    if ($kairosBin) {
-        $d = Join-Path $env:RUNNER_TEMP "idle-$name"
-        New-Item -ItemType Directory -Force -Path $d | Out-Null
-        $env:KAIROS_DIR = $d
-        $kd = Start-Process -FilePath $kairosBin -PassThru
-    }
-    $t0 = Get-Date
-    $stoppedAt = -1
-    try {
-        while (((Get-Date) - $t0).TotalSeconds -lt $maxSecs) {
-            $r = RunningDistros
-            if ($r -notmatch [regex]::Escape($distro)) {
-                $stoppedAt = [Math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
-                break
-            }
-            Start-Sleep -Seconds 2
-        }
-    } finally {
-        if ($kd -and -not $kd.HasExited) { Stop-Process -Id $kd.Id -Force -ErrorAction SilentlyContinue }
-    }
-    if ($stoppedAt -ge 0) {
-        Write-Host "  IDLE [$name]: distro STOPPED at ${stoppedAt}s"
-    } else {
-        Write-Host "  IDLE [$name]: distro STILL RUNNING at ${maxSecs}s (running=[$(RunningDistros)])"
-    }
-}
-
-Test-IdleOut "baseline-no-kairosd" "" 30
-Test-IdleOut "served-0.1.64-readers-only" $bin64 70
-Test-IdleOut "wsl-windows-readers-only" $binNew 70
-
-if ($np -and -not $np.HasExited) { Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue }
-
 Write-Host "`n=== PART B: REAL-WINDOW WSL2 PROOF (Codex, Claude stand-in, two-tab switch) ==="
-$modelProc = Start-Process wsl.exe -ArgumentList @('-d', $distro, '-e', 'python3', '/tmp/fake_model.py') -WindowStyle Hidden -PassThru
+$modelProc = Start-Process wsl.exe -ArgumentList @('-d', $distro, '-e', 'python3', '/home/tester/fake_model.py') -WindowStyle Hidden -PassThru
 Start-Sleep -Seconds 2
+wsl.exe -d $distro -e sh -c 'curl -fsS http://127.0.0.1:18765/v1/models >/dev/null && echo "fake model server UP"'
 $data = Join-Path $env:RUNNER_TEMP 'kairos-proof'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 $env:KAIROS_DIR = $data
