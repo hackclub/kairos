@@ -34,31 +34,47 @@ async fn user_id(st: &St, h: &HeaderMap, q: &KeyQ) -> Res<i64> {
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(|x| x.chars().take(200).collect())
+    v.get(k).and_then(Value::as_str).map(|x| x.chars().filter(|c| *c != '\0').take(200).collect()).filter(|x: &String| !x.is_empty())
 }
 
+/// wakatime-cli sends 10 at once and the browser plugin 25; more than this is a plugin gone wrong. The same as on the device.
+const MAX_HEARTBEATS: usize = 1000;
+
 async fn store(st: &St, uid: i64, ua: Option<&str>, beats: &[Value]) -> Res<Vec<(Value, u16)>> {
-    let c = st.pool.get().await?;
     let ed = ua.and_then(kairos_core::wakatime::editor);
     let mut out = Vec::with_capacity(beats.len());
-    for b in beats {
+    let (mut times, mut entities, mut projects, mut languages, mut branches, mut categories, mut writes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, b) in beats.iter().enumerate() {
+        if i >= MAX_HEARTBEATS {
+            out.push((json!({ "error": "too many heartbeats in one request" }), 400));
+            continue;
+        }
         let Some(time) = b.get("time").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0) else {
             out.push((json!({ "error": "missing time" }), 400));
             continue;
         };
+        out.push((json!({ "data": { "id": format!("{uid}-{time}"), "time": time } }), 201));
         if kairos_core::wakatime::from_agent(b) {
-            out.push((json!({ "data": { "id": format!("{uid}-{time}"), "time": time } }), 201));
             continue;
         }
-        let entity_hash = hash(&s(b, "entity").unwrap_or_default());
-        let is_write = b.get("is_write").and_then(Value::as_bool).unwrap_or(false);
+        times.push(time);
+        entities.push(hash(&s(b, "entity").unwrap_or_default()));
+        projects.push(s(b, "project"));
+        languages.push(s(b, "language"));
+        branches.push(s(b, "branch"));
+        categories.push(s(b, "category"));
+        writes.push(b.get("is_write").and_then(Value::as_bool).unwrap_or(false));
+    }
+    if !times.is_empty() {
+        let c = st.pool.get().await?;
         c.execute(
-            "INSERT INTO heartbeats (user_id, time, entity_hash, project, language, editor, branch, category, is_write)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
-            &[&uid, &time, &entity_hash, &s(b, "project"), &s(b, "language"), &ed, &s(b, "branch"), &s(b, "category"), &is_write],
+            "INSERT INTO heartbeats (user_id, editor, time, entity_hash, project, language, branch, category, is_write)
+             SELECT $1, $2, * FROM UNNEST($3::float8[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bool[])
+             ON CONFLICT DO NOTHING",
+            &[&uid, &ed, &times, &entities, &projects, &languages, &branches, &categories, &writes],
         )
         .await?;
-        out.push((json!({ "data": { "id": format!("{uid}-{time}"), "time": time } }), 201));
     }
     Ok(out)
 }

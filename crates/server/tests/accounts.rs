@@ -56,6 +56,41 @@ async fn fill(app: &TestApp, b: &mut Browser<'_>) -> (String, String) {
 }
 
 #[tokio::test]
+async fn a_request_stores_at_most_1000_heartbeats_and_answers_each() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let key = editor_key(&mut b).await;
+    let mut beats: Vec<Value> = (0..1003)
+        .map(|i| json!({ "time": 1_773_000_000.0 + f64::from(i), "entity": "/home/ada/acme/main.rs", "project": "acme", "language": "Rust", "branch": "main", "category": "coding", "is_write": i == 5 }))
+        .collect();
+    beats[1] = json!({ "entity": "/home/ada/acme/main.rs" });
+    beats[2] = beats[0].clone();
+    beats[3]["project"] = json!("ac\0me");
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/hackatime/v1/users/current/heartbeats.bulk")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(header::USER_AGENT, "wakatime/v1.102.1 (linux) go1.22.5 vscode/1.95.0 vscode-wakatime/24.6.2")
+        .body(Body::from(Value::Array(beats).to_string()))
+        .unwrap();
+    let res = app.send(req).await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.body);
+    let codes: Vec<u64> = res.json()["responses"].as_array().unwrap().iter().map(|r| r[1].as_u64().unwrap()).collect();
+    assert_eq!(codes.len(), 1003);
+    let refused: Vec<usize> = (0..codes.len()).filter(|&i| codes[i] != 201).collect();
+    assert_eq!(refused, [1, 1000, 1001, 1002]);
+    let c = app.st.pool.get().await.unwrap();
+    assert_eq!(c.query_one("SELECT count(*) FROM heartbeats", &[]).await.unwrap().get::<_, i64>(0), 998);
+    let same = "SELECT count(*) FROM heartbeats WHERE project = 'acme' AND language = 'Rust' AND branch = 'main' AND category = 'coding' AND editor = 'vscode'";
+    assert_eq!(c.query_one(same, &[]).await.unwrap().get::<_, i64>(0), 998);
+    let write = c.query_one("SELECT time FROM heartbeats WHERE is_write", &[]).await.unwrap();
+    assert_eq!(write.get::<_, f64>(0), 1_773_000_005.0);
+    drop(c);
+    app.finish().await;
+}
+
+#[tokio::test]
 async fn editor_keys_are_uuids_and_rotate() {
     let app = TestApp::new().await;
     let mut b = app.browser();
