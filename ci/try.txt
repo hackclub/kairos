@@ -1,5 +1,1 @@
-vscode latest
-vscode latest
-vscode latest
-claude-code latest vscode
-codex latest vscode
+opencode-desktop latest
