@@ -247,10 +247,6 @@ fn typed(root: &Path, ts: f64) -> bool {
     })
 }
 
-// Each run logs "Language server version: X" near its top to cli.log (a link to its newest run's log). The apps run agy
-// too since 2.x; before that the app logged to language_server.log in its settings folder. T3 Code's runs each log to
-// log/acp-server-<started>.log. That is the version running when the prompt is read, the prompt's own unless it waited
-// in the transcript for kairosd to start.
 fn newest_log(root: &Path, prefix: &str) -> Option<PathBuf> {
     fs::read_dir(root.join("log"))
         .into_iter()
@@ -261,6 +257,10 @@ fn newest_log(root: &Path, prefix: &str) -> Option<PathBuf> {
         .max()
 }
 
+// Each run logs "Language server version: X" near its top to cli.log (a link to its newest run's log). The apps run agy
+// too since 2.x; before that the app logged to language_server.log in its settings folder. T3 Code's runs each log to
+// log/acp-server-<started>.log. That is the version running when the prompt is read, the prompt's own unless it waited
+// in the transcript for kairosd to start.
 fn version(root: &Path) -> Option<String> {
     const MARK: &str = "Language server version: ";
     let mut logs = vec![root.join("cli.log")];
