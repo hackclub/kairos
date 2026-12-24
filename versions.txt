@@ -59,3 +59,11 @@ antigravity latest subagent
 codex latest queued
 fx latest queued
 fx latest subagent
+t3code latest remote
+t3code-codex latest remote
+t3code-opencode latest remote
+t3code latest account
+t3code-codex latest account
+opencode 1.x fork
+opencode 2.x fork
+claude-code latest remote-control

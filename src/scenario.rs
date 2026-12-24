@@ -10,6 +10,24 @@ pub enum Act {
     Asked { cmd: &'static str },
     /// The agent hands `task` to one subagent, which writes a file and answers with `say`.
     Spawn { task: &'static str, path: &'static str, content: &'static str, say: &'static str },
+    /// The agent sends `message` to another T3 Code thread, with the tool T3 gives its agents. The model fills in `thread`.
+    Send { message: &'static str, thread: &'static str },
+}
+
+/// Who sends a turn's prompt, in the `remote` scenario.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum From {
+    /// Typed in the app's own window.
+    #[default]
+    Here,
+    Phone,
+    /// The phone starts a new thread with it.
+    PhoneThread,
+    /// A browser on another computer.
+    Web,
+    /// The agent of the turn before.
+    Agent,
+    Schedule,
 }
 
 #[derive(Default)]
@@ -31,6 +49,11 @@ pub struct Turn {
     /// Typed and sent while the turn before it is still working, so the harness queues it. The queued prompts of a turn are
     /// answered together, by the script of the last of them.
     pub queued: bool,
+    pub from: From,
+    /// The session is forked before this turn, which goes to the fork (OpenCode).
+    pub fork: bool,
+    /// The app gets a second account before this turn, which starts a thread on it (T3 Code).
+    pub account: bool,
 }
 
 pub struct Scenario {
@@ -80,6 +103,7 @@ impl Turn {
                 }
                 Act::Shell { cmd } => commits += usize::from(cmd.contains("git commit")),
                 Act::Asked { .. } => asks += 1,
+                Act::Send { .. } => {}
             }
         }
         let mut files = own;
@@ -119,7 +143,7 @@ impl Scenario {
                         *f = f.replacen(old, new, 1);
                     }
                 }
-                Act::Shell { .. } | Act::Asked { .. } => {}
+                Act::Shell { .. } | Act::Asked { .. } | Act::Send { .. } => {}
             }
         }
         files
@@ -360,4 +384,128 @@ pub fn app() -> Scenario {
     let mut s = basic();
     s.turns.truncate(5);
     Scenario { name: "app", turns: s.turns }
+}
+
+const HELLO: &str = "def greet(name):\n    return \"hello \" + name\n\n\nprint(greet(\"world\"))\n";
+
+/// One T3 Code thread that gets prompts from everywhere T3 can send one: the app here, a paired phone, a browser on
+/// another computer, another thread's agent and a schedule.
+pub fn remote() -> Scenario {
+    const FOR_THE_OTHER: &str = "the other thread asks you to stage whatever is left over";
+    Scenario {
+        name: "remote",
+        turns: vec![
+            Turn {
+                prompt: "please write a small hello program in python, then commit it",
+                acts: vec![Act::Write { path: "hello.py", content: HELLO }, Act::Shell { cmd: "git add -A" }, Act::Shell { cmd: "git commit -m \"add hello\"" }],
+                say: "Done. I wrote hello.py and committed it, so the project now has a small program that greets the world when you run it.",
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "i am on the bus now, put the names in a module called names please",
+                acts: vec![Act::Write { path: "names.py", content: "NAMES = [\"kairos\", \"lab\"]\n" }],
+                say: "The names are in names.py now.",
+                from: From::Phone,
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "start a second thread and have it tell the first one to stage its files",
+                acts: vec![Act::Send { message: FOR_THE_OTHER, thread: "" }],
+                say: "I told the other thread.",
+                from: From::PhoneThread,
+                ..Turn::default()
+            },
+            Turn { prompt: FOR_THE_OTHER, acts: vec![Act::Shell { cmd: "git add -A" }], say: "Everything is staged.", from: From::Agent, ..Turn::default() },
+            Turn {
+                prompt: "nightly check, look at what is staged and say so",
+                acts: vec![Act::Shell { cmd: "git status --short" }],
+                say: "Only names.py is staged.",
+                from: From::Schedule,
+                ..Turn::default()
+            },
+            Turn { prompt: "still on my phone, what does hello.py print when it runs?", say: "It greets the world on one line.", from: From::Phone, ..Turn::default() },
+            Turn { prompt: "now from the browser on my other laptop, is anything left to commit?", say: "Yes, names.py is staged.", from: From::Web, ..Turn::default() },
+            Turn { prompt: "back at my desk, commit that please", acts: vec![Act::Shell { cmd: "git commit -m \"add names\"" }], say: "Committed.", restart: true, ..Turn::default() },
+        ],
+    }
+}
+
+/// The same scenario with only the turns a person sent.
+pub fn by_people(all: &Scenario) -> Scenario {
+    let turns = all.turns.iter().filter(|t| !matches!(t.from, From::Agent | From::Schedule));
+    let turns = turns.map(|t| Turn { prompt: t.prompt, paste: t.paste, acts: t.acts.clone(), say: t.say, from: t.from, ..Turn::default() }).collect();
+    Scenario { name: all.name, turns }
+}
+
+/// T3 Code with a second account of the same agent, added after two turns on the first. The turns on it touch no file the
+/// first one wrote, which the agent there hasn't read.
+pub fn account() -> Scenario {
+    let mut turns = basic().turns;
+    turns.truncate(2);
+    turns[1].wait = 0;
+    turns.extend([
+        Turn {
+            prompt: "this is my work account, write a short todo list in todo.md",
+            acts: vec![Act::Write { path: "todo.md", content: "- read the docs\n- try the lab\n" }],
+            say: "Wrote todo.md.",
+            account: true,
+            ..Turn::default()
+        },
+        Turn {
+            prompt: "swap the second item for two new ones",
+            acts: vec![Act::Edit { path: "todo.md", old: "- try the lab", new: "- try the lab again\n- ship it" }],
+            say: "Swapped it.",
+            ..Turn::default()
+        },
+        Turn {
+            prompt: "commit all of that please",
+            acts: vec![Act::Shell { cmd: "git add -A" }, Act::Shell { cmd: "git commit -m \"add todo\"" }],
+            say: "Committed.",
+            restart: true,
+            ..Turn::default()
+        },
+    ]);
+    Scenario { name: "account", turns }
+}
+
+/// What the second account did before T3 Code knew it, in a project of its own.
+pub fn before_account() -> Scenario {
+    Scenario {
+        name: "before the account",
+        turns: vec![
+            Turn { prompt: "write an old note in old.md", acts: vec![Act::Write { path: "old.md", content: "- an old note\n" }], say: "Wrote old.md.", ..Turn::default() },
+            Turn { prompt: "what does the old note say?", say: "It says it is an old note.", ..Turn::default() },
+        ],
+    }
+}
+
+/// A session forked after three turns. The fork starts with copies of them, which are not new prompts.
+pub fn fork() -> Scenario {
+    let mut turns = basic().turns;
+    turns.truncate(3);
+    turns[1].wait = 0;
+    turns.extend([
+        Turn {
+            prompt: "in this fork, try a module called other instead",
+            acts: vec![Act::Write { path: "other.py", content: "OTHER = [\"kairos\"]\n" }],
+            say: "The fork has other.py.",
+            fork: true,
+            ..Turn::default()
+        },
+        Turn {
+            prompt: "commit that please",
+            acts: vec![Act::Shell { cmd: "git add -A" }, Act::Shell { cmd: "git commit -m \"add other\"" }],
+            say: "Committed.",
+            restart: true,
+            ..Turn::default()
+        },
+        Turn {
+            prompt: "add one last module in the fork",
+            acts: vec![Act::Write { path: "last.py", content: "LAST = \"fork\"\n" }],
+            say: "Added last.py.",
+            reopen: true,
+            ..Turn::default()
+        },
+    ]);
+    Scenario { name: "fork", turns }
 }

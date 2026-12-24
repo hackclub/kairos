@@ -35,6 +35,11 @@ struct State {
     problems: Vec<String>,
     reads_first: bool,
     renames_calls: bool,
+    /// Every turn has a lane of its own and a request is for the turn whose prompt it carries, for sessions that overlap in
+    /// one project.
+    by_text: bool,
+    /// The T3 Code thread `Act::Send` sends to.
+    thread: &'static str,
     /// Subagent tools whose schema the requests file already shows.
     schemas: Vec<String>,
 }
@@ -59,7 +64,7 @@ impl Model {
     pub fn start(scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
         let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
         let port = server.server_addr().to_ip().ok_or_else(|| anyhow!("the model server has no port"))?.port();
-        let state = Arc::new(Mutex::new(State { lanes: Vec::new(), requests: Vec::new(), problems: Vec::new(), reads_first: false, renames_calls: false, schemas: Vec::new() }));
+        let state = Arc::new(Mutex::new(State { lanes: Vec::new(), requests: Vec::new(), problems: Vec::new(), reads_first: false, renames_calls: false, by_text: false, thread: "", schemas: Vec::new() }));
         let shared = state.clone();
         thread::spawn(move || {
             for req in server.incoming_requests() {
@@ -79,6 +84,25 @@ impl Model {
         Ok(Model { port: self.port, state: self.state.clone(), lane: s.lanes.len() - 1 })
     }
 
+    /// A server that tells the scenario's turns apart by their prompts, so none has to be armed.
+    pub fn by_text(scenario: Arc<Scenario>, project: PathBuf) -> Result<Model> {
+        let model = Model::start(scenario.clone(), project.clone())?;
+        for _ in 1..scenario.turns.len() {
+            model.add(scenario.clone(), project.clone())?;
+        }
+        let mut s = model.state.lock().unwrap();
+        s.by_text = true;
+        for (i, l) in s.lanes.iter_mut().enumerate() {
+            l.turn = Some(i);
+        }
+        drop(s);
+        Ok(model)
+    }
+
+    pub fn send_to(&self, thread: &str) {
+        self.state.lock().unwrap().thread = thread.to_string().leak();
+    }
+
     /// Reads each file before editing it, for a harness that won't edit one it hasn't read.
     pub fn reads_first(self, on: bool) -> Model {
         self.state.lock().unwrap().reads_first = on;
@@ -93,11 +117,15 @@ impl Model {
     }
 
     pub fn arm(&self, turn: usize) {
-        self.state.lock().unwrap().lanes[self.lane].turn = Some(turn);
+        let mut s = self.state.lock().unwrap();
+        if !s.by_text {
+            s.lanes[self.lane].turn = Some(turn);
+        }
     }
 
     pub fn said(&self, turn: usize) -> bool {
-        self.state.lock().unwrap().lanes[self.lane].said[turn]
+        let s = self.state.lock().unwrap();
+        s.lanes[if s.by_text { turn } else { self.lane }].said[turn]
     }
 
     pub fn waiting(&self, turn: usize) -> bool {
@@ -146,6 +174,17 @@ fn route(state: &Mutex<State>, raw: &str) -> Option<usize> {
     }
 }
 
+/// The turn whose prompt a request's person said last.
+fn turn_said(state: &Mutex<State>, body: &Value) -> Option<usize> {
+    let s = state.lock().unwrap();
+    let turns = &s.lanes[0].scenario.turns;
+    let list = body["messages"].as_array().or(body["input"].as_array())?;
+    list.iter().rev().filter(|m| m["role"] == "user").find_map(|m| {
+        let said = m["content"].to_string();
+        turns.iter().position(|t| said.contains(t.prompt))
+    })
+}
+
 fn join_path(project: &Path, rel: &str) -> String {
     let p = project.to_string_lossy();
     if p.starts_with('/') {
@@ -171,6 +210,7 @@ fn plan(state: &Mutex<State>, lane: Option<usize>, main: bool, answered: &[Strin
     };
     let scenario = s.lanes[lane].scenario.clone();
     match scenario.turns[turn].acts.get(step) {
+        Some(Act::Send { message, .. }) => Plan::Act(format!("lab_{turn}_{step}"), Act::Send { message, thread: s.thread }),
         Some(act) => Plan::Act(format!("lab_{turn}_{step}"), *act),
         None if scenario.turns[turn].interrupt => {
             s.lanes[lane].stalled[turn] = true;
@@ -280,6 +320,17 @@ fn spawn_args(tool: &Value, task: &str) -> Value {
     args
 }
 
+/// T3 Code's tool for sending to a thread. Each agent puts its own prefix on the name.
+const SEND: &str = "t3_thread_send";
+
+fn send_args(message: &str, thread: &str) -> Value {
+    json!({ "threadId": thread, "message": message, "mode": "queue" })
+}
+
+fn send_tool(tools: &[Value]) -> Option<&Value> {
+    tools.iter().find(|t| t["name"].as_str().is_some_and(|n| n.ends_with(SEND)))
+}
+
 fn takes(props: &Value, key: &str, value: &str) -> bool {
     props[key]["enum"].as_array().is_some_and(|e| e.iter().any(|v| v == value))
 }
@@ -317,6 +368,11 @@ fn anthropic(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &s
                 Act::Write { path, content } => ("Write".to_string(), json!({ "file_path": file(path), "content": content })),
                 Act::Edit { path, old, new } => ("Edit".to_string(), json!({ "file_path": file(path), "old_string": old, "new_string": new })),
                 Act::Shell { cmd } | Act::Asked { cmd } => ("Bash".to_string(), json!({ "command": cmd, "description": "Run the scripted command" })),
+                // Claude Code knows the tool by name also when it kept its schema back.
+                Act::Send { message, thread } => {
+                    let name = send_tool(&tools).and_then(|t| t["name"].as_str()).unwrap_or("mcp__t3-code__t3_thread_send");
+                    (name.to_string(), send_args(message, thread))
+                }
                 Act::Spawn { task, .. } => match ["Agent", "Task"].iter().find_map(|n| tools.iter().find(|t| t["name"] == *n)) {
                     Some(t) => (t["name"].as_str().unwrap_or("Agent").to_string(), spawn_args(t, task)),
                     None => {
@@ -429,6 +485,20 @@ fn spawn_item(tools: &[Value], id: &str, task: &str, input: &[Value]) -> Option<
     Some(call(wait, format!("call_{id}"), args))
 }
 
+fn send_item(tools: &[Value], call_id: &str, message: &str, thread: &str) -> Option<Value> {
+    let args = send_args(message, thread);
+    if code_mode(tools) {
+        let find = format!("const n = ALL_TOOLS.map(t => t.name).find(n => n.endsWith({SEND:?}));");
+        return Some(exec_item(call_id, format!("{find}\ntext(await tools[n]({args}));\n")));
+    }
+    let tool = send_tool(tools)?;
+    let mut item = json!({ "type": "function_call", "name": tool["name"], "arguments": args.to_string(), "call_id": call_id });
+    if !tool["namespace"].is_null() {
+        item["namespace"] = tool["namespace"].clone();
+    }
+    Some(item)
+}
+
 fn patch_item(tools: &[Value], call_id: &str, patch: &str, project: &Path) -> Option<Value> {
     if code_mode(tools) {
         return Some(exec_item(call_id, format!("const r = await tools.apply_patch({});\ntext(r);\n", json!(patch))));
@@ -502,6 +572,7 @@ fn responses(state: &Mutex<State>, lane: Option<usize>, body: &Value, side: bool
                 }
                 Act::Shell { cmd } | Act::Asked { cmd } => shell_item(&tools, &call_id, cmd, &project),
                 Act::Spawn { task, .. } => spawn_item(&tools, &id, task, &input),
+                Act::Send { message, thread } => send_item(&tools, &call_id, message, thread),
             };
             // Copilot CLI offers its chat completions tools here too.
             let item = item.or_else(|| {
@@ -553,8 +624,11 @@ fn chat_call(tools: &[Value], act: Act, project: &Path) -> Option<(Value, Value)
         let tool = find(&["task", "subagent", "invoke_subagent"])?;
         return Some((tool["name"].clone(), spawn_args(tool, task)));
     }
+    if let Act::Send { message, thread } = act {
+        return Some((send_tool(tools)?["name"].clone(), send_args(message, thread)));
+    }
     let (tool, wants): (&Value, Vec<(&[&str], Value)>) = match act {
-        Act::Spawn { .. } => return None,
+        Act::Spawn { .. } | Act::Send { .. } => return None,
         Act::Write { path, content } => (find(&["write", "write_file", "create"])?, vec![(PATH, file(path)), (&["content", "Content", "file_text"], json!(content))]),
         Act::Edit { path, old, new } => (
             find(&["edit", "edit_file", "replace", "str_replace"])?,
@@ -742,7 +816,8 @@ fn handle(state: &Mutex<State>, mut req: Request) {
         }
     }
     let path = url.split('?').next().unwrap_or_default();
-    let lane = route(state, &raw);
+    let by_text = state.lock().unwrap().by_text;
+    let lane = if by_text { turn_said(state, &body) } else { route(state, &raw) };
     let newest = newest_user(&body);
     let (ctype, out, note) = if *req.method() != Method::Post {
         ("application/json", json!({ "object": "list", "data": [] }).to_string(), "get".to_string())

@@ -35,7 +35,7 @@ fn secs(list: &[Span]) -> f64 {
 /// typing gets credit, in the project, and nothing comes long after they last touched anything while the agent worked.
 /// Only time kairosd could see counts as owed: it writes what it saw once a minute, so the minute before it was
 /// stopped is lost.
-fn read(kd: &Path, problems: &mut Vec<String>) -> Result<Vec<Event>> {
+pub fn read(kd: &Path, problems: &mut Vec<String>) -> Result<Vec<Event>> {
     let mut files: Vec<PathBuf> = fs::read_dir(kd)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
     files.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl")));
     files.sort();
@@ -64,6 +64,11 @@ pub fn show(kd: &Path) -> Result<()> {
         eprintln!("{p}");
     }
     Ok(())
+}
+
+/// All but what a prompt sent from a phone or the web earns, which nobody types here.
+fn here(credits: &[Credit]) -> Vec<Span> {
+    union(credits.iter().filter(|c| c.class.as_str() != "remote").map(|c| (c.start, c.end)).collect())
 }
 
 /// Credit long after the person last touched anything.
@@ -150,7 +155,7 @@ pub fn check_windows(kd: &Path, shown: &[Shown], person: &Person) -> Result<(Vec
             problems.push(format!("{s:.0} s of credit was {what} while another window was in front (from +{at:.0} s)"));
         }
     }
-    hands_off(&union(credits.iter().map(|c| (c.start, c.end)).collect()), person, &mut problems);
+    hands_off(&here(&credits), person, &mut problems);
     let busy = meet(&union(person.busy_times()), &seen(&events));
     for (p, span, what) in owed {
         let want = secs(&meet(&busy, &[span]));
@@ -200,7 +205,7 @@ pub fn check(kd: &Path, harness: &str, project: &str, person: &Person, closed: &
         problems.push(format!("{s:.0} s of credit was {what}, the person worked in {project}"));
     }
 
-    hands_off(&credited, person, &mut problems);
+    hands_off(&here(&credits), person, &mut problems);
     let owed = meet(&union(person.busy_times()), &seen(&events));
     let mine = |name: &str| -> Vec<&Event> { events.iter().filter(|e| e.harness.as_deref() == Some(harness) && e.kind.name() == name).collect() };
     let (prompts, replies) = (mine("prompt"), mine("reply_done"));

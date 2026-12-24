@@ -5,6 +5,7 @@ mod model;
 mod over;
 mod pane;
 mod person;
+mod remote;
 mod scenario;
 mod term;
 mod two;
@@ -29,7 +30,7 @@ use scenario::{Act, Scenario, Turn, Want};
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|two|tmux|screen|wsl|ssh|mosh|ssh-tmux|ssh-screen|ssh-shared|wsl-ssh] [--work DIR] [--save DIR] [--real-home] [--window] [--quick]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|fork|remote|account|remote-control|two|tmux|screen|wsl|ssh|mosh|ssh-tmux|ssh-screen|ssh-shared|wsl-ssh] [--work DIR] [--save DIR] [--real-home] [--window] [--quick]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -215,6 +216,9 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
             done.closed.push((closing, now()));
             person.busy(true);
         }
+        if turn.fork {
+            fork(term, person)?;
+        }
         if !turn.queued {
             model.arm(i);
             term.type_text(turn.prompt)?;
@@ -298,6 +302,31 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, scenario: &Scenario, perso
         sleep(Duration::from_secs(4));
     }
     Ok(done)
+}
+
+/// OpenCode's /fork, whose first choice is the whole session.
+fn fork(term: &mut Term, person: &Person) -> Result<()> {
+    let shows = |term: &Term, what: &str, there: bool| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(20);
+        while term.screen().contains(what) != there {
+            if Instant::now() > until {
+                bail!("forking: {what:?} should {}be on screen. Screen:\n{}", if there { "" } else { "not " }, term.screen());
+            }
+            sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    };
+    term.type_text("/fork")?;
+    sleep(Duration::from_secs(1));
+    person.press();
+    term.send(ENTER)?;
+    shows(term, "Full session", true)?;
+    sleep(Duration::from_secs(1));
+    person.press();
+    term.send(ENTER)?;
+    shows(term, "Full session", false)?;
+    sleep(Duration::from_secs(3));
+    Ok(())
 }
 
 fn events(kd: &Path) -> Result<Vec<Value>> {
@@ -1203,6 +1232,12 @@ fn run() -> Result<bool> {
         println!("SKIP fx {} {}: no Windows build", args.version, args.scenario);
         return Ok(true);
     }
+    if args.scenario == "remote-control" {
+        return remote::control(h, &args);
+    }
+    if args.scenario == "fork" && h.id != "opencode" {
+        bail!("the fork scenario only knows OpenCode's /fork, not {}", h.id);
+    }
     if args.scenario == "two" {
         return two::run(h, &args);
     }
@@ -1227,8 +1262,8 @@ fn run() -> Result<bool> {
         println!("SKIP {} {} {}: no such server for it here", h.id, args.version, args.scenario);
         return Ok(true);
     }
-    if !["basic", "plain", "sdk", "queued", "subagent", "wsl"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor && over.is_none() {
-        bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, subagent, two, tmux, screen, vscode, vscode-plain and wsl", args.scenario);
+    if !["basic", "plain", "sdk", "queued", "subagent", "fork", "wsl"].contains(&args.scenario.as_str()) && mux.is_none() && !in_editor && over.is_none() {
+        bail!("no scenario {:?}, the lab knows basic, plain, sdk, queued, subagent, fork, two, tmux, screen, vscode, vscode-plain and wsl", args.scenario);
     }
     if in_editor && !args.window {
         bail!("the vscode scenario runs the agent in VS Code's window, so it needs --window");
@@ -1266,6 +1301,8 @@ fn run() -> Result<bool> {
         scenario::queued()
     } else if args.scenario == "subagent" {
         scenario::subagent()
+    } else if args.scenario == "fork" {
+        scenario::fork()
     } else {
         scenario::basic()
     };
@@ -1482,6 +1519,15 @@ fn run() -> Result<bool> {
     }
     drop(wsl);
     let mut notes = Vec::new();
+    if args.scenario == "fork" {
+        let sessions: Vec<&Value> = mine.iter().filter(|e| e["kind"] == "prompt").map(|e| &e["session"]).collect();
+        let at = scenario.turns.iter().position(|t| t.fork).unwrap_or(0);
+        if let (Some(first), Some(forked)) = (sessions.first(), sessions.get(at)) {
+            if first == forked {
+                problems.push("the turns after the fork are in the session it was forked from".to_string());
+            }
+        }
+    }
     if args.scenario == "queued" {
         let kairosd = kairosd_version(&args.kairosd)?;
         let (wrong, said) = queued(h, &kairosd, &scenario, &done.queued, &mine);

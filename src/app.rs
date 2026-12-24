@@ -19,7 +19,9 @@ use tungstenite::{Message, WebSocket};
 use crate::harness::{self, newest_release, output};
 use crate::model::Model;
 use crate::person::Person;
-use crate::scenario::{self, Scenario};
+use crate::remote::{self, Client, Sent, Thread};
+use crate::scenario::{self, From, Scenario};
+use crate::term::Term;
 use crate::{credit, Args, STRAY_ENV};
 
 const PORT: u16 = 9333;
@@ -591,7 +593,13 @@ impl Editor {
         if OS == "macos" {
             cmd.arg("--use-mock-keychain");
         }
-        let log = || OpenOptions::new().create(true).append(true).open(p.run.join("app.log"));
+        let own = p.home.join("accounts").join("work");
+    if scenario.name == "account" {
+        let _ = fs::remove_dir_all(&own);
+        before_account(h, &cli, &p, &launch.env, &url, &own)?;
+    }
+    let mut elsewhere = None;
+    let log = || OpenOptions::new().create(true).append(true).open(p.run.join("app.log"));
         cmd.current_dir(&p.project).env("HOME", &p.home).env("USERPROFILE", &p.home).stdin(Stdio::null()).stdout(log()?).stderr(log()?);
         for k in STRAY_ENV {
             cmd.env_remove(k);
@@ -1553,6 +1561,169 @@ fn antigravity_project(page: &mut Page, person: &Person, project: &Path) -> Resu
 const COMPOSER: &str = "(() => { const shown = q => [...document.querySelectorAll(q)].find(e => e.getBoundingClientRect().width > 0); \
                         return shown('[contenteditable=true]') ?? shown('textarea'); })()";
 
+/// The `remote` scenario: the person types the first turn, leaves the computer, sends the next ones from elsewhere and
+/// comes back for the last. Gives when each prompt was sent and answered, and from when to when nobody was there.
+fn drive_remote(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &Path, home: &Path) -> Result<(Vec<Sent>, Sent)> {
+    let page = std::cell::RefCell::new(page);
+    let (mut sent, mut left, mut away): (Vec<Sent>, Option<f64>, Sent) = (Vec::new(), None, (0.0, 0.0));
+    let mut phone: Option<(Client, Thread)> = None;
+    for (i, turn) in scenario.turns.iter().enumerate() {
+        if turn.from == From::Here {
+            let at = std::cell::Cell::new(0.0);
+            let send = |prompt: &str| -> Result<()> {
+                let mut page = page.borrow_mut();
+                page.click_at(COMPOSER, "the message box")?;
+                page.type_text(prompt)?;
+                sleep(Duration::from_millis(400));
+                at.set(crate::now());
+                page.key("Enter")
+            };
+            away.1 = crate::now();
+            turns.take(i, turn, send, || page.borrow_mut().text().unwrap_or_default())?;
+            sent.push((at.get(), crate::now()));
+            continue;
+        }
+        if left.is_none() {
+            turns.person.busy(false);
+            let now = crate::now();
+            (left, away.0) = (Some(now), now + 60.0);
+            let client = Client::pair(exe, home, remote::Kind::Phone)?;
+            let thread = client.thread()?;
+            turns.model.send_to(&thread.id);
+            phone = Some((client, thread));
+            sleep(Duration::from_secs(90));
+        }
+        let (client, thread) = phone.as_mut().context("no phone")?;
+        // Long enough for the words and the reply before them to count whole.
+        if turn.from == From::Phone && i > 1 {
+            sleep(Duration::from_secs(40));
+        }
+        let mut at = crate::now();
+        match turn.from {
+            From::Phone => client.send(thread, turn.prompt)?,
+            From::PhoneThread => client.start(thread, turn.prompt)?,
+            From::Web => Client::pair(exe, home, remote::Kind::Web)?.send(thread, turn.prompt)?,
+            From::Schedule => {
+                let when = page.borrow_mut().eval("new Date(Date.now() + 8000).toISOString()")?;
+                client.schedule(thread, turn.prompt, when.as_str().context("the page has no clock")?)?;
+            }
+            // Already on its way.
+            From::Agent => at = sent.last().map_or(at, |s| s.1),
+            From::Here => {}
+        }
+        let until = Instant::now() + Duration::from_secs(150);
+        while !turns.model.said(i) {
+            if Instant::now() > until {
+                bail!("turn {} ({:?}) never finished. Page:\n{}", i + 1, turn.prompt, page.borrow_mut().text().unwrap_or_default());
+            }
+            sleep(Duration::from_millis(200));
+        }
+        sent.push((at, crate::now()));
+        sleep(Duration::from_secs(8));
+    }
+    Ok((sent, away))
+}
+
+/// Sessions the second account had before T3 Code knew it, made with the agent's own CLI in a terminal while kairosd runs.
+fn before_account(h: &harness::Harness, cli: &Path, p: &crate::Place, env: &[(String, String)], url: &str, own: &Path) -> Result<()> {
+    let project = p.run.join("oldproj");
+    crate::repo(&project)?;
+    let scenario = Arc::new(scenario::before_account());
+    let model = Model::start(scenario.clone(), project.clone())?;
+    let old_url = format!("http://127.0.0.1:{}", model.port);
+    fs::create_dir_all(own)?;
+    let mut env = env.to_vec();
+    let config = own.join("config.toml");
+    if h.id == "codex" {
+        let trust = format!("\n[projects.'{}']\ntrust_level = \"trusted\"\n", project.display());
+        fs::write(&config, fs::read_to_string(p.home.join(".codex").join("config.toml"))?.replace(url, &old_url) + &trust)?;
+        env.push(("CODEX_HOME".into(), own.to_string_lossy().into()));
+    } else {
+        fs::copy(p.home.join(".claude").join("settings.json"), own.join("settings.json"))?;
+        env.iter_mut().filter(|(k, _)| k == "ANTHROPIC_BASE_URL").for_each(|(_, v)| *v = old_url.clone());
+        env.push(("CLAUDE_CONFIG_DIR".into(), own.to_string_lossy().into()));
+    }
+    let mut term = Term::spawn(crate::command(cli, &[], &project, &p.home, &env), &p.run.join("pty-old.raw"))?;
+    let nobody = Person::new(false)?;
+    let stage = crate::Stage { restart: &mut || Ok(()), reopen: &mut || bail!("nothing to open again") };
+    let drove = crate::drive(h, &mut term, &model, &scenario, &nobody, stage);
+    term.kill();
+    drove.map(|_| ()).context("the second account's old sessions")?;
+    if h.id == "codex" {
+        fs::write(&config, fs::read_to_string(&config)?.replace(&old_url, url))?;
+    }
+    Ok(())
+}
+
+/// The `account` scenario: adds the account at `own` once its turn comes, and starts a thread on it.
+fn drive_account(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &Path, home: &Path, driver: &str, own: &Path) -> Result<()> {
+    let page = std::cell::RefCell::new(page);
+    for (i, turn) in scenario.turns.iter().enumerate() {
+        if turn.account {
+            let id = "work";
+            Client::pair(exe, home, remote::Kind::Web)?.add_account(id, driver, own)?;
+            let mut page = page.borrow_mut();
+            sleep(Duration::from_secs(5));
+            page.click_at("document.querySelector('[aria-label=\"New thread in proj\"]')", "New thread in proj")?;
+            sleep(Duration::from_secs(2));
+            let find = format!("document.querySelector('[data-model-picker-provider=\"{id}\"]')");
+            let until = Instant::now() + Duration::from_secs(60);
+            // It shows up once T3 has looked at the account.
+            loop {
+                page.click_at("document.querySelector('[data-chat-provider-model-picker=\"true\"]')", "the model picker")?;
+                sleep(Duration::from_secs(2));
+                if page.eval(&format!("!!{find}"))? == json!(true) {
+                    break;
+                }
+                if Instant::now() > until {
+                    bail!("the model picker never showed the second account. Page:\n{}", page.text()?);
+                }
+                page.key("Escape")?;
+                sleep(Duration::from_secs(3));
+            }
+            page.click_at(&find, "the second account")?;
+            sleep(Duration::from_secs(2));
+            page.click_at("document.querySelector('[data-model-picker-content] [role=option]:not([aria-expanded])')", "a model of the second account")?;
+            sleep(Duration::from_secs(1));
+            page.key("Escape")?;
+            sleep(Duration::from_secs(1));
+        }
+        let send = |prompt: &str| -> Result<()> {
+            let mut page = page.borrow_mut();
+            page.click_at(COMPOSER, "the message box")?;
+            page.type_text(prompt)?;
+            sleep(Duration::from_millis(400));
+            page.key("Enter")
+        };
+        turns.take(i, turn, send, || page.borrow_mut().text().unwrap_or_default())?;
+    }
+    Ok(())
+}
+
+/// The prompts of the turns on the second account are in its own logs, and none of the others are.
+fn account_used(own: &Path, scenario: &Scenario) -> Vec<String> {
+    let (mut todo, mut logs) = (vec![own.to_path_buf()], String::new());
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if path.extension().is_some_and(|x| x == "jsonl") {
+                logs += &fs::read_to_string(&path).unwrap_or_default();
+            }
+        }
+    }
+    let from = scenario.turns.iter().position(|t| t.account).unwrap_or(0);
+    let mut problems = Vec::new();
+    for (i, t) in scenario.turns.iter().enumerate() {
+        if logs.contains(t.prompt) != (i >= from) {
+            problems.push(format!("turn {}: its prompt is {} the second account's logs", i + 1, if i >= from { "not in" } else { "in" }));
+        }
+    }
+    problems.extend(scenario::before_account().turns.iter().filter(|t| !logs.contains(t.prompt)).map(|t| format!("the second account has no old session with {:?}", t.prompt)));
+    problems
+}
+
 /// VS Code's message box is an editor whose own text area is a sliver at the cursor.
 const VSCODE_COMPOSER: &str = "[...document.querySelectorAll('.interactive-input-editor')].find(e => e.getBoundingClientRect().width > 0)";
 
@@ -1675,8 +1846,15 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     // People who use the app have the harness too, and the app asks it whether it is signed in.
     let (cli, _) = if matches!(app.source, Source::VsCode | Source::AntigravityApp) { (exe.clone(), String::new()) } else { h.install("latest", &tools)? };
     let p = crate::place(args, app.id, &version, app.state)?;
-    let scenario = Arc::new(scenario::app());
-    let model = Model::start(scenario.clone(), p.project.clone())?;
+    let t3 = ["t3code", "t3code-codex", "t3code-opencode"].contains(&app.id);
+    let scenario = Arc::new(match args.scenario.as_str() {
+        "remote" if t3 => scenario::remote(),
+        "account" if t3 && app.id != "t3code-opencode" => scenario::account(),
+        "basic" => scenario::app(),
+        other => bail!("{} has no scenario {other:?}", app.id),
+    });
+    let from_elsewhere = scenario.name == "remote";
+    let model = if from_elsewhere { Model::by_text(scenario.clone(), p.project.clone())? } else { Model::start(scenario.clone(), p.project.clone())? };
     let url = format!("http://127.0.0.1:{}", model.port);
     eprintln!("lab: {} {version}, scenario {}, run folder {}", app.id, scenario.name, p.run.display());
 
@@ -1815,7 +1993,11 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         Drive::Page => Page::open_where(PORT, Duration::from_secs(90), |t| {
             t["type"] == "page" && (!matches!(app.source, Source::AntigravityApp) || t["url"].as_str().is_some_and(|u| u.starts_with("http://127.0.0.1:")))
         }).and_then(|mut page| {
-            let r = start(&mut page).and_then(|()| drive(&mut page, COMPOSER, &scenario, &mut turns));
+            let r = start(&mut page).and_then(|()| match scenario.name {
+                "remote" => drive_remote(&mut page, &scenario, &mut turns, &exe, &p.home).map(|r| elsewhere = Some(r)),
+                "account" => drive_account(&mut page, &scenario, &mut turns, &exe, &p.home, if h.id == "codex" { "codex" } else { "claudeAgent" }, &own),
+                _ => drive(&mut page, COMPOSER, &scenario, &mut turns),
+            });
             if r.is_err() {
                 let _ = fs::write(p.run.join("page.txt"), page.text().unwrap_or_default());
             }
@@ -1975,8 +2157,19 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     if matches!(app.source, Source::AntigravityApp) && mine.iter().any(|e| e["kind"] == "prompt" && e["via"] != "antigravity_app") {
         problems.push("a prompt didn't name the Antigravity app it was typed in".to_string());
     }
-    problems.extend(crate::check(h, None, &crate::kairosd_version(&args.kairosd)?, &scenario, &[], &all, &p.project)?);
-    problems.extend(crate::hashes(&p.kd, &crate::kairosd_version(&args.kairosd)?, &mine, &scenario));
+    let seen = scenario::by_people(&scenario);
+    let expected = if from_elsewhere { &seen } else { &*scenario };
+    problems.extend(crate::check(h, None, &crate::kairosd_version(&args.kairosd)?, expected, &[], &all, &p.project)?);
+    problems.extend(crate::hashes(&p.kd, &crate::kairosd_version(&args.kairosd)?, &mine, expected));
+    let mut notes = Vec::new();
+    if let Some((sent, away)) = &elsewhere {
+        let (wrong, said) = remote::check(&p.kd, &mine, &scenario, sent, *away, args.window)?;
+        problems.extend(wrong);
+        notes = said;
+    }
+    if scenario.name == "account" {
+        problems.extend(account_used(&own, &scenario));
+    }
     let mut summary = None;
     if args.window {
         let window = if matches!(app.drive, Drive::Chat | Drive::Panel) { "editor" } else { "agent_app" };
@@ -1990,7 +2183,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         summary = Some(said);
     }
     let passed = crate::report(app.id, &version, &scenario, &crate::kairosd_version(&args.kairosd)?, &mine, &problems);
-    if let Some(said) = summary {
+    for said in summary.into_iter().chain(notes) {
         println!("  {said}");
     }
     if problems.is_empty() {
