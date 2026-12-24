@@ -37,6 +37,8 @@ const FRESH: f64 = 30.0;
 
 const INTERPRETERS: &[&str] = &["python", "python2", "python3", "java", "node", "bash", "sh", "dash", "perl", "ruby", "gjs"];
 const SANDBOX: &[&str] = &["bwrap", "flatpak", "xdg-dbus-proxy", "sh", "bash"];
+// They connect to the desktop but never open a window.
+const WINDOWLESS: &[&str] = &["wl-copy", "wl-paste"];
 // Last parts of app ids that name no program.
 const VAGUE: &[&str] = &["app", "application", "client", "desktop", "editor", "gui", "index", "main", "ui"];
 const BUILD_FOLDERS: &[&str] = &["app", "bin", "build", "dist", "lib", "libexec", "out", "resources", "src"];
@@ -258,7 +260,8 @@ fn settle(found: &[&Proc], owned: &HashSet<u32>, opened: Option<f64>) -> Owner {
 /// had just started when the window opened.
 fn newcomer(procs: &[Proc], clients: &HashSet<u32>, owned: &HashSet<u32>, opened: Option<f64>) -> Owner {
     let Some(at) = opened else { return Owner::Unknown };
-    let found: Vec<&Proc> = procs.iter().filter(|p| clients.contains(&p.pid) && !owned.contains(&p.pid) && just_started(p, at)).collect();
+    let windowless = |p: &Proc| p.names.iter().any(|n| WINDOWLESS.contains(&n.as_str()));
+    let found: Vec<&Proc> = procs.iter().filter(|p| clients.contains(&p.pid) && !owned.contains(&p.pid) && just_started(p, at) && !windowless(p)).collect();
     let pids: HashSet<u32> = found.iter().map(|p| p.pid).collect();
     let mut tops = found.iter().filter(|p| !pids.contains(&p.parent));
     match (tops.next(), tops.next()) {
@@ -831,6 +834,13 @@ mod tests {
         assert_eq!(newcomer(&procs, &clients, &HashSet::from([40, 41]), Some(501.0)), Owner::Unknown);
         assert_eq!(newcomer(&procs, &clients, &HashSet::new(), None), Owner::Unknown);
         assert_eq!(newcomer(&procs, &clients, &HashSet::new(), Some(900.0)), Owner::Unknown);
+    }
+
+    #[test]
+    fn a_clipboard_tool_is_never_the_newcomer() {
+        let procs = [proc(40, 1, 480.0, "wl-copy"), proc(41, 1, 481.0, "wl-paste"), proc(50, 1, 500.0, "mygame-bin")];
+        assert_eq!(newcomer(&procs, &HashSet::from([40, 41, 50]), &HashSet::from([50]), Some(501.0)), Owner::Unknown, "the game's second window");
+        assert_eq!(newcomer(&procs, &HashSet::from([40, 41, 50]), &HashSet::new(), Some(501.0)), Owner::Is(50));
     }
 
     #[test]
