@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 use super::t3code::T3Code;
@@ -20,6 +20,10 @@ const SHELL_TOOLS: [&str; 2] = ["bash", "shell"];
 // Read at least this often (seconds) even when the files look unchanged: SQLite rewrites its log in place, and Windows can
 // leave a file's time as it was while OpenCode holds it open.
 const READ_ANYWAY: f64 = 15.0;
+// Going through every row of a big store takes a while and nothing in it is sorted by when a row last changed. So most
+// polls look only at messages made in the last RECENT_MS, and every EVERYTHING_AFTER seconds one looks at them all.
+const RECENT_MS: i64 = 6 * 3_600_000;
+const EVERYTHING_AFTER: f64 = 60.0;
 // A prompt named less than SENT_MIN_MS or more than SENT_MAX_MS before it was written was not queued: the first is a
 // normal prompt, the second a name we can't trust.
 const SENT_MIN_MS: i64 = 1_000;
@@ -358,26 +362,36 @@ impl Schema {
         c.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
-    // Every session with something new, subagent (child) sessions included: only their edits and commits count.
-    fn touched(self, c: &Connection, cursor: i64) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
-        let sql = match self {
-            Schema::Legacy => {
+    // Every session with something new, subagent (child) sessions included: only their edits and commits count. With
+    // `made_after`, only what's new in messages made after it (1.x has no index to find those by).
+    fn touched(self, c: &Connection, cursor: i64, made_after: Option<i64>) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+        let sql = match (self, made_after) {
+            (Schema::Legacy, _) => {
                 "SELECT s.id, s.directory, s.parent_id IS NOT NULL FROM session s WHERE (
                     EXISTS (SELECT 1 FROM message m WHERE m.session_id = s.id AND m.time_updated > ?1)
                     OR EXISTS (SELECT 1 FROM part p WHERE p.session_id = s.id AND p.time_updated > ?1))"
             }
-            Schema::V2 { rows: false } => {
+            (Schema::V2 { rows: false }, None) => {
                 "SELECT s.id, s.directory, s.parent_id IS NOT NULL FROM session_v2 s WHERE
                     EXISTS (SELECT 1 FROM session_message m WHERE m.session_id = s.id AND m.time_updated > ?1)"
             }
-            Schema::V2 { rows: true } => {
+            (Schema::V2 { rows: true }, None) => {
                 "SELECT s.id, s.directory, s.parent_id IS NOT NULL FROM session_v2 s WHERE (
                     EXISTS (SELECT 1 FROM session_message m WHERE m.session_id = s.id AND m.time_updated > ?1)
                     OR EXISTS (SELECT 1 FROM session_part p WHERE p.session_id = s.id AND p.time_updated > ?1))"
             }
+            (Schema::V2 { rows: false }, Some(_)) => {
+                "SELECT s.id, s.directory, s.parent_id IS NOT NULL FROM session_v2 s WHERE s.id IN (
+                    SELECT m.session_id FROM session_message m WHERE m.time_created > ?2 AND m.time_updated > ?1)"
+            }
+            (Schema::V2 { rows: true }, Some(_)) => {
+                "SELECT s.id, s.directory, s.parent_id IS NOT NULL FROM session_v2 s WHERE s.id IN (
+                    SELECT m.session_id FROM session_message m WHERE m.time_created > ?2 AND (m.time_updated > ?1
+                        OR EXISTS (SELECT 1 FROM session_part p WHERE p.session_id = m.session_id AND p.message_id = m.id AND p.time_updated > ?1)))"
+            }
         };
         let mut st = c.prepare(sql)?;
-        let rows = st.query_map([cursor], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1).ok().flatten(), r.get(2)?)))?;
+        let rows = st.query_map(params_from_iter([cursor].into_iter().chain(made_after)), |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1).ok().flatten(), r.get(2)?)))?;
         let mut out = Vec::new();
         for row in rows {
             match row {
@@ -768,6 +782,8 @@ pub struct OpenCode {
     t3: T3Code,
     // The database files when they were last read through, and when that was.
     read: Option<(Stamp, f64)>,
+    // When every row was last looked at.
+    whole: f64,
 }
 
 type Stamp = [(u64, f64); 2];
@@ -799,6 +815,7 @@ impl OpenCode {
             health: super::Health::default(),
             t3: T3Code::new(Vec::new()),
             read: None,
+            whole: 0.0,
         }
     }
 
@@ -908,10 +925,11 @@ impl OpenCode {
         Ok(())
     }
 
-    fn scan(&mut self, c: &Connection, schema: Schema, since: i64, out: &mut Vec<Found>) -> rusqlite::Result<()> {
-        let (_, updated) = schema.baseline(c)?;
+    fn scan(&mut self, c: &Connection, schema: Schema, since: i64, whole: bool, out: &mut Vec<Found>) -> rusqlite::Result<()> {
+        // The cursor moves only when everything was looked at. Until then a session is read again from its own offsets.
+        let updated = if whole { schema.baseline(c)?.1 } else { None };
         let mut result = Ok(());
-        for session in schema.touched(c, self.cursor)? {
+        for session in schema.touched(c, self.cursor, (!whole).then_some(self.cursor - RECENT_MS))? {
             if let Err(e) = self.session(c, schema, session, since, out) {
                 // A locked database would make every session wait for the same timeout.
                 if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
@@ -963,10 +981,14 @@ impl Source for OpenCode {
             }
             return out;
         };
-        if self.scan(&c, schema, since, &mut out).is_err() {
+        let whole = schema == Schema::Legacy || !(self.whole..self.whole + EVERYTHING_AFTER).contains(&at);
+        if self.scan(&c, schema, since, whole, &mut out).is_err() {
             self.health.unreadable += 1;
         } else {
             self.read = Some((files, at));
+            if whole {
+                self.whole = at;
+            }
         }
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
@@ -1487,6 +1509,34 @@ mod tests {
             _ => None,
         });
         assert_eq!(files, Some(1));
+    }
+
+    #[test]
+    fn most_polls_look_only_at_recent_messages_and_miss_nothing() {
+        let db = Db::rows("recent");
+        history(&db);
+        let mut src = OpenCode::new(db.path.clone());
+        src.poll();
+        let t = 2_000_000;
+        db.user("s1", "m3", t, "please fix the failing parser test now");
+        db.assistant("s1", "m4", t + 100, None);
+        assert_eq!(names(&src.poll()), ["prompt"]);
+        // A prompt in another session 7 hours later. The one before is still running.
+        let later = t + RECENT_MS + 3_600_000;
+        db.session("s9", None);
+        db.user("s9", "m5", later, "look at the other one");
+        src.whole = 0.0;
+        assert_eq!(names(&src.poll()), ["prompt"]);
+
+        db.text("s1", "m4", 1, later + 1_000, "Fixed it.");
+        db.finish("m4", t + 100, later + 2_000, "stop");
+        db.assistant("s9", "m6", later + 3_000, None);
+        db.text("s9", "m6", 1, later + 4_000, "Looks fine.");
+        db.finish("m6", later + 3_000, later + 5_000, "stop");
+        let of = |out: &[Found]| out.iter().map(|f| (f.kind.name(), f.kind.session().unwrap().to_string())).collect::<Vec<_>>();
+        assert_eq!(of(&src.poll()), [("reply_done", "s9".to_string())]);
+        src.whole = 0.0;
+        assert_eq!(of(&src.poll()), [("reply_done", "s1".to_string())]);
     }
 
     #[test]
