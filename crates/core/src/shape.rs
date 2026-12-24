@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::labels::{self, Labels};
-use crate::parse::{logish_hits, strip_reminders};
+use crate::parse::{logish_hits, sent_text};
 
 /// How a prompt is laid out, as counts only (never any of its text). Covers the part the harness didn't record as pasted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +104,7 @@ fn sentences(text: &str) -> Vec<&str> {
 }
 
 pub fn prompt_shape(text: &str) -> Shape {
-    let text = strip_reminders(text);
+    let text = sent_text(text);
     let text = text.trim();
     let lines: Vec<&str> = if text.is_empty() { Vec::new() } else { text.lines().collect() };
     let filled = || lines.iter().filter(|l| !l.trim().is_empty());

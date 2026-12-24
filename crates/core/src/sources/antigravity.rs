@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use super::t3code::{self, T3Code};
 use super::{uri_path, work, words, Found, Source, Tail};
 use crate::event::{App, Kind};
+use crate::parse::strip_reminders;
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
 
@@ -567,7 +568,8 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, out: &mut Vec<Found>) 
             Some(spoken) => ((spoken, false), None),
             None => (prompt_stats(req), Some(prompt_shape(req))),
         };
-        if words == 0 && voice.is_none() && !has_image(e, content) {
+        // T3 Code sends a sentence of its own with a file and no words.
+        if words == 0 && voice.is_none() && !has_image(e, content) && strip_reminders(req).trim().is_empty() {
             return;
         }
         c.armed = true;

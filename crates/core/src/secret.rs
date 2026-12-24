@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 
 use crate::account::write_private;
-use crate::parse::strip_reminders;
+use crate::parse::sent_text;
 
 const FILE: &str = "prompts.key";
 /// Hex digits kept of a hash, 128 bits.
@@ -45,9 +45,9 @@ fn read_or_make(dir: &Path) -> Result<[u8; 32]> {
     Ok(s)
 }
 
-/// What a prompt's hash is made from: the text the person sent, without the reminders a harness adds to it.
+/// What a prompt's hash is made from: the text the person sent, without what a harness adds to it.
 pub fn digest(text: &str) -> [u8; 32] {
-    *blake3::hash(strip_reminders(text).trim().as_bytes()).as_bytes()
+    *blake3::hash(sent_text(text).trim().as_bytes()).as_bytes()
 }
 
 /// The key that checks one session's prompt hashes.
