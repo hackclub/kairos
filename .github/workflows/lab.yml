@@ -8,7 +8,7 @@ permissions:
 env:
   # ci runs whose kairosd is compared: the release branch's and the fix's (a run id or a branch).
   OLD: "51609848790"
-  CANDIDATE: "51624252807"
+  CANDIDATE: "51627344145"
   GH_TOKEN: ${{ github.token }}
 jobs:
   run:
