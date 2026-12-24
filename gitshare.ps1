@@ -3,7 +3,7 @@ $D = 'Ubuntu-24.04'
 id -u tester >/dev/null 2>&1 || useradd -m -s /bin/bash tester
 su - tester -c 'mkdir -p ~/proj && cd ~/proj && git init -q && git config user.email t@example.com && git config user.name T && echo a > a.txt && git add . && git commit -q -m init && git log --oneline'
 '@ | & wsl.exe -d $D -u root -- bash -c "tr -d '\r' | bash"
-$env:GIT_CONFIG_NOSYSTEM = ''
+$env:GIT_CONFIG_NOSYSTEM = '1'
 foreach ($share in "\\wsl$\$D\home\tester\proj", "\\wsl.localhost\$D\home\tester\proj") {
     Push-Location -LiteralPath "FileSystem::$share"
     $i = [System.Diagnostics.ProcessStartInfo]::new('git.exe', '--no-pager --no-optional-locks -c core.fsmonitor=false rev-parse HEAD')
