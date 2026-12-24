@@ -19,7 +19,7 @@ env:
   # For trying one thing: a pattern for the lines of versions.txt to run, and the systems to run them on (linux, windows,
   # macos). Empty means all. intel is an Intel Mac, only for ci/ssh.txt: a Linux VM can't run on the others.
   ONLY: ''
-  SYSTEMS: 'macos'
+  SYSTEMS: 'windows'
   # The list of runs: versions.txt, ci/mux.txt for the screen runs (not working yet), ci/plain.txt for agents in a
   # folder that is no project, in a terminal and in VS Code (needs 0.1.39), or ci/wsl.txt for Codex in WSL on Windows
   # (fails until BUGS #172 and #173 are fixed), or ci/ssh.txt for agents on a server reached over ssh or mosh, and

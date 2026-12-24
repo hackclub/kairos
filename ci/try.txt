@@ -1,7 +1,10 @@
-vscode latest
-vscode latest
-vscode latest
-vscode latest
-claude-code latest vscode
-opencode 2.x vscode
-copilot-cli latest vscode
+opencode 1.x two
+opencode 1.x two
+opencode 1.x two
+opencode 1.x two
+opencode 1.x two
+opencode 1.x
+opencode 1.19.6
+opencode 1.x fork
+opencode 1.x fork
+codex-app latest
