@@ -27,6 +27,7 @@ const JUST_WRITTEN: Duration = Duration::from_secs(10);
 /// A project macOS kept kairosd out of is walked again this often while it's in use, so it's watched once the person
 /// lets kairosd in.
 const REFUSED_RETRY: Duration = Duration::from_secs(60);
+const WSL_CHECK_EVERY: Duration = Duration::from_secs(3);
 const EPERM: i32 = 1;
 
 pub enum Watch {
@@ -142,6 +143,29 @@ impl State {
         } else {
             observe(&root, &id, ids, out);
         }
+    }
+
+    fn wsl_distros(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (root, _) in &self.roots {
+            if let Some(d) = crate::wsl::path_distro(root) {
+                if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&d)) {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    }
+
+    fn unwatch_distro(&mut self, distro: &str) {
+        let matches = |p: &Path| crate::wsl::path_distro(p).is_some_and(|d| d.eq_ignore_ascii_case(distro));
+        let dirs: Vec<PathBuf> = self.dirs.iter().filter(|d| matches(d)).cloned().collect();
+        for dir in dirs {
+            self.dirs.remove(&dir);
+            let _ = self.watcher.unwatch(&dir);
+        }
+        self.refused.retain(|root, _| !matches(root));
+        self.roots.retain(|(root, _)| !matches(root));
     }
 
     fn project_of(&self, path: &Path) -> Option<&(PathBuf, String)> {
@@ -525,6 +549,8 @@ pub fn spawn(
         let mut pending: HashMap<PathBuf, (String, Saves)> = HashMap::new();
         let mut first: Option<Instant> = None;
         let mut last = Instant::now();
+        let mut wsl_drain = crate::wsl::Drain::default();
+        let mut wsl_check = Instant::now();
         loop {
             let msg = rx.recv_timeout(Duration::from_millis(500));
             let latest = excluded.current();
@@ -545,6 +571,9 @@ pub fn spawn(
                 Ok(Watch::Root(root, id)) => {
                     let root = root.canonicalize().unwrap_or(root);
                     if !ex.covers(&root) {
+                        if let Some(d) = crate::wsl::path_distro(&root) {
+                            wsl_drain.touch(&d);
+                        }
                         st.add_root(root, id, &ex, &mut ids, &out, &git);
                     }
                 }
@@ -598,6 +627,16 @@ pub fn spawn(
                     }
                 }
                 first = None;
+            }
+            if wsl_check.elapsed() >= WSL_CHECK_EVERY {
+                wsl_check = Instant::now();
+                let watched = st.wsl_distros();
+                if !watched.is_empty() {
+                    let held = crate::wsl::held_distros();
+                    for distro in wsl_drain.expired(&watched, &held) {
+                        st.unwatch_distro(&distro);
+                    }
+                }
             }
         }
     });

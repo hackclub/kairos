@@ -13,7 +13,7 @@ use kairos_core::exclude::Exclusions;
 use windows_sys::core::BOOL;
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessHandleInformation};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_SUCCESS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    CloseHandle, DuplicateHandle, ERROR_SUCCESS, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
     STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessId, GetProcessIoCounters, OpenProcess, QueryFullProcessImageNameW, IO_COUNTERS,
+    GetCurrentProcess, GetProcessId, GetProcessIoCounters, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, IO_COUNTERS,
     PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -50,21 +50,30 @@ const MAX_SESSIONS: usize = 512;
 // ProcessConsoleHostProcess: the pid of the process's console host, with flags in the low two bits.
 const CONSOLE_HOST_PROCESS: i32 = 49;
 
-// 64-bit layout of PEB.ProcessParameters, RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath and .CommandLine.
+// 64-bit layout of PEB.ProcessParameters and RTL_USER_PROCESS_PARAMETERS fields.
 #[cfg(target_pointer_width = "64")]
 const PEB_PARAMS: usize = 0x20;
 #[cfg(target_pointer_width = "64")]
 const CURRENT_DIR: usize = 0x38;
 #[cfg(target_pointer_width = "64")]
 const COMMAND_LINE: usize = 0x70;
+#[cfg(target_pointer_width = "64")]
+const ENVIRONMENT: usize = 0x80;
+#[cfg(target_pointer_width = "64")]
+const ENVIRONMENT_SIZE: usize = 0x3F0;
 #[cfg(target_pointer_width = "32")]
 const PEB_PARAMS: usize = 0x10;
 #[cfg(target_pointer_width = "32")]
 const CURRENT_DIR: usize = 0x24;
 #[cfg(target_pointer_width = "32")]
 const COMMAND_LINE: usize = 0x40;
+#[cfg(target_pointer_width = "32")]
+const ENVIRONMENT: usize = 0x48;
+#[cfg(target_pointer_width = "32")]
+const ENVIRONMENT_SIZE: usize = 0x290;
 // UNICODE_STRING is { u16 Length, u16 MaximumLength, PWSTR Buffer } and the pointer is aligned.
 const USTR_BUFFER: usize = size_of::<usize>();
+const MAX_ENV_BYTES: usize = 131_072;
 
 struct Handle(HANDLE);
 
@@ -92,7 +101,7 @@ fn read_usize(h: &Handle, addr: usize) -> Option<usize> {
     read_bytes(h, addr, &mut b).then(|| usize::from_ne_bytes(b))
 }
 
-fn process_string(pid: u32, field: usize) -> Option<String> {
+fn peb_params(pid: u32) -> Option<(Handle, usize)> {
     let h = Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
     // PROCESS_BASIC_INFORMATION is six pointer-sized slots, PebBaseAddress is the second.
     let mut info = [0usize; 6];
@@ -103,6 +112,11 @@ fn process_string(pid: u32, field: usize) -> Option<String> {
         return None;
     }
     let params = read_usize(&h, info[1] + PEB_PARAMS).filter(|p| *p != 0)?;
+    Some((h, params))
+}
+
+fn process_string(pid: u32, field: usize) -> Option<String> {
+    let (h, params) = peb_params(pid)?;
     let mut head = [0u8; 2 * size_of::<usize>()];
     if !read_bytes(&h, params + field, &mut head) {
         return None;
@@ -118,6 +132,44 @@ fn process_string(pid: u32, field: usize) -> Option<String> {
     }
     let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
     Some(String::from_utf16_lossy(&wide))
+}
+
+fn process_env_var(pid: u32, key: &str) -> Option<String> {
+    let (h, params) = peb_params(pid)?;
+    let env_ptr = read_usize(&h, params + ENVIRONMENT).filter(|&p| p != 0)?;
+    let len = (read_usize(&h, params + ENVIRONMENT_SIZE).unwrap_or(0).min(MAX_ENV_BYTES)) & !1;
+    if len < 2 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    if !read_bytes(&h, env_ptr, &mut bytes) {
+        return None;
+    }
+    let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
+    let block = String::from_utf16_lossy(&wide);
+    for entry in block.split('\0') {
+        if entry.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = entry.split_once('=') {
+            if k.eq_ignore_ascii_case(key) && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn process_created_ms(pid: u32) -> Option<i64> {
+    let h = Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (mut create, mut exit, mut kernel, mut user) =
+        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    if unsafe { GetProcessTimes(h.0, &mut create, &mut exit, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let ticks = (u64::from(create.dwHighDateTime) << 32) | u64::from(create.dwLowDateTime);
+    const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    ticks.checked_sub(EPOCH_TICKS).map(|t| (t / 10_000) as i64)
 }
 
 fn split_command_line(line: &str) -> Vec<String> {
@@ -384,6 +436,14 @@ impl Procs for Snapshot {
     fn local_port(&self, pid: u32) -> Option<u16> {
         crate::ports::connected_port(pid)
     }
+
+    fn env_var(&self, pid: u32, name: &str) -> Option<String> {
+        process_env_var(pid, name)
+    }
+
+    fn created_ms(&self, pid: u32) -> Option<i64> {
+        process_created_ms(pid)
+    }
 }
 
 // The family name of a packaged (Store or MSIX) app, like `OpenAI.Codex_2p2nqsd0c76g0`.
@@ -503,7 +563,7 @@ fn focus(out: Sender<Option<Foreground>>) {
     }
 }
 
-fn idle_ms() -> Option<u32> {
+pub(crate) fn idle_ms() -> Option<u32> {
     let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     (unsafe { GetLastInputInfo(&mut info) } != 0).then(|| unsafe { GetTickCount() }.wrapping_sub(info.dwTime))
 }
@@ -534,6 +594,32 @@ fn spawn_idle(tx: Sender<Msg>) -> bool {
         }
     });
     true
+}
+
+pub fn wsl_host_ids() -> Vec<String> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snap = Handle(snap);
+    let mut entry = PROCESSENTRY32W::default();
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut ids = Vec::new();
+    let mut ok = unsafe { Process32FirstW(snap.0, &mut entry) };
+    while ok != 0 {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if name.eq_ignore_ascii_case("wslhost.exe") {
+            if let Some(cmd) = process_string(entry.th32ProcessID, COMMAND_LINE) {
+                let args = split_command_line(&cmd);
+                if let Some(id) = crate::wsl::distro_id_flag(&args) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        ok = unsafe { Process32NextW(snap.0, &mut entry) };
+    }
+    ids
 }
 
 #[cfg(test)]
@@ -597,6 +683,8 @@ mod tests {
 
         let console = |title: &str| Foreground { pid: 10, wclass: CONSOLE_WINDOW.into(), title: title.into(), sessions: Vec::new(), window: 1 };
         assert_eq!(focus_key(1, &console("running"), "codex"), focus_key(1, &console("done"), "codex"));
+        assert_ne!(focus_key(1, &console("Administrator: proj"), "wsl"), focus_key(1, &console("Administrator: ⠙ Fix | proj"), "wsl"));
+        assert_ne!(focus_key(1, &console("Administrator: ada@desk: ~/one"), "wsl"), focus_key(1, &console("Administrator: ada@desk: ~/two"), "wsl"));
     }
 
     #[test]
@@ -608,11 +696,13 @@ mod tests {
         assert_eq!(snap.name(me), normalize(&exe.file_name().unwrap().to_string_lossy()));
         assert!(same_dir(&process_cwd(me).unwrap(), &std::env::current_dir().unwrap()));
         assert_eq!(snap.cmdline(me), std::env::args().collect::<Vec<_>>());
+        assert!(process_created_ms(me).is_some_and(|ms| ms > 1_600_000_000_000));
 
         let dir = temp("child");
         let mut child = Command::new("cmd.exe")
             .args(["/d", "/c", "pause"])
             .current_dir(&dir)
+            .env("KAIROS_TEST_ENV_VAR", "win-peb-ok")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
@@ -624,6 +714,8 @@ mod tests {
         let (name, exe) = (snap.name(pid), snap.exe(pid));
         let in_dir = snap.cwd(pid).is_some_and(|c| same_dir(&c, &dir));
         let args = snap.cmdline(pid);
+        let env_val = snap.env_var(pid, "KAIROS_TEST_ENV_VAR");
+        let created = snap.created_ms(pid);
         let held = console_clients(me);
         let _ = child.kill();
         let _ = child.wait();
@@ -635,6 +727,8 @@ mod tests {
         assert!(exe.unwrap().file_name().unwrap().eq_ignore_ascii_case("cmd.exe"));
         assert!(in_dir, "the child's working folder read from its PEB");
         assert_eq!(args[1..], ["/d", "/c", "pause"]);
+        assert_eq!(env_val.as_deref(), Some("win-peb-ok"));
+        assert!(created.is_some_and(|ms| ms > 1_600_000_000_000));
     }
 
     /// A shell in a console of its own, as a user starts one. `Command` would hand it this

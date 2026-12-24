@@ -49,7 +49,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 let ex = excluded.current();
                 let mut c = platform::classify(fg, &ex);
                 let file = frames::file_of(&mut c, fg, &ex);
-                if file == Place::Looking {
+                if file == Place::Looking || crate::wsl::looking() {
                     recheck = RECHECK_LOOKING;
                 }
                 if let Some(dir) = &c.godot_project {
