@@ -2,7 +2,7 @@
 //! file in the data folder), so other web pages and other people on the computer can't see the pictures. The person
 //! looks over their frames there, deletes a picture (and its making time) and puts frames in a project.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tiny_http::{Header, Request, Response};
 
-use super::{lines, note_in, shared, Line, DIR};
+use super::{edits, lines, note_in, shared, Line, DIR};
 use crate::diag::diag;
 use crate::{now, Msg};
 
@@ -230,17 +230,7 @@ struct Shown {
 fn day(dir: &Path, day: &str) -> serde_json::Value {
     let folder = dir.join(DIR).join(day);
     let index = lines(&folder);
-    let mut deleted: HashSet<&str> = HashSet::new();
-    let mut put: HashMap<&str, &str> = HashMap::new();
-    for l in &index {
-        match &l.kind {
-            Kind::FrameDeleted { picture, .. } => {
-                deleted.insert(picture);
-            }
-            Kind::FrameProject { pictures, to, .. } => put.extend(pictures.iter().map(|h| (h.as_str(), to.as_str()))),
-            _ => {}
-        }
-    }
+    let (deleted, put) = edits(&index);
     let share: HashSet<String> = shared().into_iter().collect();
     let mut frames = Vec::new();
     let mut projects = recent_projects(dir);

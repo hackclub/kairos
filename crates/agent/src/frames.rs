@@ -7,7 +7,7 @@ pub mod page;
 mod place;
 mod share;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -394,7 +394,7 @@ fn poll(dir: PathBuf) {
                 set(&dir, settings);
                 told = None;
                 if !want.is_empty() {
-                    match share::send(&acct, client.get(), &dir, &want) {
+                    match share::send(&acct, client.get(), &dir, &shared(), &want) {
                         Ok(_) => share_told = None,
                         Err(e) => {
                             if share_told.as_ref() != Some(&e) {
@@ -454,6 +454,22 @@ pub fn note_in(day: &Path, line: &Line) -> Result<()> {
 /// A day's index, lines that don't read skipped.
 pub fn lines(day: &Path) -> Vec<Line> {
     fs::read_to_string(day.join(INDEX)).map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
+}
+
+/// The pictures of a day the person deleted, and the project they put others in.
+fn edits(index: &[Line]) -> (HashSet<&str>, HashMap<&str, &str>) {
+    let mut deleted = HashSet::new();
+    let mut put = HashMap::new();
+    for l in index {
+        match &l.kind {
+            Kind::FrameDeleted { picture, .. } => {
+                deleted.insert(picture.as_str());
+            }
+            Kind::FrameProject { pictures, to, .. } => put.extend(pictures.iter().map(|h| (h.as_str(), to.as_str()))),
+            _ => {}
+        }
+    }
+    (deleted, put)
 }
 
 /// Writes the picture as a JPEG named by its blake3, which is what goes into the log.

@@ -85,7 +85,7 @@ pub async fn state(State(st): State<St>, h: HeaderMap) -> Res<Json<Value>> {
     let c = st.pool.get().await?;
     let r = c.query_one("SELECT frames_on, frame_apps, role, frame_share FROM users WHERE id = $1", &[&dev.user_id]).await?;
     let allowed = flags::audience(&st.pool, Flag::Frames).await?.allows_role(r.get(2));
-    let (on, apps, share): (bool, Vec<String>, Vec<String>) = (r.get(0), r.get(1), r.get(3));
+    let (on, apps, mut share): (bool, Vec<String>, Vec<String>) = (r.get(0), r.get(1), r.get(3));
     if !(allowed && on) {
         return Ok(Json(json!({ "on": false })));
     }
@@ -106,6 +106,10 @@ pub async fn state(State(st): State<St>, h: HeaderMap) -> Res<Json<Value>> {
     } else {
         Vec::new()
     };
+    // Devices know a merged project by its old names.
+    for r in c.query("SELECT alias FROM project_aliases WHERE user_id = $1 AND canonical = ANY($2) ORDER BY alias", &[&dev.user_id, &share]).await? {
+        share.push(r.get(0));
+    }
     Ok(Json(json!({ "on": true, "apps": apps, "share": share, "want": want })))
 }
 

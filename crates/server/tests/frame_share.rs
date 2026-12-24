@@ -213,6 +213,18 @@ async fn programs_get_a_timelapse_link_to_shared_frames() {
 }
 
 #[tokio::test]
+async fn devices_hear_the_old_names_of_a_shared_project() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    app.exec("UPDATE users SET role = 'admin', frames_on = TRUE, frame_share = '{ada/ship}'").await;
+    app.exec("INSERT INTO project_aliases (user_id, alias, canonical) SELECT id, a, c FROM users, (VALUES ('ship', 'ada/ship'), ('diary', 'ada/diary')) v (a, c)").await;
+    let laptop = b.pair("laptop").await;
+    assert_eq!(app.api(Method::GET, "/api/v1/frames", None, Some(&laptop)).await.json()["share"], json!(["ada/ship", "ship"]));
+    app.finish().await;
+}
+
+#[tokio::test]
 async fn without_storage_nothing_is_asked_for_or_taken() {
     let app = TestApp::new().await;
     let mut b = app.browser();
