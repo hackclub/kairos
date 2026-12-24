@@ -729,11 +729,13 @@ pub fn prompt_folder(title: &str) -> Option<(&str, String)> {
 }
 
 #[derive(Default)]
-struct WslArgs {
+pub(crate) struct WslArgs {
     user: Option<String>,
+    /// The distro by name or id. None is the default one.
+    pub(crate) distro: Option<String>,
 }
 
-fn parse_wsl_args(cmdline: &[String]) -> Option<WslArgs> {
+pub(crate) fn parse_wsl_args(cmdline: &[String]) -> Option<WslArgs> {
     let mut out = WslArgs::default();
     let mut i = 1;
     while i < cmdline.len() {
@@ -753,7 +755,8 @@ fn parse_wsl_args(cmdline: &[String]) -> Option<WslArgs> {
             cmdline.get(*i).cloned()
         };
         match flag {
-            "-d" | "--distribution" | "--distribution-id" | "--cd" | "--shell-type" => {
+            "-d" | "--distribution" | "--distribution-id" => out.distro = next(&mut i),
+            "--cd" | "--shell-type" => {
                 let _ = next(&mut i);
             }
             "-u" | "--user" => out.user = next(&mut i),

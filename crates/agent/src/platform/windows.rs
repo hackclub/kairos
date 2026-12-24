@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use kairos_core::exclude::Exclusions;
 use windows_sys::core::BOOL;
-use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessHandleInformation};
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation, ProcessHandleInformation,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_SUCCESS, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
     STATUS_INFO_LENGTH_MISMATCH,
@@ -132,6 +134,31 @@ fn process_string(pid: u32, field: usize) -> Option<String> {
     }
     let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
     Some(String::from_utf16_lossy(&wide))
+}
+
+// Reading an elevated process's memory is refused, asking for its command line isn't.
+fn queried_command_line(pid: u32) -> Option<String> {
+    let h = Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    // A UNICODE_STRING, then the text it points to.
+    let mut buf = vec![0usize; 0x1_0010 / size_of::<usize>()];
+    let size = size_of_val(&buf[..]);
+    let status =
+        unsafe { NtQueryInformationProcess(h.0, ProcessCommandLineInformation, buf.as_mut_ptr().cast(), size as u32, null_mut()) };
+    if status < 0 {
+        return None;
+    }
+    let len = buf[0] & 0xFFFF;
+    let at = buf[1].checked_sub(buf.as_ptr() as usize)?;
+    if len == 0 || at + len > size {
+        return None;
+    }
+    let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).skip(at).take(len).collect();
+    let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn command_line(pid: u32) -> Vec<String> {
+    process_string(pid, COMMAND_LINE).or_else(|| queried_command_line(pid)).map(|l| split_command_line(&l)).unwrap_or_default()
 }
 
 fn process_env_var(pid: u32, key: &str) -> Option<String> {
@@ -430,7 +457,7 @@ impl Procs for Snapshot {
     }
 
     fn cmdline(&self, pid: u32) -> Vec<String> {
-        process_string(pid, COMMAND_LINE).map(|l| split_command_line(&l)).unwrap_or_default()
+        command_line(pid)
     }
 
     fn local_port(&self, pid: u32) -> Option<u16> {
@@ -596,30 +623,23 @@ fn spawn_idle(tx: Sender<Msg>) -> bool {
     true
 }
 
-pub fn wsl_host_ids() -> Vec<String> {
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap == INVALID_HANDLE_VALUE {
-        return Vec::new();
-    }
-    let snap = Handle(snap);
-    let mut entry = PROCESSENTRY32W::default();
-    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    let mut ids = Vec::new();
-    let mut ok = unsafe { Process32FirstW(snap.0, &mut entry) };
-    while ok != 0 {
-        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-        if name.eq_ignore_ascii_case("wslhost.exe") {
-            if let Some(cmd) = process_string(entry.th32ProcessID, COMMAND_LINE) {
-                let args = split_command_line(&cmd);
-                if let Some(id) = crate::wsl::distro_id_flag(&args) {
-                    ids.push(id.to_string());
-                }
-            }
+/// The wsl.exe and wslhost.exe processes, without the ones kairosd started.
+pub fn wsl_processes() -> Vec<crate::wsl::Process> {
+    let mut snap = Snapshot::default();
+    snap.refresh();
+    let me = std::process::id();
+    let mut out = Vec::new();
+    for (&pid, name) in &snap.names {
+        let host = name == "wslhost";
+        if !host && name != "wsl" {
+            continue;
         }
-        ok = unsafe { Process32NextW(snap.0, &mut entry) };
+        if std::iter::successors(snap.tree.parent(pid), |&p| snap.tree.parent(p)).take(8).any(|p| p == me) {
+            continue;
+        }
+        out.push(crate::wsl::Process { host, args: command_line(pid) });
     }
-    ids
+    out
 }
 
 #[cfg(test)]

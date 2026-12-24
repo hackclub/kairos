@@ -702,6 +702,9 @@ impl Engine {
         if let Some(repo) = self.repos.get_mut(&root) {
             repo.id = id.clone();
             self.remember(&root, id);
+            if let Some(d) = crate::wsl::path_distro(&root) {
+                self.wsl_drain.touch(&d);
+            }
             return Vec::new();
         }
         // Git may get installed while kairosd runs. Not on macOS, where each try can bring the install dialog back.
@@ -2031,7 +2034,8 @@ mod tests {
                 last_diff: None,
             },
         );
-        e.wsl_drain.touch("Ubuntu-24.04");
+        let ubuntu = ["Ubuntu-24.04".to_string()];
+        e.wsl_drain.expired(&ubuntu, &ubuntu);
         e.next_wsl = t;
         // Two grace passes keep the repo (without sweeping/sampling it), then the third drops and unwatches it.
         assert!(e.tick(t + SWEEP, ts + 600.0).is_empty());
@@ -2041,7 +2045,7 @@ mod tests {
         assert!(e.tick(t + SWEEP + WSL_CHECK_EVERY, ts + 603.0).is_empty());
         assert!(e.repos.contains_key(&wsl_root), "grace pass 2 keeps repo");
         assert!(e.tick(t + SWEEP + 2 * WSL_CHECK_EVERY, ts + 606.0).is_empty());
-        assert!(!e.repos.contains_key(&wsl_root), "drops WSL repo after two passes without wslhost");
+        assert!(!e.repos.contains_key(&wsl_root), "drops WSL repo after two passes with nothing holding it");
         assert!(!e.unwatch.is_empty(), "queues .git dirs for unwatch so notify releases handles");
         assert!(e.saved.repos.contains_key(&key(&wsl_root)), "keeps saved watermark for when WSL returns");
     }

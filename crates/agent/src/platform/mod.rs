@@ -26,9 +26,9 @@ pub use linux::{capture, classify, godot_holds, pointer, pointer_every, process_
 pub use macos::{classify, godot_holds, process_cwd, spawn};
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use windows::{classify, godot_holds, process_cwd, spawn, wsl_host_ids};
+pub use windows::{classify, godot_holds, process_cwd, spawn, wsl_processes};
 #[cfg(not(windows))]
-pub fn wsl_host_ids() -> Vec<String> {
+pub fn wsl_processes() -> Vec<crate::wsl::Process> {
     Vec::new()
 }
 #[cfg(windows)]

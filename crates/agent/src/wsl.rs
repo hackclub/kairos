@@ -1,6 +1,6 @@
 //! The distros WSL has on this device, which of them are held open by another process, and readers for the agents people
-//! run inside them. A distro with no live wslhost.exe is left alone after draining, since touching `\\wsl$` wakes it or
-//! keeps it from idling out.
+//! run inside them. A distro no wsl.exe or wslhost.exe holds open is left alone after draining, since touching `\\wsl$`
+//! wakes it or keeps it from idling out.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,11 +20,15 @@ use kairos_core::sources::wsl::{distro_root, windows_path, Copied, Wsl};
 use kairos_core::sources::{antigravity, claude, codex, opencode, Source};
 use serde_json::Value;
 
-use crate::classify::{normalize, Procs, Tree};
+use crate::classify::{normalize, parse_wsl_args, Procs, Tree};
 use crate::now;
 
 const HOMES_EVERY: Duration = Duration::from_secs(60);
 pub const TAIL_PASSES: u8 = 2;
+// Longer than the 15 s between two looks at the window in front, so a project open there from `\\wsl$` stays watched.
+const TOUCH_PASSES: u8 = 7;
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const LIST_EVERY: Duration = Duration::from_secs(3);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 const FRESH: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_secs(15);
@@ -361,18 +365,22 @@ done
 #[derive(Default)]
 pub struct Drain {
     tail: HashMap<String, u8>,
+    held: HashSet<String>,
 }
 
 impl Drain {
     pub fn touch(&mut self, distro: &str) {
-        self.tail.insert(distro.to_ascii_lowercase(), TAIL_PASSES);
+        let key = distro.to_ascii_lowercase();
+        let passes = if self.held.contains(&key) { TAIL_PASSES } else { TOUCH_PASSES };
+        self.tail.insert(key, passes);
     }
 
     pub fn expired(&mut self, watched: &[String], held: &[String]) -> Vec<String> {
+        self.held = held.iter().map(|h| h.to_ascii_lowercase()).collect();
         let mut drop = Vec::new();
         for d in watched {
             let key = d.to_ascii_lowercase();
-            if held.iter().any(|h| h.eq_ignore_ascii_case(d)) {
+            if self.held.contains(&key) {
                 self.tail.insert(key, TAIL_PASSES);
             } else {
                 let left = self.tail.entry(key.clone()).or_insert(TAIL_PASSES);
@@ -455,8 +463,7 @@ pub fn installed() -> Distros {
     Distros::default()
 }
 
-#[cfg(any(windows, test))]
-pub fn distro_id_flag(args: &[String]) -> Option<&str> {
+fn distro_id_flag(args: &[String]) -> Option<&str> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a.eq_ignore_ascii_case("--distro-id") {
@@ -509,16 +516,64 @@ fn run_wsl(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     status.success().then_some(out)
 }
 
-fn held(d: &Distros, host_ids: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for id in host_ids {
-        if let Some(name) = d.by_id(id) {
-            if !out.iter().any(|n: &String| n == name) {
-                out.push(name.to_string());
-            }
-        }
+/// A live wslhost.exe (`host`) or wsl.exe. No `args` when Windows won't say.
+pub struct Process {
+    pub host: bool,
+    pub args: Vec<String>,
+}
+
+/// The distros `procs` hold open. One that can't be read could hold any of them, so then every running distro counts.
+fn held(d: &Distros, procs: &[Process], running: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in procs.iter().filter(|p| !p.args.is_empty()) {
+        let name = if p.host {
+            // The wslhost.exe that comes with Windows takes the id without a flag.
+            distro_id_flag(&p.args).and_then(|id| d.by_id(id)).or_else(|| p.args.iter().skip(1).find_map(|a| d.by_id(a)))
+        } else {
+            parse_wsl_args(&p.args).and_then(|a| match a.distro {
+                Some(n) => d.by_name(&n).or_else(|| d.by_id(&n)),
+                None => d.default_name(),
+            })
+        };
+        out.extend(name.map(String::from));
     }
+    if procs.iter().any(|p| p.args.is_empty()) {
+        out.extend(running());
+    }
+    let mut seen = HashSet::new();
+    out.retain(|n| seen.insert(n.clone()));
     out
+}
+
+/// What `wsl.exe --list` prints: UTF-16 unless WSL_UTF8 is set, one name a line.
+#[cfg(any(windows, test))]
+fn parse_list(out: &[u8]) -> Vec<String> {
+    let text = if out.contains(&0) {
+        String::from_utf16_lossy(&out.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+    } else {
+        String::from_utf8_lossy(out).into_owned()
+    };
+    text.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')).filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
+/// The running distros as wsl.exe lists them, which starts none.
+#[cfg(windows)]
+fn running(d: &Distros) -> Vec<String> {
+    static LAST: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, names)) = last.as_ref().filter(|(at, _)| at.elapsed() < LIST_EVERY) {
+        return names.clone();
+    }
+    let out = run_wsl(&["--list", "--running", "--quiet"], LIST_TIMEOUT).unwrap_or_default();
+    let names: Vec<String> = parse_list(&out).iter().filter_map(|n| d.by_name(n).map(String::from)).collect();
+    *last = Some((Instant::now(), names.clone()));
+    names
+}
+
+#[cfg(not(windows))]
+fn running(_: &Distros) -> Vec<String> {
+    let _ = (LIST_TIMEOUT, LIST_EVERY);
+    Vec::new()
 }
 
 pub fn held_distros() -> Vec<String> {
@@ -526,7 +581,7 @@ pub fn held_distros() -> Vec<String> {
     if d.all.is_empty() {
         return Vec::new();
     }
-    held(&d, &crate::platform::wsl_host_ids())
+    held(&d, &crate::platform::wsl_processes(), || running(&d))
 }
 
 pub fn path_distro(path: &Path) -> Option<String> {
@@ -636,8 +691,7 @@ impl Readers {
         }
     }
 
-    /// Which distros have a live wslhost.exe (plus two draining passes after the last one exits), and readers for homes
-    /// not seen before, picking up from `saved`.
+    /// Which distros are held open (plus two draining passes after they aren't), and readers for homes not seen before, picking up from `saved`.
     pub fn refresh(&mut self, saved: &Value) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let held = held_distros();
@@ -707,7 +761,7 @@ impl Readers {
         }
     }
 
-    /// The readers whose distro is held open or draining after its last wslhost.exe exited.
+    /// The readers whose distro is held open or draining.
     pub fn running(&mut self) -> impl Iterator<Item = &mut Box<dyn Source>> {
         let on = &self.polling;
         self.sources.iter_mut().filter(move |(d, _)| on.contains(d)).map(|(_, s)| s)
@@ -771,8 +825,38 @@ mod tests {
             all: vec![("{0A1B}".into(), "Ubuntu-24.04".into()), ("{FFEE}".into(), "Debian".into())],
             default: Some("{ffee}".into()),
         };
-        let ids = vec!["{0a1b}".into(), "{0A1B}".into(), "{DEAD}".into(), "ffee".into()];
-        assert_eq!(held(&d, &ids), ["Ubuntu-24.04", "Debian"]);
+        let none = || -> Vec<String> { panic!("asked for the running distros") };
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let host = |line: &str| Process { host: true, args: args(line) };
+        let wsl = |line: &str| Process { host: false, args: args(line) };
+        let hosts = [
+            host("wslhost.exe --distro-id {0a1b}"),
+            host("wslhost.exe --distro-id {0A1B} --vm-id {9999}"),
+            host("wslhost.exe --distro-id {DEAD}"),
+            host("wslhost.exe --vm-id {9999} --handle 2404"),
+            host("wslhost.exe --distro-id=ffee"),
+        ];
+        assert_eq!(held(&d, &hosts, none), ["Ubuntu-24.04", "Debian"]);
+        assert_eq!(held(&d, &[host("wslhost.exe {0A1B} 116 120")], none), ["Ubuntu-24.04"], "the one Windows comes with");
+
+        // VS Code's Remote-WSL runs its server through wsl.exe, with no terminal open.
+        assert_eq!(held(&d, &[wsl("wsl.exe -d Ubuntu-24.04 sh -c wslServer.sh")], none), ["Ubuntu-24.04"]);
+        assert_eq!(held(&d, &[wsl("wsl.exe --distribution-id {0A1B}")], none), ["Ubuntu-24.04"]);
+        assert_eq!(held(&d, &[wsl("wsl.exe")], none), ["Debian"], "the default distro");
+        assert!(held(&d, &[wsl("wsl.exe --list --running"), wsl("wsl.exe --shutdown")], none).is_empty());
+
+        // Neither can be read: as before, what's running counts.
+        let unread = [Process { host: true, args: Vec::new() }, Process { host: false, args: Vec::new() }];
+        assert_eq!(held(&d, &unread, || vec!["Debian".into()]), ["Debian"]);
+        assert!(held(&d, &[], none).is_empty());
+    }
+
+    #[test]
+    fn running_distros_come_from_what_wsl_prints() {
+        let utf16: Vec<u8> = "Ubuntu-24.04\r\ndocker-desktop\r\n\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(parse_list(&utf16), ["Ubuntu-24.04", "docker-desktop"]);
+        assert_eq!(parse_list(b"\xef\xbb\xbfDebian\n"), ["Debian"]);
+        assert!(parse_list(b"").is_empty());
     }
 
     #[test]
@@ -973,8 +1057,25 @@ mod tests {
         let watched = vec!["Ubuntu-24.04".to_string()];
         d.touch("Ubuntu-24.04");
         assert!(d.expired(&watched, &watched).is_empty());
+        d.touch("Ubuntu-24.04");
         assert!(d.expired(&watched, &[]).is_empty(), "grace pass 1");
         assert!(d.expired(&watched, &[]).is_empty(), "grace pass 2");
         assert_eq!(d.expired(&watched, &[]), watched, "unwatched after two passes");
+    }
+
+    #[test]
+    fn a_wsl_project_open_in_a_windows_app_stays_watched_while_its_in_front() {
+        let mut d = Drain::default();
+        let watched = vec!["Ubuntu-24.04".to_string()];
+        // Nothing in WSL runs. The window in front is looked at every 15 s, the drain every 3 s.
+        for _ in 0..4 {
+            d.touch("Ubuntu-24.04");
+            for _ in 0..6 {
+                assert!(d.expired(&watched, &[]).is_empty());
+            }
+        }
+        d.touch("Ubuntu-24.04");
+        let left = (0..20).position(|_| !d.expired(&watched, &[]).is_empty());
+        assert_eq!(left, Some(7), "let go once the window isn't in front");
     }
 }
