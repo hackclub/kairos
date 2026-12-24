@@ -996,7 +996,7 @@ fn codex_add_project(page: &mut Page, run: &Path, project: &str, person: &Person
             }
             sleep(Duration::from_millis(500));
         }
-        Ok(false);
+        Ok(false)
     };
     let mut log = String::new();
     let clicked = page.ax_click(&["button"], "Choose project")?;
