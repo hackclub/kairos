@@ -645,7 +645,8 @@ pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
             continue;
         }
         let reply = reply_at.filter(|t| t < at && find(false, *t).is_none()).zip(*reply_words);
-        let done = done_at.filter(|t| t > at && *t < l.ts && find(false, *t).is_none());
+        // Without an end nothing shows the turn ran, and left open it would take away time measured in the hours after it.
+        let done = done_at.map_or(Some(*at), |t| Some(t).filter(|t| t > at && *t < l.ts && find(false, *t).is_none()));
         let mut add = |ts: f64, kind: Kind| {
             known.entry((matches!(kind, Kind::Prompt { .. }), session.clone())).or_default().push((ts, events.len()));
             events.push(Event { harness: l.harness.clone(), ..Event::new(ts, l.project.clone(), kind) });
@@ -670,7 +671,6 @@ pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
                 sent_from: Some(*sent_from),
             },
         );
-        // Left open, the turn would look like it's running for hours and take away time measured after it.
         if let Some(ts) = done {
             add(ts, replied(done_words.unwrap_or(0)));
         }

@@ -336,6 +336,10 @@ impl Recorder {
             return;
         }
         self.stop();
+        // A shorter pause takes over from a longer one, which would still hold in the log after it.
+        if self.paused_until.is_some_and(|u| u > until) {
+            self.write(Event::new(now(), None, Kind::Resume {}));
+        }
         self.paused_until = Some(until);
         self.next_present = None;
         self.write(Event::new(now(), None, Kind::Pause { until }));
@@ -642,8 +646,9 @@ mod tests {
         let before = rec.today.events.len();
         rec.handle(Msg::Pause(now() + 1000.0));
         rec.handle(Msg::Pause(now() + 2000.0));
+        rec.handle(Msg::Pause(now() + 500.0));
         let names: Vec<&str> = rec.today.events[before..].iter().map(|e| e.kind.name()).collect();
-        assert_eq!(names, ["present", "pause", "pause"]);
+        assert_eq!(names, ["present", "pause", "pause", "resume", "pause"], "the shorter one ends the longer ones");
         assert!(rec.next_present.is_none());
 
         let (mut rec, _dir) = recorder("pause-first");

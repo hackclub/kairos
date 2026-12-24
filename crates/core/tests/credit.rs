@@ -2539,5 +2539,5 @@ fn an_approved_late_prompt_takes_no_measured_time_away() {
     let before = after(&credit_v18(&old, &[]));
     assert!(before > 600.0, "{before}");
     assert_eq!(after(&done(Some(4100.0))), before);
-    assert!(after(&done(None)) < before, "a turn with no end runs on");
+    assert_eq!(after(&done(None)), before, "a turn with no known end takes nothing either");
 }

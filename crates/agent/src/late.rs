@@ -51,7 +51,7 @@ impl Logged {
                     Kind::LatePrompt { session, at, .. } => out.prompts.entry(session).or_default().push((at, true)),
                     Kind::Pause { until } => out.paused.push((e.ts, until)),
                     Kind::Resume {} => {
-                        if let Some(p) = out.paused.last_mut() {
+                        for p in &mut out.paused {
                             p.1 = p.1.min(e.ts);
                         }
                     }
@@ -213,7 +213,8 @@ mod tests {
             serde_json::to_string(&Event::new(ts, Some("o/r".into()), kind)).unwrap()
         };
         let events = [recorded(time(5), None), recorded(time(20), None), "not json".into(), recorded(time(30), Some(SentFrom::Other)),
-            serde_json::to_string(&Event::new(time(39), None, Kind::Pause { until: time(59) })).unwrap(), serde_json::to_string(&Event::new(time(42), None, Kind::Resume {})).unwrap(),
+            serde_json::to_string(&Event::new(time(39), None, Kind::Pause { until: time(59) })).unwrap(), serde_json::to_string(&Event::new(time(41), None, Kind::Pause { until: time(58) })).unwrap(),
+            serde_json::to_string(&Event::new(time(42), None, Kind::Resume {})).unwrap(),
             serde_json::to_string(&Event::new(time(45), None, Kind::Pause { until: time(49) })).unwrap()];
         fs::write(data.join("events-2026-12-24.jsonl"), events.join("\n") + "\n").unwrap();
 
