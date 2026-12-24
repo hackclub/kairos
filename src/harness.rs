@@ -124,7 +124,7 @@ pub const ALL: &[Harness] = &[
         id: "opencode",
         source: Source::Github("sst/opencode"),
         bin: "opencode",
-        stores: &[".local/share/opencode/opencode.db", ".local/share/opencode/opencode.db-wal", ".local/share/opencode/opencode.db-shm"],
+        stores: &[".local/share/opencode/opencode.db", ".local/share/opencode/opencode.db-wal", ".local/share/opencode/opencode.db-shm", ".local/share/opencode/log"],
         state: &[".config/opencode", ".local/share/opencode", ".local/state/opencode", ".cache/opencode"],
         // After an update it opens with its release notes.
         first_run: &[(&["What's new in"], &[ENTER])],

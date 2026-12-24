@@ -1,7 +1,2 @@
-t3code latest image
-t3code-codex latest image
-t3code-opencode latest image
-antigravity-app latest image
-opencode-desktop latest image
-claude-desktop latest
-claude-desktop latest
+opencode 1.19.6
+opencode 1.19.6
