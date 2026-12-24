@@ -12,7 +12,7 @@ permissions:
   actions: read
 env:
   # Empty means the version kairos.hackclub.com serves, the one people run.
-  KAIROS: ""
+  KAIROS: "0.1.55"
   # A branch or a ci run, to try its kairosd before it becomes a release. For a branch it's the newest ci run, which can
   # still be building: the lab waits for it.
   CANDIDATE: ""
