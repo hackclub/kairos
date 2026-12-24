@@ -1649,15 +1649,18 @@ fn before_account(h: &harness::Harness, cli: &Path, p: &crate::Place, env: &[(St
     Ok(())
 }
 
-/// The `account` scenario: adds the account at `own` once its turn comes, and starts a thread on it.
-fn drive_account(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &Path, home: &Path, driver: &str, own: &Path) -> Result<()> {
+/// The `account` scenario: adds the account at `own` once its turn comes, and starts a thread on it. Gives from when to when
+/// the window showed a thread with no prompt yet, which names no project.
+fn drive_account(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &Path, home: &Path, driver: &str, own: &Path) -> Result<Sent> {
     let page = std::cell::RefCell::new(page);
+    let mut blank = (0.0, 0.0);
     for (i, turn) in scenario.turns.iter().enumerate() {
         if turn.account {
             let id = "work";
             Client::pair(exe, home, remote::Kind::Web)?.add_account(id, driver, own)?;
             let mut page = page.borrow_mut();
             sleep(Duration::from_secs(5));
+            blank.0 = crate::now();
             page.click_at("document.querySelector('[aria-label=\"New thread in proj\"]')", "New thread in proj")?;
             sleep(Duration::from_secs(2));
             let find = format!("document.querySelector('[data-model-picker-provider=\"{id}\"]')");
@@ -1687,11 +1690,14 @@ fn drive_account(page: &mut Page, scenario: &Scenario, turns: &mut Turns, exe: &
             page.click_at(COMPOSER, "the message box")?;
             page.type_text(prompt)?;
             sleep(Duration::from_millis(400));
+            if turn.account {
+                blank.1 = crate::now();
+            }
             page.key("Enter")
         };
         turns.take(i, turn, send, || page.borrow_mut().text().unwrap_or_default())?;
     }
-    Ok(())
+    Ok(blank)
 }
 
 /// The prompts of the turns on the second account are in its own logs, and none of the others are.
@@ -1895,7 +1901,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         let _ = fs::remove_dir_all(&own);
         before_account(h, &cli, &p, &launch.env, &url, &own)?;
     }
-    let mut elsewhere = None;
+    let (mut elsewhere, mut blank) = (None, Vec::new());
     let log = || OpenOptions::new().create(true).append(true).open(p.run.join("app.log"));
     match app.drive {
         // The Codex app opens a new thread in the folder after --open-project.
@@ -1995,7 +2001,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         }).and_then(|mut page| {
             let r = start(&mut page).and_then(|()| match scenario.name {
                 "remote" => drive_remote(&mut page, &scenario, &mut turns, &exe, &p.home).map(|r| elsewhere = Some(r)),
-                "account" => drive_account(&mut page, &scenario, &mut turns, &exe, &p.home, if h.id == "codex" { "codex" } else { "claudeAgent" }, &own),
+                "account" => drive_account(&mut page, &scenario, &mut turns, &exe, &p.home, if h.id == "codex" { "codex" } else { "claudeAgent" }, &own).map(|b| blank.push(b)),
                 _ => drive(&mut page, COMPOSER, &scenario, &mut turns),
             });
             if r.is_err() {
@@ -2176,7 +2182,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         // macOS gives kairosd no window titles, and the Antigravity app's title is all that names its project. Its time
         // still goes to the project through the prompts it sent, which credit::check sees.
         let shown = if OS == "macos" && matches!(app.source, Source::AntigravityApp) { None } else { Some("proj") };
-        problems.extend(crate::front(&all, h.id, window, shown, &[]));
+        problems.extend(crate::front(&all, h.id, window, shown, &blank));
         problems.extend(typed_in(&all, h.id));
         let (wrong, said) = credit::check(&p.kd, h.id, "proj", &person, &[])?;
         problems.extend(wrong);

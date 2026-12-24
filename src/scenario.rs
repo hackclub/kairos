@@ -473,8 +473,8 @@ pub fn before_account() -> Scenario {
     Scenario {
         name: "before the account",
         turns: vec![
-            Turn { prompt: "write an old note in old.md", acts: vec![Act::Write { path: "old.md", content: "- an old note\n" }], say: "Wrote old.md.", ..Turn::default() },
-            Turn { prompt: "what does the old note say?", say: "It says it is an old note.", ..Turn::default() },
+            Turn { prompt: "this is an old question from before", say: "And an old answer.", ..Turn::default() },
+            Turn { prompt: "and one more old question", say: "One more old answer.", ..Turn::default() },
         ],
     }
 }
