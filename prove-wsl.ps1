@@ -84,16 +84,16 @@ $url = "https://github.com/openai/codex/releases/download/rust-v$ver/codex-packa
 Write-Host "Downloading $url"
 Invoke-WebRequest -Uri $url -OutFile $tgzWin
 $tgzLinux = (wsl.exe -d $distro -e wslpath -u ($tgzWin -replace '\\', '/')).Trim()
-wsl.exe -d $distro -e sh -c "set -eu
+wsl.exe -d $distro -u root -e sh -c "set -eu
 mkdir -p /tmp/codex-unpack
 tar -xzf '$tgzLinux' -C /tmp/codex-unpack
 if [ -f /tmp/codex-unpack/bin/codex ]; then
-  cp /tmp/codex-unpack/bin/codex /home/tester/.local/bin/codex
+  cp /tmp/codex-unpack/bin/codex /usr/local/bin/codex
 else
-  find /tmp/codex-unpack -type f -name 'codex*' -exec cp {} /home/tester/.local/bin/codex \; -quit
+  find /tmp/codex-unpack -type f -name 'codex*' -exec cp {} /usr/local/bin/codex \; -quit
 fi
-chmod +x /home/tester/.local/bin/codex
-/home/tester/.local/bin/codex --version
+chmod 755 /usr/local/bin/codex
+codex --version
 "
 
 Write-Host "=== 3. Configure Codex & start local fake Responses API server ==="
@@ -153,7 +153,7 @@ trust_level = "trusted"
 '@
 [System.IO.File]::WriteAllText("\\wsl.localhost\$distro\home\tester\.codex\config.toml", $codexCfg)
 
-wsl.exe -d $distro -e sh -c 'grep -q "LAB_KEY" /home/tester/.bashrc || printf "\nexport LAB_KEY=lab\nexport PATH=\"\$HOME/.local/bin:\$PATH\"\n" >> /home/tester/.bashrc'
+wsl.exe -d $distro -e sh -c 'for f in /home/tester/.bashrc /home/tester/.profile; do grep -q "LAB_KEY" "$f" 2>/dev/null || printf "\nexport LAB_KEY=lab\n" >> "$f"; done'
 
 $modelProc = Start-Process wsl.exe -ArgumentList @('-d', $distro, '-e', 'python3', '/tmp/fake_model.py') -WindowStyle Hidden -PassThru
 Start-Sleep -Seconds 2
@@ -195,6 +195,8 @@ function Wait-Focus([string]$label, [int]$afterIdx, [string]$wantClass, [string]
     Write-Host "FAIL [$label]: wanted class=$wantClass project=$wantProject, fgTitle=[$([WinUi]::ForegroundTitle())]"
     Write-Host "  All focus events so far:"
     Read-FocusEvents | ForEach-Object { Write-Host "    ts=$($_.ts) class=$($_.class) project=$($_.project)" }
+    Write-Host "  WSL processes:"
+    & wsl.exe -d $distro -e ps -ef | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
     Write-Host "  kairosd diag:"
     Get-Content -Path "$data\diag.log" -ErrorAction SilentlyContinue | Select-Object -Last 30 | ForEach-Object { Write-Host "    $_" }
     throw "Failed check: $label"

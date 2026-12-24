@@ -25,7 +25,6 @@ jobs:
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
-          additional-packages: git
       - name: prove WSL focus classification in real window
         shell: pwsh
         run: ./prove-wsl.ps1
