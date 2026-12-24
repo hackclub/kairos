@@ -565,6 +565,32 @@ fn spawn_idle(tx: Sender<Msg>) -> bool {
     true
 }
 
+pub fn wsl_host_ids() -> Vec<String> {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snap = Handle(snap);
+    let mut entry = PROCESSENTRY32W::default();
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut ids = Vec::new();
+    let mut ok = unsafe { Process32FirstW(snap.0, &mut entry) };
+    while ok != 0 {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if name.eq_ignore_ascii_case("wslhost.exe") {
+            if let Some(cmd) = process_string(entry.th32ProcessID, COMMAND_LINE) {
+                let args = split_command_line(&cmd);
+                if let Some(id) = crate::wsl::distro_id_flag(&args) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        ok = unsafe { Process32NextW(snap.0, &mut entry) };
+    }
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::windows::ffi::OsStrExt;

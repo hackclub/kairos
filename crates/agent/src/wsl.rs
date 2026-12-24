@@ -1,13 +1,18 @@
-//! The distros WSL has on this device, which of them run, and readers for the agents people run inside them. A distro
-//! that isn't running is never touched, since reaching into it could start it.
+//! The distros WSL has on this device, which of them are held open by another process, and readers for the agents people
+//! run inside them. A distro with no live wslhost.exe is left alone after draining, since touching `\\wsl$` wakes it or
+//! keeps it from idling out.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+#[cfg(windows)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, PoisonError};
+#[cfg(windows)]
+use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +23,8 @@ use serde_json::Value;
 use crate::classify::{normalize, Procs, Tree};
 use crate::now;
 
-const CHECK_EVERY: Duration = Duration::from_secs(60);
-const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const HOMES_EVERY: Duration = Duration::from_secs(60);
+const TAIL_PASSES: u8 = 2;
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
 const FRESH: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_secs(15);
@@ -419,16 +424,23 @@ pub fn installed() -> Distros {
     Distros::default()
 }
 
-/// What `wsl.exe --list` prints: UTF-16 unless WSL_UTF8 is set, one name a line.
-fn parse_list(out: &[u8]) -> Vec<String> {
-    let text = if out.contains(&0) {
-        String::from_utf16_lossy(&out.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
-    } else {
-        String::from_utf8_lossy(out).into_owned()
-    };
-    text.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')).filter(|l| !l.is_empty()).map(String::from).collect()
+#[cfg(any(windows, test))]
+pub fn distro_id_flag(args: &[String]) -> Option<&str> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a.eq_ignore_ascii_case("--distro-id") {
+            return it.next().map(String::as_str).filter(|s| !s.is_empty());
+        }
+        if let Some((k, v)) = a.split_once('=') {
+            if k.eq_ignore_ascii_case("--distro-id") && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
+#[cfg(windows)]
 fn run_wsl(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     let mut cmd = Command::new("wsl.exe");
     cmd.args(args)
@@ -438,7 +450,6 @@ fn run_wsl(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let Ok(mut child) = cmd.spawn() else { return None };
     let Some(mut out) = child.stdout.take() else {
@@ -467,16 +478,36 @@ fn run_wsl(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     status.success().then_some(out)
 }
 
-/// The installed distros running now. wsl.exe only runs when the registry lists a distro, so a device without WSL never
-/// starts it.
-fn running(d: &Distros) -> Vec<String> {
+fn held(d: &Distros, host_ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in host_ids {
+        if let Some(name) = d.by_id(id) {
+            if !out.iter().any(|n: &String| n == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn held_distros() -> Vec<String> {
+    let d = installed();
     if d.all.is_empty() {
         return Vec::new();
     }
-    let Some(out) = run_wsl(&["--list", "--running", "--quiet"], LIST_TIMEOUT) else {
-        return Vec::new();
-    };
-    parse_list(&out).iter().filter_map(|n| d.by_name(n).map(String::from)).collect()
+    held(&d, &crate::platform::wsl_host_ids())
+}
+
+pub fn path_distro(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let norm = raw.replace('/', "\\");
+    let rest = norm.strip_prefix(r"\\?\UNC\").or_else(|| norm.strip_prefix(r"\\"))?;
+    let (host, tail) = rest.split_once('\\')?;
+    if !host.eq_ignore_ascii_case("wsl$") && !host.eq_ignore_ascii_case("wsl.localhost") {
+        return None;
+    }
+    let distro = tail.split('\\').next().filter(|d| !d.is_empty())?;
+    Some(distro.to_string())
 }
 
 /// Only called when a live wslhost.exe for `target.distro` is in the foreground window, so the
@@ -553,33 +584,89 @@ pub struct Readers {
     copies: PathBuf,
     made: HashSet<(String, String)>,
     sources: Vec<(String, Box<dyn Source>)>,
-    running: Vec<String>,
+    polling: Vec<String>,
+    tail: HashMap<String, u8>,
+    homes_at: HashMap<String, Instant>,
+    since: HashMap<String, f64>,
     checked: Option<Instant>,
 }
 
 impl Readers {
     pub fn new(copies: PathBuf) -> Readers {
-        Readers { copies, made: HashSet::new(), sources: Vec::new(), running: Vec::new(), checked: None }
+        Readers {
+            copies,
+            made: HashSet::new(),
+            sources: Vec::new(),
+            polling: Vec::new(),
+            tail: HashMap::new(),
+            homes_at: HashMap::new(),
+            since: HashMap::new(),
+            checked: None,
+        }
     }
 
-    /// Once a minute: which distros run, and readers for homes not seen before, picking up from `saved`.
+    /// Which distros have a live wslhost.exe (plus two draining passes after the last one exits), and readers for homes
+    /// not seen before, picking up from `saved`.
     pub fn refresh(&mut self, saved: &Value) {
-        if self.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
-            return;
-        }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let last = self.checked.map(|t| now - t.elapsed().as_secs_f64());
-        self.checked = Some(Instant::now());
-        self.running = running(&installed());
-        for distro in &self.running {
-            for home in homes(distro) {
+        let held = held_distros();
+        let copies = self.copies.clone();
+        self.refresh_with(saved, Instant::now(), now, &held, homes, |distro, home| readers(distro, home, &copies));
+    }
+
+    fn refresh_with(
+        &mut self,
+        saved: &Value,
+        at: Instant,
+        now: f64,
+        held: &[String],
+        mut list_homes: impl FnMut(&str) -> Vec<String>,
+        mut make_readers: impl FnMut(&str, &str) -> Vec<Box<dyn Source>>,
+    ) {
+        let last = self.checked.map(|t| now - at.saturating_duration_since(t).as_secs_f64());
+        self.checked = Some(at);
+
+        let mut polling = Vec::new();
+        for distro in held {
+            if !polling.contains(distro) {
+                polling.push(distro.clone());
+            }
+            self.tail.insert(distro.clone(), TAIL_PASSES);
+        }
+        self.tail.retain(|distro, left| {
+            if polling.contains(distro) {
+                return true;
+            }
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            polling.push(distro.clone());
+            true
+        });
+        self.polling = polling;
+
+        for distro in held {
+            if self.homes_at.get(distro).is_some_and(|t| at.saturating_duration_since(*t) < HOMES_EVERY) {
+                continue;
+            }
+            if let Some(t) = last {
+                self.since.entry(distro.clone()).or_insert(t);
+            }
+            let found = list_homes(distro);
+            if found.is_empty() {
+                continue;
+            }
+            self.homes_at.insert(distro.clone(), at);
+            let start = self.since.remove(distro).or(last);
+            for home in found {
                 if !self.made.insert((distro.clone(), home.clone())) {
                     continue;
                 }
-                for mut s in readers(distro, &home, &self.copies) {
+                for mut s in make_readers(distro, &home) {
                     if let Some(v) = saved.get(s.name()) {
                         s.restore(v);
-                    } else if let Some(t) = last {
+                    } else if let Some(t) = start {
                         // Not there at the last look, while kairosd ran: what it holds from since then is work.
                         s.start_at(t);
                     }
@@ -589,9 +676,9 @@ impl Readers {
         }
     }
 
-    /// The readers whose distro runs.
+    /// The readers whose distro is held open or draining after its last wslhost.exe exited.
     pub fn running(&mut self) -> impl Iterator<Item = &mut Box<dyn Source>> {
-        let on = &self.running;
+        let on = &self.polling;
         self.sources.iter_mut().filter(move |(d, _)| on.contains(d)).map(|(_, s)| s)
     }
 
@@ -602,14 +689,59 @@ impl Readers {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    use kairos_core::sources::Found;
+    use serde_json::json;
+
     use super::*;
 
+    struct FakeSource {
+        name: &'static str,
+        polls: Arc<AtomicU32>,
+        offset: u64,
+        started: Option<f64>,
+    }
+
+    impl Source for FakeSource {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn harness(&self) -> &'static str {
+            "codex"
+        }
+        fn poll(&mut self) -> Vec<Found> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.offset += 10;
+            Vec::new()
+        }
+        fn state(&self) -> Value {
+            json!({ "offset": self.offset, "started": self.started })
+        }
+        fn restore(&mut self, state: &Value) {
+            self.offset = state.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        }
+        fn start_at(&mut self, t: f64) {
+            self.started = Some(t);
+        }
+    }
+
     #[test]
-    fn running_distros_come_from_what_wsl_prints() {
-        let utf16: Vec<u8> = "Ubuntu-24.04\r\ndocker-desktop\r\n\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(parse_list(&utf16), ["Ubuntu-24.04", "docker-desktop"]);
-        assert_eq!(parse_list(b"\xef\xbb\xbfDebian\n"), ["Debian"]);
-        assert!(parse_list(b"").is_empty());
+    fn distro_ids_come_from_wslhost_command_lines() {
+        let session = vec!["--distro-id".into(), "{0A1B}".into(), "--vm-id".into(), "{9999}".into()];
+        let equals = vec!["wslhost.exe".into(), "--distro-id={FFEE}".into()];
+        let vm_only = vec!["--vm-id".into(), "{9999}".into(), "--handle".into(), "2404".into()];
+        assert_eq!(distro_id_flag(&session), Some("{0A1B}"));
+        assert_eq!(distro_id_flag(&equals), Some("{FFEE}"));
+        assert_eq!(distro_id_flag(&vm_only), None);
+
+        let d = Distros {
+            all: vec![("{0A1B}".into(), "Ubuntu-24.04".into()), ("{FFEE}".into(), "Debian".into())],
+            default: Some("{ffee}".into()),
+        };
+        let ids = vec!["{0a1b}".into(), "{0A1B}".into(), "{DEAD}".into(), "ffee".into()];
+        assert_eq!(held(&d, &ids), ["Ubuntu-24.04", "Debian"]);
     }
 
     #[test]
@@ -623,6 +755,17 @@ mod tests {
         assert_eq!(d.by_name("ubuntu-24.04"), Some("Ubuntu-24.04"));
         assert_eq!(d.by_name("Arch"), None);
         assert_eq!(d.default_name(), Some("Debian"));
+    }
+
+    #[test]
+    fn wsl_paths_name_their_distro() {
+        assert_eq!(path_distro(Path::new(r"\\wsl$\Ubuntu-24.04\home\ada\proj")).as_deref(), Some("Ubuntu-24.04"));
+        assert_eq!(path_distro(Path::new(r"\\wsl.localhost\Ubuntu-24.04\home\ada")).as_deref(), Some("Ubuntu-24.04"));
+        assert_eq!(path_distro(Path::new(r"\\?\UNC\wsl$\Ubuntu-24.04\home\ada")).as_deref(), Some("Ubuntu-24.04"));
+        assert_eq!(path_distro(Path::new(r"\\?\UNC\WSL.LOCALHOST\Debian\app")).as_deref(), Some("Debian"));
+        assert_eq!(path_distro(Path::new(r"C:\Users\ada\proj")), None);
+        assert_eq!(path_distro(Path::new(r"\\server\share\repo")), None);
+        assert_eq!(path_distro(Path::new("/home/ada/proj")), None);
     }
 
     #[test]
@@ -707,5 +850,89 @@ mod tests {
         cache.finish(&target, t0 + Duration::from_secs(610), None);
         let (got, spawn) = cache.poll(&target, t0 + Duration::from_secs(611), true);
         assert!(got.is_none() && !spawn, "failed probe past HOLD expires the stale answer");
+    }
+
+    #[test]
+    fn readers_poll_only_while_held_drain_two_passes_and_keep_offsets() {
+        let saved = json!({ "codex@wsl:Ubuntu:/home/ada": { "offset": 40 } });
+        let polls = Arc::new(AtomicU32::new(0));
+        let mut homes_calls = 0u32;
+        let mut readers = Readers::new(PathBuf::from("/k/wsl"));
+        let t0 = Instant::now();
+        let make = |p: &Arc<AtomicU32>| {
+            let p = p.clone();
+            move |_d: &str, _h: &str| -> Vec<Box<dyn Source>> {
+                vec![Box::new(FakeSource { name: "codex@wsl:Ubuntu:/home/ada", polls: p.clone(), offset: 0, started: None })]
+            }
+        };
+
+        readers.refresh_with(&saved, t0, 100.0, &[], |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        assert_eq!(homes_calls, 0, "stopped distro is never touched");
+        assert_eq!(readers.running().count(), 0);
+
+        let ubuntu = vec!["Ubuntu".to_string()];
+        readers.refresh_with(&saved, t0 + Duration::from_secs(3), 103.0, &ubuntu, |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        assert_eq!(homes_calls, 1);
+        for s in readers.running() {
+            s.poll();
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        assert_eq!(readers.all().next().unwrap().state()["offset"], 50, "picked up from saved offset 40");
+
+        readers.refresh_with(&saved, t0 + Duration::from_secs(6), 106.0, &ubuntu, |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        assert_eq!(homes_calls, 1, "does not re-scan /home every 3s");
+        for s in readers.running() {
+            s.poll();
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+
+        // Last wslhost.exe exits: keep polling for two draining passes, then stop touching the distro.
+        readers.refresh_with(&saved, t0 + Duration::from_secs(9), 109.0, &[], |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        assert_eq!(homes_calls, 1);
+        for s in readers.running() {
+            s.poll();
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 3, "tail pass 1");
+
+        readers.refresh_with(&saved, t0 + Duration::from_secs(12), 112.0, &[], |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        for s in readers.running() {
+            s.poll();
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 4, "tail pass 2");
+
+        readers.refresh_with(&saved, t0 + Duration::from_secs(15), 115.0, &[], |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        assert_eq!(readers.running().count(), 0, "stops polling after two draining passes");
+        assert_eq!(readers.all().count(), 1, "keeps reader and its offsets");
+        assert_eq!(readers.all().next().unwrap().state()["offset"], 80);
+
+        // Distro starts again: picks up from saved in-memory offset without recreating the reader.
+        readers.refresh_with(&saved, t0 + Duration::from_secs(40), 140.0, &ubuntu, |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        for s in readers.running() {
+            s.poll();
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 5);
+        assert_eq!(readers.all().next().unwrap().state()["offset"], 90);
+    }
+
+    #[test]
+    fn cold_boot_retries_homes_and_preserves_start_time() {
+        let polls = Arc::new(AtomicU32::new(0));
+        let mut readers = Readers::new(PathBuf::from("/k/wsl"));
+        let t0 = Instant::now();
+        let ubuntu = vec!["Ubuntu".to_string()];
+        let make = |p: &Arc<AtomicU32>| {
+            let p = p.clone();
+            move |_d: &str, _h: &str| -> Vec<Box<dyn Source>> {
+                vec![Box::new(FakeSource { name: "codex@wsl:Ubuntu:/home/ada", polls: p.clone(), offset: 0, started: None })]
+            }
+        };
+
+        readers.refresh_with(&Value::Null, t0, 100.0, &[], |_| Vec::new(), make(&polls));
+        readers.refresh_with(&Value::Null, t0 + Duration::from_secs(3), 103.0, &ubuntu, |_| Vec::new(), make(&polls));
+        assert_eq!(readers.all().count(), 0);
+
+        readers.refresh_with(&Value::Null, t0 + Duration::from_secs(6), 106.0, &ubuntu, |_| vec!["/home/ada".into()], make(&polls));
+        assert_eq!(readers.all().count(), 1);
+        assert_eq!(readers.all().next().unwrap().state()["started"], json!(100.0));
     }
 }
