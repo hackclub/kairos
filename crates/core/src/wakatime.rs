@@ -208,6 +208,7 @@ pub fn editor(user_agent: &str) -> Option<String> {
 /// The agent a heartbeat made from its log names last in its user agent (`... opus/5-5 claude-code/2.1.319` is `claude-code`).
 pub fn agent(user_agent: &str) -> Option<String> {
     let name = user_agent.split_whitespace().filter_map(|t| t.split_once('/').map(|(n, _)| n)).last()?;
+    let name = name.strip_suffix("-wakatime").unwrap_or(name);
     (!name.eq_ignore_ascii_case("wakatime") && !name.is_empty()).then(|| name.chars().take(40).collect::<String>().to_lowercase())
 }
 
@@ -217,6 +218,13 @@ pub fn agent(user_agent: &str) -> Option<String> {
 /// wakatime-cli files them under `ai coding` because an agent was busy in the same project.
 pub fn from_agent(heartbeat: &serde_json::Value) -> bool {
     heartbeat.get("ai_session").is_some_and(|s| !s.is_null())
+}
+
+const AGENT_PLUGINS: &[&str] = &["claude-code", "codex", "cortex-code", "cursor-agent", "omp", "opencode", "qodercli"];
+
+/// Whether a heartbeat came from the WakaTime plugin of an agent with no editor of its own. It has no `ai_session`.
+pub fn from_agent_plugin(user_agent: &str) -> bool {
+    editor(user_agent).is_some_and(|e| AGENT_PLUGINS.contains(&e.as_str()))
 }
 
 /// The config wakatime-cli reads: `$WAKATIME_HOME/.wakatime.cfg`, else `~/.wakatime.cfg` unless only
@@ -693,6 +701,7 @@ mod tests {
     fn agents_from_user_agents() {
         assert_eq!(agent("wakatime/v2.28.0 (linux-7.2.4-arch1-2-unknown) go1.27.3 opus/5-5 claude-code/2.1.319").as_deref(), Some("claude-code"));
         assert_eq!(agent("wakatime/v2.28.0 (linux-7.2.4) go1.27.3 gemini/3.8-flash-low antigravity-cli/unknown").as_deref(), Some("antigravity-cli"));
+        assert_eq!(agent("wakatime/v2.28.0 (linux-7.2.4) go1.27.3 claude-code/2.1.319 claude-code-wakatime/3.1.6").as_deref(), Some("claude-code"));
         assert_eq!(agent("wakatime/v2.28.0 (linux-7.2.4) go1.27.3"), None);
         assert_eq!(agent(""), None);
     }

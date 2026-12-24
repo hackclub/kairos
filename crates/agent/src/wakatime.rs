@@ -10,7 +10,7 @@ use base64::Engine;
 use kairos_core::event::{Cursor, Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::Project;
-use kairos_core::wakatime::{self, editor, from_agent, Released, Upstream};
+use kairos_core::wakatime::{self, editor, from_agent, from_agent_plugin, Released, Upstream};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::redirect::Policy;
@@ -137,7 +137,8 @@ fn heartbeat(
     ex: &Exclusions,
 ) -> Result<Option<Event>, &'static str> {
     let at = h.get("time").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0).ok_or("missing time")?;
-    let agent = from_agent(h);
+    let user_agent = h.get("user_agent").and_then(Value::as_str).or(user_agent);
+    let agent = from_agent(h) || user_agent.is_some_and(from_agent_plugin);
     if !agent && via == Via::Shadow {
         return Ok(None);
     }
@@ -164,7 +165,6 @@ fn heartbeat(
         .and_then(|(proj, p)| p.strip_prefix(&proj.root).ok())
         .map(|rel| rel.to_string_lossy().replace('\\', "/"))
         .filter(|rel| !rel.is_empty() && rel.len() <= MAX_PATH_LEN);
-    let user_agent = h.get("user_agent").and_then(Value::as_str).or(user_agent);
     let lines = |k: &str| h.get(k).and_then(Value::as_i64);
     let write = h.get("is_write").and_then(Value::as_bool).unwrap_or(false);
     if agent {
@@ -488,6 +488,20 @@ mod tests {
         let (events, answers) = heartbeats(&Value::Array(many), None, Via::Relay, project, |_| None, &Exclusions::default());
         assert_eq!(events.len(), MAX_HEARTBEATS);
         assert_eq!(answers.iter().filter(|a| a[1] == 400).count(), 2);
+    }
+
+    #[test]
+    fn an_agents_own_wakatime_plugin_is_not_the_person() {
+        let beat = |ua: &str| {
+            let body = json!([{ "entity": abs("/w/kairos/bun.lock"), "type": "file", "category": "coding", "time": 1.0, "is_write": true, "user_agent": ua }]);
+            heartbeats(&body, None, Via::Relay, project, |_| None, &Exclusions::default()).0.remove(0)
+        };
+        let agent = beat("wakatime/v1.118.0 (linux-6.8.0) go1.24.4 claude-code/2.1.319 claude-code-wakatime/3.1.6");
+        let kind = Kind::AiHeartbeat { at: 1.0, sent: true, agent: Some("claude-code".into()), path: Some("bun.lock".into()), language: None, write: true, ai_lines: None };
+        assert_eq!((agent.project.as_deref(), agent.kind), (Some("ObayM/kairos"), kind));
+        for ua in ["wakatime/v1 (x) go1 vscode/1.95.0 vscode-wakatime/24.6.2", "wakatime/v1 (x) go1 cursor/1.0 cursor-wakatime/24.6.2"] {
+            assert_eq!(beat(ua).kind.name(), "heartbeat", "{ua}");
+        }
     }
 
     #[test]

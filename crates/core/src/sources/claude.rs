@@ -491,7 +491,7 @@ fn answered(turn: &mut Turn, e: &Value, ts: f64, out: &mut Vec<Found>) {
                 };
                 let answer_words = match why {
                     Ask::Question => e.pointer("/toolUseResult/answers").map_or(0, |a| string_words(a, usize::MAX)),
-                    _ => 0,
+                    _ => result_text(b).map_or(0, |t| typed_rejection(&t)),
                 };
                 let kind = Kind::Answered { session: session.clone(), asked, why, shown_words, answer_words };
                 out.push(Found { ts, cwd: turn.start(), kind });
@@ -519,6 +519,12 @@ fn shown_words(tool: Option<&str>, input: &Value) -> usize {
         Some("ExitPlanMode") => text(input.get("plan")),
         _ => string_words(input, SHOWN_CAP),
     }
+}
+
+// What the person typed while turning down a plan or a tool call.
+fn typed_rejection(result: &str) -> usize {
+    let said = result.strip_prefix("The user doesn't want to").and_then(|r| r.split_once("the user said:\n"));
+    said.map_or(0, |(_, said)| words(said.split("\n\nNote: The user").next().unwrap_or_default()))
 }
 
 fn result_text(block: &Value) -> Option<String> {
@@ -1726,6 +1732,20 @@ mod tests {
         assert_eq!(got[0].1, Kind::Answered { session: "s1".into(), asked: base("10:00:20"), why: Ask::Plan, shown_words: 8, answer_words: 0 });
         let rejected = decided(PLAN_OK.to_string(), "user_reject");
         assert_eq!(answers(&run(&[P, TOOL, PLAN, &rejected, DONE])).len(), 1);
+    }
+
+    #[test]
+    fn what_the_person_typed_turning_something_down_counts() {
+        let typed = |f: &Found| matches!(f.kind, Kind::Answered { answer_words, .. } if answer_words == 5);
+        let refused = |how: &str| format!(r"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). {how}");
+        let said = refused("To tell you how to proceed, the user said:\nkeep the old parser please\n\nNote: The user's next message may contain a correction or preference.");
+        let plan = decided(PLAN_OK.replace("User has approved your plan", &said.replace("\n", r"\n")), "user_reject");
+        assert!(run(&[P, TOOL, PLAN, &plan, DONE]).iter().any(typed));
+        let call = decided(bash_result("p1", &said, true), "user_reject");
+        assert!(run(&[P, TOOL, &bash("p1", "cargo test --all"), &call, DONE]).iter().any(typed));
+        let silent = decided(bash_result("p1", &refused("STOP what you are doing and wait for the user to tell you how to proceed."), true), "user_reject");
+        let got = answers(&run(&[P, TOOL, &bash("p1", "cargo test --all"), &silent, DONE]));
+        assert!(matches!(got[0].1, Kind::Answered { answer_words: 0, .. }));
     }
 
     #[test]

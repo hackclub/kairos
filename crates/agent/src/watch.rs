@@ -19,7 +19,7 @@ use crate::git;
 use crate::project_ids::ProjectIds;
 use crate::{now, Msg};
 
-const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".next"];
+const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".next", ".godot"];
 const QUIET: Duration = Duration::from_secs(2);
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const MAX_DIRS: usize = 8192;
@@ -244,6 +244,12 @@ mod tests {
         for name in ["hello.py", "a.tmp.rs", "a.tmp.c", "a.tmp.db", "a.tmp.12", "a.tmp.", "a.tmp.1..2", "a.tmp.x.1f", "tmp.123", "template.html", ".fx-stage-notes", "fx-stage-01f2a4da1b97b00718356b08afc4066c"] {
             assert!(!ignored(Path::new("/w/p/src").join(name).as_path()), "{name}");
         }
+    }
+
+    #[test]
+    fn godots_cache_is_not_a_save() {
+        assert!(ignored(Path::new("/w/game/.godot/editor/project_metadata.cfg")));
+        assert!(!ignored(Path::new("/w/game/project.godot")));
     }
 
     #[test]
