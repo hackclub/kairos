@@ -6,28 +6,18 @@ permissions:
   contents: read
   actions: read
 jobs:
-  prove:
+  probe:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           ref: lab-wsl-windows
-      - name: download wsl-windows CI build and served 0.1.64
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          gh run download 51627772856 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
-          curl -fsSL -o dist64.tgz https://github.com/hackclub/kairos/releases/download/v0.1.64/kairos-dist-0.1.64.tar.gz
-          mkdir -p dist64
-          tar -xzf dist64.tgz -C dist64
-          ls -la dist dist64/windows-x86_64
       - name: set up WSL2
         uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
-      - name: prove WSL focus, hang resistance, and 0.1.64 idle comparison
+      - name: probe WSL2 keep-awake, wslhost, background procs, and watchers
         shell: pwsh
-        run: ./prove-wsl.ps1
+        run: ./probe-awake.ps1
