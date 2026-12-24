@@ -10,7 +10,6 @@ swiftc -O ci/windows.swift -o "$T/windows"
 keys() { "$T/keys" "$@"; }
 line() { keys type "$1"; sleep 0.5; keys key 36; }
 cmd() { keys key "$1" cmd; }
-window1() { keys key 18 optcmd; sleep 1; }
 
 install() {
   rm -rf /Applications/iTerm.app
@@ -74,10 +73,13 @@ sleep 15
 tree "iTerm2 back"
 keys deny; keys deny
 screencapture -x "$T/shots/back.png"
-window1; cmd 18; sleep 3; keys type x; sleep 3; keys type x
-check "restored tab 1, opencode" "agent_terminal proj-a"
-cmd 19; sleep 3; keys type x; sleep 3; keys type x
-check "restored tab 2, a shell" "terminal proj-b"
+# iTerm2 puts the tabs it brings back in a window of their own, next to a new one with a shell in the home folder.
+tab() { keys key "$1" optcmd; sleep 1; [ -z "${2:-}" ] || cmd "$2"; sleep 3; keys type x; sleep 3; keys type x; }
+tab 19 19; check "restored window, tab 2: opencode" "agent_terminal proj-a"
+tab 19 18; check "restored window, tab 1: a shell" "terminal proj-b"
+tab 18; check "new window: a shell in home" "other -"
+tab 19 19; check "restored window, tab 2 again" "agent_terminal proj-a"
+tab 18; keys key 51; keys key 51
 cmd 17; sleep 3
 line "cd $T/e2e/proj-c"
 sleep 3; keys type x

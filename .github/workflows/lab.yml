@@ -8,7 +8,7 @@ permissions:
 env:
   # ci runs whose kairosd is compared: the release branch's and the fix's (a run id or a branch).
   OLD: "51609848790"
-  CANDIDATE: fix/terminals
+  CANDIDATE: "51624252807"
   GH_TOKEN: ${{ github.token }}
 jobs:
   run:
@@ -20,6 +20,7 @@ jobs:
           - { os: macos-latest, target: macos-aarch64, what: update }
           - { os: windows-latest, target: windows-x86_64, what: conemu }
           - { os: windows-latest, target: windows-x86_64, what: cmder }
+          - { os: windows-latest, target: windows-x86_64, what: conemu32 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:

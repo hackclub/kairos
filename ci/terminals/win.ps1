@@ -1,4 +1,4 @@
-# ConEmu's tabs as the kairosd in dist/old and the one in dist/new see them. Usage: win.ps1 conemu|cmder
+# ConEmu's tabs as the kairosd in dist/old and the one in dist/new see them. Usage: win.ps1 conemu|conemu32|cmder
 param([string]$which)
 $T = $env:RUNNER_TEMP
 $shots = "$T\shots"
@@ -66,12 +66,12 @@ function Tree([string]$label) {
       Walk $p.ProcessId ($depth + 1)
     }
   }
-  foreach ($r in $all | Where-Object Name -like 'ConEmu64.exe') { Write-Host "$($r.ProcessId) $($r.Name)  $($r.CommandLine)"; Walk $r.ProcessId 1 }
+  foreach ($r in $all | Where-Object Name -in 'ConEmu64.exe', 'ConEmu.exe') { Write-Host "$($r.ProcessId) $($r.Name)  $($r.CommandLine)"; Walk $r.ProcessId 1 }
   Write-Host ([W]::Dump())
 }
 
 New-Item -ItemType Directory -Force "$T\app" | Out-Null
-if ($which -eq 'conemu') {
+if ($which -like 'conemu*') {
   curl.exe -fsSL -o "$T\app.7z" https://github.com/ConEmu/ConEmu/releases/download/v23.07.24/ConEmuPack.230724.7z
 } else {
   curl.exe -fsSL -o "$T\app.7z" https://github.com/cmderdev/cmder/releases/download/v1.3.26/cmder_mini.zip
@@ -81,13 +81,14 @@ if ($which -eq 'conemu') {
 foreach ($k in 'old', 'new') { $env:KAIROS_DIR = "$T\$k"; Start-Process "dist\$k\kairosd.exe" -WindowStyle Hidden }
 Remove-Item Env:KAIROS_DIR
 Start-Sleep 3
-if ($which -eq 'conemu') {
-  Start-Process "$T\app\ConEmu64.exe" -ArgumentList '-basic', '-dir', "$T\e2e\proj-a", '-run', 'cmd', '/k'
+if ($which -like 'conemu*') {
+  $exe = if ($which -eq 'conemu32') { 'ConEmu' } else { 'ConEmu64' }
+  Start-Process "$T\app\$exe.exe" -ArgumentList '-basic', '-dir', "$T\e2e\proj-a", '-run', 'cmd', '/k'
 } else {
   Start-Process "$T\app\Cmder.exe" -ArgumentList '/start', "$T\e2e\proj-a"
 }
 Start-Sleep 25
-$gui = Get-Process ConEmu64 | Select-Object -First 1
+$gui = Get-Process ConEmu64, ConEmu -ErrorAction SilentlyContinue | Select-Object -First 1
 [W]::SetForegroundWindow($gui.MainWindowHandle) | Out-Null
 Tree 'started'
 Check 'tab 1, a shell' 'terminal proj-a'
@@ -114,5 +115,5 @@ foreach ($k in 'old', 'new') {
   Focus $k | ForEach-Object { Write-Host "$($_.ts) $($_.class) $($_.project)" }
 }
 $script:results | ForEach-Object { Write-Host $_ }
-Get-Process kairosd, ConEmu64 -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process kairosd, ConEmu64, ConEmu -ErrorAction SilentlyContinue | Stop-Process -Force
 exit $script:failed
