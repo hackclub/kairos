@@ -601,7 +601,15 @@ impl Editor {
         let child = cmd.spawn().with_context(|| format!("starting {}", exe.display()))?;
         let folder = exe.parent().context("VS Code has no folder")?.to_path_buf();
         let mut editor = Editor { child, folder, page: None };
-        editor.page = Some(vscode_start(PORT)?);
+        let page = match vscode_start(PORT) {
+            Ok(page) => page,
+            Err(e) => {
+                drop(editor);
+                keep_logs(&data.join("logs"), &p.run);
+                return Err(e);
+            }
+        };
+        editor.page = Some(page);
         Ok(editor)
     }
 
@@ -1938,6 +1946,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let mut daemon = crate::daemon(args, &p)?;
     sleep(Duration::from_secs(2));
     let mut cmd = Command::new(&exe);
+    let mut vscode_logs = None;
     let launch = if matches!(app.source, Source::VsCode) {
         let (data, named) = vscode_data(&p.home)?;
         vscode_setup(&data, &url)?;
@@ -1945,6 +1954,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         if named {
             cmd.arg(format!("--user-data-dir={}", data.display()));
         }
+        vscode_logs = Some(data.join("logs"));
         harness::Launch::default()
     } else {
         (h.prepare)(&p.home, &p.project, &url, "latest")?
@@ -2204,6 +2214,9 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     }
     if drove.is_err() {
         keep_logs(&p.home, &p.run);
+        if let Some(logs) = &vscode_logs {
+            keep_logs(logs, &p.run);
+        }
         if cfg!(windows) && app.id == "opencode-desktop" {
             if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                 keep_logs(&local.join("rune-opencode.stable").join("Logs"), &p.run);
