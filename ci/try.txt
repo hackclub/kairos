@@ -1,7 +1,6 @@
-opencode-desktop latest
-opencode-desktop latest
-opencode-desktop latest
-opencode-desktop latest
-opencode-desktop latest
-opencode 1.x
-opencode 1.19.6
+claude-desktop latest
+claude-desktop latest
+claude-desktop latest
+claude-desktop latest
+claude-code latest vscode
+codex latest vscode
