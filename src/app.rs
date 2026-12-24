@@ -565,7 +565,7 @@ impl Editor {
         let (data, named) = vscode_data(&p.home)?;
         if !named && args.real_home && OS == "windows" {
             // The runner's own, left by the run before: VS Code's welcome comes only on a first start.
-            let _ = fs::remove_dir_all(&data);
+            crate::clear(&data)?;
         }
         vscode_setup(&data, model_url)?;
         let file = data.join("User").join("settings.json");
@@ -1922,7 +1922,7 @@ fn rune_names(home: &Path, project: &Path) -> bool {
 }
 
 /// Stops every process whose program's path starts with one of `prefixes` (Windows).
-fn stop_under(prefixes: &[String]) {
+pub fn stop_under(prefixes: &[String]) {
     let any = prefixes.iter().map(|p| format!("$_.Path -like '{p}*'")).collect::<Vec<_>>().join(" -or ");
     let stop = format!("Get-Process | Where-Object {{ $_.Path -and ({any}) }} | Stop-Process -Force");
     let _ = Command::new("powershell").args(["-NoProfile", "-Command", &stop]).output();
@@ -2021,7 +2021,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let launch = if matches!(app.source, Source::VsCode) {
         let (data, named) = vscode_data(&p.home)?;
         if !named && args.real_home && OS == "windows" {
-            let _ = fs::remove_dir_all(&data);
+            crate::clear(&data)?;
         }
         vscode_setup(&data, &url)?;
         hackatime(&exe, &args.kairosd, &p)?;

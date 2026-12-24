@@ -643,10 +643,7 @@ fn place(args: &Args, name: &str, version: &str, state: &[&str]) -> Result<Place
         // Every run starts as a first install, with nothing an earlier version left behind.
         for kept in state {
             let old = home.join(kept);
-            let gone = if old.is_dir() { fs::remove_dir_all(&old) } else if old.is_file() { fs::remove_file(&old) } else { Ok(()) };
-            if let Err(e) = gone {
-                bail!("removing {}: {e}{}", old.display(), running());
-            }
+            clear(&old)?;
         }
         home
     } else {
@@ -684,11 +681,68 @@ fn running() -> String {
     if !cfg!(windows) {
         return String::new();
     }
-    let list = "Get-Process | Where-Object { $_.Path -and $_.Path -notlike \"$env:SystemRoot\\*\" } | ForEach-Object { \"$($_.Id) $($_.Path)\" }";
+    let list = "Get-Process | Where-Object { $_.Path -notlike \"$env:SystemRoot\\*\" } | ForEach-Object { \"  $($_.Id) $($_.ProcessName) $($_.Path)\" }";
     match Command::new("powershell").args(["-NoProfile", "-Command", list]).output() {
-        Ok(o) => format!("\nrunning:\n{}", String::from_utf8_lossy(&o.stdout)),
+        Ok(o) => format!("\n  running:\n{}", String::from_utf8_lossy(&o.stdout)),
         Err(_) => String::new(),
     }
+}
+
+/// Removes what the run before left. On Windows a program that is still on its way out holds its files a little longer,
+/// so it gets half a minute, and what held them is said.
+fn clear(old: &Path) -> Result<()> {
+    let began = Instant::now();
+    let mut held = None;
+    loop {
+        let gone = if old.is_dir() { fs::remove_dir_all(old) } else if old.is_file() { fs::remove_file(old) } else { Ok(()) };
+        let Err(e) = gone else { break };
+        let by = held.get_or_insert_with(|| holders(old));
+        if !cfg!(windows) || began.elapsed() > Duration::from_secs(30) {
+            bail!("removing {}: {e}, held by {by:?}{}", old.display(), running());
+        }
+        app::stop_under(&[format!("{}\\", old.display())]);
+        sleep(Duration::from_millis(500));
+    }
+    if let Some(by) = held {
+        eprintln!("lab: {} took {:.1} s to remove, held by {by:?}", old.display(), began.elapsed().as_secs_f32());
+    }
+    Ok(())
+}
+
+/// The programs with a file under `dir` open, as Windows' Restart Manager sees them.
+#[cfg(windows)]
+fn holders(dir: &Path) -> Vec<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::RestartManager::{RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO};
+    let (mut todo, mut files) = (vec![dir.to_path_buf()], Vec::new());
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => todo.push(e.path()),
+                Ok(_) => files.push(e.path().as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>()),
+                Err(_) => {}
+            }
+        }
+    }
+    let names: Vec<*const u16> = files.iter().map(|f| f.as_ptr()).collect();
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    let (mut session, mut need, mut got, mut why) = (0, 0, 16, 0);
+    unsafe {
+        let mut found: [RM_PROCESS_INFO; 16] = std::mem::zeroed();
+        if RmStartSession(&mut session, 0, key.as_mut_ptr()) != 0 {
+            return Vec::new();
+        }
+        let ok = RmRegisterResources(session, names.len() as u32, names.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) == 0
+            && RmGetList(session, &mut need, &mut got, found.as_mut_ptr(), &mut why) == 0;
+        RmEndSession(session);
+        let found = if ok { &found[..got as usize] } else { &[] };
+        found.iter().map(|p| format!("{} {}", p.Process.dwProcessId, String::from_utf16_lossy(&p.strAppName).trim_end_matches('\0'))).collect()
+    }
+}
+
+#[cfg(not(windows))]
+fn holders(_dir: &Path) -> Vec<String> {
+    Vec::new()
 }
 
 /// The project Kairos names the agent's window and prompts after: none in a folder that is no project, where only the
