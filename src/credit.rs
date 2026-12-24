@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use kairos_core::credit::{Credit, Rule, BRIDGE_WAIT_SECS, TRIP_MAX_SECS};
+use kairos_core::credit::{Credit, Rule, BRIDGE_MAX_SECS, BRIDGE_WAIT_SECS, TRIP_MAX_SECS};
 use kairos_core::event::{Event, Kind};
 
 use crate::person::Person;
@@ -71,9 +71,11 @@ fn here(credits: &[Credit]) -> Vec<Span> {
     union(credits.iter().filter(|c| c.class.as_str() != "remote").map(|c| (c.start, c.end)).collect())
 }
 
-/// Credit long after the person last touched anything.
-fn hands_off(credited: &[Span], person: &Person, problems: &mut Vec<String>) {
-    let allowed = union(person.inputs().iter().map(|&t| (t - 1.0, t + BRIDGE_WAIT_SECS + 2.0)).collect());
+/// Credit long after the person last touched anything. While the harness was `closed` no agent ran, and the rule bridges a
+/// break of up to BRIDGE_MAX_SECS then, hands off or not.
+fn hands_off(credited: &[Span], person: &Person, closed: &[Span], problems: &mut Vec<String>) {
+    let near = person.inputs().into_iter().map(|t| (t - 1.0, t + BRIDGE_WAIT_SECS + 2.0));
+    let allowed = union(near.chain(closed.iter().copied().filter(|(a, b)| b - a <= BRIDGE_MAX_SECS)).collect());
     let over = secs(credited) - secs(&meet(credited, &allowed));
     if over > 1.0 {
         problems.push(format!("{over:.0} s of credit came while nobody had touched anything for over {BRIDGE_WAIT_SECS:.0} s"));
@@ -158,7 +160,7 @@ pub fn check_windows(kd: &Path, shown: &[Shown], person: &Person) -> Result<(Vec
             problems.push(format!("{s:.0} s of credit was {what} while another window was in front (from +{at:.0} s)"));
         }
     }
-    hands_off(&here(&credits), person, &mut problems);
+    hands_off(&here(&credits), person, &[], &mut problems);
     let busy = meet(&union(person.busy_times()), &seen(&events));
     for (p, span, what) in owed {
         let want = secs(&meet(&busy, &[span]));
@@ -208,7 +210,7 @@ pub fn check(kd: &Path, harness: &str, project: &str, person: &Person, closed: &
         problems.push(format!("{s:.0} s of credit was {what}, the person worked in {project}"));
     }
 
-    hands_off(&here(&credits), person, &mut problems);
+    hands_off(&here(&credits), person, closed, &mut problems);
     let owed = meet(&union(person.busy_times()), &seen(&events));
     let mine = |name: &str| -> Vec<&Event> { events.iter().filter(|e| e.harness.as_deref() == Some(harness) && e.kind.name() == name).collect() };
     let (prompts, replies) = (mine("prompt"), mine("reply_done"));
