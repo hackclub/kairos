@@ -389,7 +389,7 @@ impl Recorder {
         self.after_present = false;
     }
 
-    /// Writes the minute so far, before a pause or when the process is asked to stop. Presents go on from here if it isn't ended.
+    /// Writes the minute so far, before a pause, when the desktop goes away or when the process is asked to stop. Presents go on from here if it isn't ended.
     fn stop(&mut self) {
         if self.after_present && self.next_present.is_some() {
             self.write_present(now());
@@ -491,6 +491,7 @@ impl Recorder {
             Msg::Injected(t) if !self.paused() => self.injected.push(t),
             Msg::Input(_) | Msg::Keys(_) | Msg::Injected(_) => {}
             Msg::PresenceLost => {
+                self.stop();
                 self.active = false;
                 self.stop_input();
                 self.next_present = None;
@@ -747,6 +748,35 @@ mod tests {
         rec.handle(Msg::Pause(now() + 1000.0));
         assert_eq!(rec.today.events.last().map(|e| e.kind.name()), Some("pause"));
         assert!(!rec.today.events.iter().any(|e| matches!(e.kind, Kind::Present { .. })), "nothing vouches for the start of the first minute");
+    }
+
+    #[test]
+    fn a_desktop_that_restarts_keeps_the_minute_before() {
+        let presents = |rec: &Recorder| -> Vec<Option<String>> {
+            rec.today.events.iter().filter_map(|e| if let Kind::Present { input, .. } = &e.kind { Some(input.clone()) } else { None }).collect()
+        };
+        let (mut rec, _dir) = recorder("desktop-restart");
+        rec.handle(Msg::PresenceReady);
+        rec.handle(Msg::InputReady);
+        rec.next_present = Some(Instant::now());
+        rec.tick();
+        rec.handle(Msg::Input(now() - 1.0));
+        rec.handle(Msg::PresenceLost);
+        let got = presents(&rec);
+        assert_eq!(got.len(), 2);
+        assert!(got[1].as_deref().is_some_and(|b| b != "000000000000000"), "with its input: {got:?}");
+        assert!(rec.next_present.is_none(), "nothing more until the desktop is back");
+        rec.handle(Msg::PresenceReady);
+        rec.handle(Msg::PresenceLost);
+        assert_eq!(presents(&rec).len(), 2, "nothing vouches for the start of the first minute after");
+
+        let (mut rec, _dir) = recorder("desktop-gone-idle");
+        rec.handle(Msg::PresenceReady);
+        rec.next_present = Some(Instant::now());
+        rec.tick();
+        rec.handle(Msg::Idled);
+        rec.handle(Msg::PresenceLost);
+        assert_eq!(presents(&rec).len(), 1, "nobody was there");
     }
 
     #[test]
