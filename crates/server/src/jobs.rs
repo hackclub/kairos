@@ -4,6 +4,7 @@ use crate::St;
 
 const EVERY: Duration = Duration::from_secs(300);
 const SYNC_EVERY: Duration = Duration::from_secs(300);
+const IDLE: Duration = Duration::from_secs(60);
 
 pub async fn cleanup(st: &St) -> anyhow::Result<()> {
     let c = st.pool.get().await?;
@@ -27,6 +28,14 @@ pub fn spawn(st: St) {
             Ok(0) => {}
             Ok(n) => tracing::info!(users = n, revision = kairos_core::credit::REVISION, "rebuilt stored credit"),
             Err(e) => tracing::warn!(error = format!("{e:#}"), "credit rebuild stopped"),
+        }
+    });
+    let pool = st.pool.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(IDLE);
+        loop {
+            tick.tick().await;
+            crate::db::close_idle(&pool, IDLE);
         }
     });
     if st.hackatime_key.is_some() {

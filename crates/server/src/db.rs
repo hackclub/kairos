@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, QueueMode, RecyclingMethod, Runtime};
 use tokio_postgres::NoTls;
 
 const MIGRATIONS: &[(i32, &str, &str)] = &[
@@ -39,8 +39,14 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[
 ];
 const MIGRATION_LOCK: i64 = 0x6b61_6972_6f73;
 
+/// Postgres has a quarter of a CPU and 512 MiB here: compiling queries and parallel workers cost more than they save.
+const SESSION: &str = "-c jit=off -c max_parallel_workers_per_gather=0";
+
 pub fn pool(url: &str) -> Result<Pool> {
-    pool_from(url.parse().context("DATABASE_URL is not a valid Postgres URL")?)
+    let mut cfg: tokio_postgres::Config = url.parse().context("DATABASE_URL is not a valid Postgres URL")?;
+    let options = format!("{} {SESSION}", cfg.get_options().unwrap_or_default());
+    cfg.options(options.trim());
+    pool_from(cfg)
 }
 
 pub fn pool_from(cfg: tokio_postgres::Config) -> Result<Pool> {
@@ -48,7 +54,18 @@ pub fn pool_from(cfg: tokio_postgres::Config) -> Result<Pool> {
     // A handler must not hold a connection while something it calls takes another: with every
     // connection held that way the pool can never hand one out. The wait timeout turns such a
     // mistake into failed requests instead of a server that hangs.
-    Ok(Pool::builder(mgr).max_size(16).runtime(Runtime::Tokio1).wait_timeout(Some(Duration::from_secs(10))).build()?)
+    // Last in, first out: a quiet hour runs on one or two connections and the rest go idle.
+    Ok(Pool::builder(mgr)
+        .max_size(16)
+        .queue_mode(QueueMode::Lifo)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(Duration::from_secs(10)))
+        .build()?)
+}
+
+/// An open connection holds about 10 MB in Postgres even when nothing uses it.
+pub fn close_idle(pool: &Pool, idle: Duration) {
+    pool.retain(|_, m| m.last_used() < idle);
 }
 
 /// Each migration runs in its own transaction under an advisory lock, so two servers starting at once never race.
