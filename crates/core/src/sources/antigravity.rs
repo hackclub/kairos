@@ -251,21 +251,23 @@ fn typed(root: &Path, ts: f64) -> bool {
 // too since 2.x; before that the app logged to language_server.log in its settings folder. T3 Code's runs each log to
 // log/acp-server-<started>.log. That is the version running when the prompt is read, the prompt's own unless it waited
 // in the transcript for kairosd to start.
+fn newest_log(root: &Path, prefix: &str) -> Option<PathBuf> {
+    fs::read_dir(root.join("log"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)))
+        .max()
+}
+
 fn version(root: &Path) -> Option<String> {
     const MARK: &str = "Language server version: ";
     let mut logs = vec![root.join("cli.log")];
     match root.file_name()?.to_str()? {
-        "antigravity-cli" => {}
+        "antigravity-cli" => logs.extend(newest_log(root, "cli-")),
         "antigravity" => logs.extend(desktop_log()),
-        "antigravity-acp" => logs.extend(
-            fs::read_dir(root.join("log"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("acp-server-")))
-                .max(),
-        ),
+        "antigravity-acp" => logs.extend(newest_log(root, "acp-server-")),
         _ => return None,
     }
     logs.into_iter().find_map(|log| {
@@ -667,6 +669,7 @@ pub struct Antigravity {
     watching: bool,
     t3: Option<T3Code>,
     wsl: bool,
+    cut: Option<f64>,
     /// How many milliseconds the clock the transcripts go by is ahead of this device's.
     ahead: Arc<AtomicI64>,
 }
@@ -681,13 +684,13 @@ impl Antigravity {
     }
 
     pub fn on_remote(roots: Vec<PathBuf>, ahead: Arc<AtomicI64>) -> Antigravity {
-        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false, t3: None, wsl: false, ahead }
+        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false, t3: None, wsl: false, cut: None, ahead }
     }
 
     /// Antigravity run by T3 Code, whose store says which prompts a person typed.
     pub fn t3code(roots: Vec<PathBuf>, dbs: Vec<PathBuf>) -> Antigravity {
         let tail = Tail::with(roots, t3code::list_antigravity, t3code::wants_antigravity);
-        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)), wsl: false, ahead: Arc::default() }
+        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)), wsl: false, cut: None, ahead: Arc::default() }
     }
 
     fn poll_at(&mut self, now: f64) -> Vec<Found> {
@@ -734,6 +737,9 @@ impl Antigravity {
         if self.tail.walked() {
             self.convs.retain(|p, _| p.exists());
             self.models.retain(|p, _| p.exists());
+        }
+        if let Some(t) = self.cut {
+            out.retain(|f| f.ts > t);
         }
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
@@ -787,6 +793,11 @@ impl Source for Antigravity {
             .collect();
         state["convs"] = Value::Object(convs);
         state
+    }
+
+    fn start_at(&mut self, t: f64) {
+        self.tail.start_at(t);
+        self.cut = Some(t);
     }
 
     fn restore(&mut self, state: &Value) {
@@ -966,6 +977,10 @@ mod tests {
         let root = dir.join("antigravity");
         write(&root.join("cli.log"), "Log file created at: 2026/11/25 20:06:29\nI1125 20:06:29.120000      12 server.go:2711] Language server version: 2.35.1\n");
         assert_eq!(version(&root).as_deref(), Some("2.35.1"));
+        let cli = dir.join("antigravity-cli");
+        write(&cli.join("log/cli-20261224_140000.log"), "Language server version: 1.6.3\n");
+        write(&cli.join("log/cli-20261224_150000.log"), "Language server version: 1.6.4\n");
+        assert_eq!(version(&cli).as_deref(), Some("1.6.4"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1542,5 +1557,29 @@ mod tests {
             native.guess_cwd(call, false);
             assert!(native.cwd.is_none());
         }
+    }
+
+    #[test]
+    fn start_at_reads_new_prompts_and_skips_earlier_ones_in_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("antigravity-cli");
+        let main = root.join("brain/c1").join(TRANSCRIPT);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as f64;
+        let t = now - 60.0;
+        let at = |s: f64| chrono::DateTime::from_timestamp(s as i64, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let old_user = USER.replace("2026-11-19T10:00:00Z", &at(t - 60.0));
+        let held_done = DONE.replace("2026-11-19T10:01:00Z", &at(t - 1.0));
+        let new_user = USER.replace(r#""step_index":0"#, r#""step_index":5"#).replace("2026-11-19T10:00:00Z", &at(t + 10.0));
+        let new_plan = PLAN.replace(r#""step_index":2"#, r#""step_index":6"#).replace("2026-11-19T10:00:05Z", &at(t + 15.0));
+        let new_done = DONE.replace(r#""step_index":4"#, r#""step_index":7"#).replace("2026-11-19T10:01:00Z", &at(t + 20.0));
+        write(&main, &format!("{old_user}\n{held_done}\n{new_user}\n{new_plan}\n{new_done}\n"));
+        write(&root.join("cache/last_conversations.json"), r#"{"/home/ada/app":"c1"}"#);
+        let mut src = Antigravity::in_wsl(vec![root]);
+        src.start_at(t);
+        assert!(src.poll_at(t + 1.0).is_empty());
+        let out = src.poll_at(t + 30.0);
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        assert_eq!(out[0].ts, t + 10.0);
+        assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/home/ada/app")));
     }
 }
