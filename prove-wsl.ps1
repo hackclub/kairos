@@ -219,15 +219,18 @@ try {
 
     # Check 2: Type `codex` into the open Ubuntu shell (idle)
     Write-Host "`n=== 6. Type 'codex' into the open Ubuntu shell (IDLE) ==="
-    [WinUi]::SendText("codex 2>/tmp/codex.err`n")
+    [WinUi]::SendText("LAB_KEY=lab codex 2>/tmp/codex.err`n")
     $idx = Wait-Focus "Check 2: codex idle in codex-proj" $idx "agent_terminal" "codex-proj" 25
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds 4
     Write-Host "  Idle Codex fgTitle=[$([WinUi]::ForegroundTitle())]"
 
     # Check 3: Send a prompt so Codex is WORKING (fake model holds stream 8s)
+    # Send text and Enter separately so Codex TUI does not treat it as a paste.
     Write-Host "`n=== 7. Send prompt to Codex (WORKING -> IDLE) ==="
     $workStart = @(Read-FocusEvents).Count
-    [WinUi]::SendText("say hi`n")
+    [WinUi]::SendText("say hi")
+    Start-Sleep -Milliseconds 500
+    [WinUi]::SendText("`n")
     Start-Sleep -Seconds 4
     $workingTitle = [WinUi]::ForegroundTitle()
     Write-Host "  Working Codex fgTitle=[$workingTitle]"
@@ -235,7 +238,13 @@ try {
     $afterWork = @(Read-FocusEvents)
     $modelReqs = try { [System.IO.File]::ReadAllText("\\wsl.localhost\$distro\tmp\fake_model_reqs.log").Trim() } catch { "(none)" }
     Write-Host "  Fake model requests: $modelReqs"
-    if ($modelReqs -notmatch 'POST') { throw "Check 3 FAILED: Codex never sent a request to the fake model server (fgTitle=[$workingTitle])!" }
+    if ($modelReqs -notmatch 'POST') {
+        $mlog = try { [System.IO.File]::ReadAllText("\\wsl.localhost\$distro\tmp\fake_model.log").Trim() } catch { "(none)" }
+        Write-Host "  Fake model log: $mlog"
+        $cerr = try { [System.IO.File]::ReadAllText("\\wsl.localhost\$distro\tmp\codex.err").Trim() } catch { "(none)" }
+        Write-Host "  codex.err: $cerr"
+        throw "Check 3 FAILED: Codex never sent a request to the fake model server (fgTitle=[$workingTitle])!"
+    }
     $dropped = $false
     for ($i = $workStart; $i -lt $afterWork.Count; $i++) {
         $e = $afterWork[$i]
@@ -264,7 +273,9 @@ try {
     Start-Sleep -Milliseconds 600
     [WinUi]::SendCtrlC()
     Start-Sleep -Milliseconds 600
-    [WinUi]::SendText("/exit`n")
+    [WinUi]::SendText("/exit")
+    Start-Sleep -Milliseconds 400
+    [WinUi]::SendText("`n")
     $idx = Wait-Focus "Check 6: exited codex back to plain shell in codex-proj" $idx "terminal" "codex-proj" 25
 
     # Check 7: Close our WSL tabs & fake model server; verify kairosd does NOT keep distro awake!
