@@ -1111,21 +1111,25 @@ fn screenshot(to: &Path) {
 /// starts in it from its button there. Each screen it shows and what the lab clicked there are kept in the run folder.
 fn codex_start(page: &mut Page, run: &Path, project: &str, person: &Person, folder: &Path) -> Result<()> {
     let ways = ["Go to ChatGPT", "Skip", "Continue", "Continue without administrator access"];
-    let ready = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < ready {
-        let ax = page.ax()?;
-        if ax.iter().any(|(r, n, _)| r == "textbox" || n == "Finishing Windows setup" || n == "Engineering" || ways.contains(&n.as_str())) {
-            break;
-        }
-        sleep(Duration::from_millis(500));
-    }
-    sleep(Duration::from_secs(2));
     let mut log = String::new();
     for step in 0..10 {
-        // Run as its package, it first makes its Windows sandbox, which takes minutes.
-        let until = Instant::now() + Duration::from_secs(300);
-        while page.ax()?.iter().any(|(_, n, _)| n == "Finishing Windows setup") && Instant::now() < until {
-            sleep(Duration::from_secs(5));
+        // Run as its package, it first makes its Windows sandbox, which takes minutes. Between two screens the page is blank.
+        let (mut blank, began, mut seen) = (Instant::now(), Instant::now(), false);
+        while blank.elapsed() < Duration::from_secs(60) && began.elapsed() < Duration::from_secs(300) {
+            let ax = page.ax()?;
+            if ax.iter().any(|(_, n, _)| n == "Finishing Windows setup") {
+                blank = Instant::now();
+                seen = false;
+                sleep(Duration::from_secs(1));
+                continue;
+            }
+            let shows = ax.iter().any(|(r, n, _)| r == "textbox" || n == "Engineering" || ways.contains(&n.as_str()));
+            if shows && seen {
+                break;
+            }
+            // Still there two seconds later, or it was only passing by.
+            seen = shows;
+            sleep(Duration::from_millis(if shows { 2000 } else { 500 }));
         }
         if let Ok(shot) = page.call("Page.captureScreenshot", json!({ "format": "png" })) {
             fs::write(run.join(format!("shot{step}.b64")), shot["data"].as_str().unwrap_or_default())?;
