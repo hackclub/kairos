@@ -45,9 +45,13 @@ pub struct Row {
 }
 
 pub fn read_rows(dir: &Path) -> Vec<Row> {
+    try_read_rows(dir).unwrap_or_default()
+}
+
+pub fn try_read_rows(dir: &Path) -> std::io::Result<Vec<Row>> {
     // Lossy: a row torn mid-character by a crash costs that row, not the whole file.
-    let bytes = std::fs::read(dir.join(ROWS_FILE)).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    let bytes = std::fs::read(dir.join(ROWS_FILE))?;
+    Ok(String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
 }
 
 /// Whether prompts get labels in this process. kairosd sets it from what the server says; short-lived commands that

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use kairos_core::account::{self, Account};
 use kairos_core::event::{Event, Kind};
-use kairos_core::labels::{self, read_rows, Labels, Row, ROWS_FILE};
+use kairos_core::labels::{self, read_rows, try_read_rows, Labels, Row, ROWS_FILE};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -58,8 +58,13 @@ pub fn keep(dir: &Path, written: &Event, l: Labels) {
 
 fn rewrite(dir: &Path, sent: &HashSet<String>, now: f64) {
     let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Rewriting after a failed read would empty the file.
+    let rows = match try_read_rows(dir) {
+        Ok(rows) => rows,
+        Err(e) => return diag!("kairosd: could not read {ROWS_FILE}: {e}"),
+    };
     let mut text = String::new();
-    for mut r in read_rows(dir) {
+    for mut r in rows {
         r.sent |= sent.contains(&r.hash);
         if r.ts < now - KEEP {
             continue;
@@ -355,6 +360,21 @@ mod tests {
         assert!(round(&dir, &on, &mut client, &mut None, &godot));
         godot.flush();
         assert!(kairos_core::godot::enabled(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_read_leaves_the_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("unreadable");
+        let mut log = Log::open(&dir).unwrap();
+        store(&dir, true);
+        log.append(prompt(10.0, "ok")).unwrap();
+        let path = dir.join(ROWS_FILE);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        rewrite(&dir, &HashSet::new(), 20.0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_rows(&dir).len(), 1);
     }
 
     #[test]
