@@ -760,7 +760,14 @@ impl Antigravity {
                     c.pending[i - 1][SEEN] = json!(seen.min(next));
                 }
             }
-            let n = c.pending.iter().position(|e| ts(e).is_some_and(|t| t > ready)).unwrap_or(c.pending.len());
+            let mut n = c.pending.iter().position(|e| ts(e).is_some_and(|t| t > ready)).unwrap_or(c.pending.len());
+            // Steps aren't always written in order, and a restart reads again from the first held line in the file, so
+            // nothing written after it is read yet.
+            let offset = |e: &Value| e.get(OFFSET).and_then(Value::as_u64);
+            while let Some(held) = c.pending[n..].iter().filter_map(offset).min() {
+                let Some(later) = c.pending[..n].iter().position(|e| offset(e).is_some_and(|at| at > held)) else { break };
+                n = later;
+            }
             let steps: Vec<Value> = c.pending.drain(..n).collect();
             for e in &steps {
                 feed(c, e, t3.as_mut(), wsl, &mut self.firsts, &mut out);
@@ -1368,6 +1375,31 @@ mod tests {
         assert_eq!(names(&out), ["reply_done", "prompt"]);
         assert_eq!(out[1].ts, t);
         assert!(again.poll_at(t + SETTLE + 2.0).is_empty());
+    }
+
+    #[test]
+    fn steps_out_of_file_order_are_not_read_twice_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("antigravity-cli");
+        let main = root.join("brain/c1").join(TRANSCRIPT);
+        write(&main, "");
+        write(&root.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+        let t = ts(&serde_json::from_str(USER).unwrap()).unwrap();
+
+        let mut src = Antigravity::new(vec![root.clone()]);
+        assert!(src.poll_at(t).is_empty());
+        // agy writes a planner response after the result of a tool it asked for.
+        write(&main, &format!("{USER}\n{VIEW}\n{PLAN}\n"));
+        let mut out = src.poll_at(t + SETTLE + 5.5);
+        let saved = src.state();
+
+        let mut again = Antigravity::new(vec![root]);
+        again.restore(&saved);
+        write(&main, &format!("{USER}\n{VIEW}\n{PLAN}\n{DONE}\n"));
+        out.extend(again.poll_at(t + 100.0));
+        assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
+        let Kind::ReplyDone { reply_words, tools, .. } = &out[2].kind else { panic!("{out:?}") };
+        assert_eq!((*reply_words, *tools), (7, 2));
     }
 
     #[test]
