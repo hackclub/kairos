@@ -59,7 +59,6 @@ $j = Get-Content (Join-Path $pkg.FullName 'package.json') -Raw | ConvertFrom-Jso
 Write-Host "RESULT $Id $($j.version) extensionKind=$($j.extensionKind -join ',') (empty means VS Code picks the workspace side)"
 
 if ($Case -eq 'both') {
-    & $code --user-data-dir $user --extensions-dir $ext --remote "wsl+$D" --install-extension $Id
     # The same address Kairos gives the plugins on Windows, to see whether it works from inside WSL.
     Bash 'tester' "printf '[settings]\napi_url = http://127.0.0.1:24816/wakatime/v1\napi_key = $key\ndebug = true\n' > ~/.wakatime.cfg"
 }
@@ -74,27 +73,35 @@ if ($Case -eq 'windows') {
     $n = 0
     while ($n -lt 30 -and -not (Get-CimInstance Win32_Process -Filter "name='wsl.exe'" | Where-Object { $_.CommandLine -match 'server|sh ' })) { Start-Sleep 5; $n++ }
     Start-Sleep 30
+    if ($Case -eq 'both') {
+        # What "Install in WSL" does, then the window is opened again so it loads.
+        Bash 'tester' "`$(ls -d ~/.vscode-server/bin/*/bin/code-server | head -1) --install-extension $Id 2>&1 | tail -2"
+        Get-Process Code | Stop-Process -Force; Start-Sleep 3
+        & $code --user-data-dir $user --extensions-dir $ext --folder-uri "vscode-remote://wsl+$D/home/tester/proj"
+        Start-Sleep 30
+    }
     & $code --user-data-dir $user --extensions-dir $ext --reuse-window --file-uri "vscode-remote://wsl+$D/home/tester/proj/src/main.rs"
 }
-Start-Sleep 45
-foreach ($k in 1..5) {
+Start-Sleep 20
+foreach ($k in 1..3) {
     Front
     Write-Host "window: $(Title)"
-    [System.Windows.Forms.SendKeys]::SendWait('^{END}')
+    [System.Windows.Forms.SendKeys]::SendWait('^1'); Start-Sleep -Milliseconds 400; [System.Windows.Forms.SendKeys]::SendWait('^{END}')
     foreach ($c in "{ENTER}// line $k".Replace('{ENTER}', "`n").ToCharArray()) { [System.Windows.Forms.SendKeys]::SendWait($(if ($c -eq "`n") { '{ENTER}' } else { "$c" })); Start-Sleep -Milliseconds 60 }
     [System.Windows.Forms.SendKeys]::SendWait('^s')
-    Start-Sleep 20
+    Start-Sleep 12
 }
-Start-Sleep 40
+Start-Sleep 35
 $file = if ($Case -eq 'windows') { Get-Content "$p\src\main.rs" -Raw } else { (& wsl.exe -d $D -u tester -- cat /home/tester/proj/src/main.rs) -join "`n" }
-Write-Host "RESULT saved lines by hand: $(([regex]::Matches($file, '// line')).Count) of 5"
+Write-Host "RESULT saved lines by hand: $(([regex]::Matches($file, '// line')).Count) of 3"
 $ev = @(Events)
 $ev | Where-Object { $_.kind -in 'heartbeat', 'file_save', 'focus' } | ForEach-Object { Write-Host "  $($_ | ConvertTo-Json -Compress)" }
 foreach ($k in 'heartbeat', 'file_save') { Write-Host "RESULT ${Case}: $k=$(@($ev | Where-Object kind -eq $k).Count) in project=$(@($ev | Where-Object { $_.kind -eq $k -and $_.project }).Count)" }
 Write-Host '--- which side ran the plugin'
 Get-ChildItem "$user\logs" -Recurse -Filter '*exthost*.log' | Select-String $Id | Select-Object -First 5 | ForEach-Object { Write-Host "  windows: $($_.Line)" }
 if ($Case -ne 'windows') {
-    Bash 'tester' "grep -rh '$Id' ~/.vscode-server/data/logs 2>/dev/null | head -5 | sed 's/^/  wsl: /'; ls ~/.vscode-server/extensions 2>/dev/null | sed 's/^/  wsl extension: /'; ls -a ~/.wakatime 2>/dev/null | sed 's/^/  wsl .wakatime: /'; tail -c 3000 ~/.wakatime/wakatime.log 2>/dev/null"
+    Bash 'tester' "timeout 5 bash -c 'echo > /dev/tcp/127.0.0.1/24816' && echo 'RESULT kairosd answers from inside WSL' || echo 'RESULT kairosd cannot be reached from inside WSL'"
+    Bash 'tester' "grep -rh '$Id' ~/.vscode-server/data/logs 2>/dev/null | head -5 | sed 's/^/  wsl: /'; ls ~/.vscode-server/extensions 2>/dev/null | sed 's/^/  wsl extension: /'; ls -a ~/.wakatime 2>/dev/null | sed 's/^/  wsl .wakatime: /'; tail -c 5000 ~/.wakatime/wakatime.log 2>/dev/null"
 }
 Write-Host '--- windows wakatime log'
 Get-ChildItem "$env:USERPROFILE\.wakatime" -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 8 }
