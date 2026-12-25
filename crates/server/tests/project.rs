@@ -86,6 +86,49 @@ async fn a_project_page_shows_the_numbers_commits_and_links() {
 }
 
 #[tokio::test]
+async fn owners_see_how_long_they_worked_on_each_file() {
+    let app = TestApp::new().await;
+    let mut ada = app.browser();
+    ada.sign_in("Ada Lovelace", "ada@example.com").await;
+    let token = ada.pair("laptop").await;
+    let t = now();
+    let mut chain = Chain::default();
+    chain.editing("ada/site", t - 3600.0, t - 2400.0);
+    // Four minutes on main.rs, then one on lib.rs until a file in another project.
+    for (i, (project, ago, path)) in
+        [("ada/site", 3500.0, "src/main.rs"), ("ada/site", 3380.0, "src/main.rs"), ("ada/site", 3260.0, "src/lib.rs"), ("ada/other", 3200.0, "elsewhere.rs")]
+            .into_iter()
+            .enumerate()
+    {
+        let beat = Kind::Heartbeat {
+            at: t - ago,
+            editor: None,
+            language: None,
+            category: None,
+            path: Some(path.into()),
+            write: false,
+            ai_lines: None,
+            human_lines: None,
+            cursor: None,
+        };
+        chain.push(t - 2300.0 + i as f64, Some(project), beat);
+    }
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+
+    let page = ada.get("/@ada/p/ada/site").await;
+    let files = page.body.split("<h2>Files</h2>").nth(1).expect("the owner sees files").split("</ul>").next().unwrap();
+    let main = files.find("title=\"src/main.rs\"").unwrap();
+    let lib = files.find("title=\"src/lib.rs\"").unwrap();
+    assert!(main < lib, "{files}");
+    assert!(files[main..lib].contains("<span class=\"t\">4 min</span>") && files[lib..].contains("<span class=\"t\">1 min</span>"), "{files}");
+    assert!(!files.contains("elsewhere.rs"));
+
+    let seen = app.browser().get("/@ada/p/ada/site").await;
+    assert!(seen.status == StatusCode::OK && !seen.body.contains("main.rs") && !seen.body.contains("<h2>Files</h2>"));
+    app.finish().await;
+}
+
+#[tokio::test]
 async fn project_pages_follow_the_profile_and_the_hidden_flag() {
     let app = TestApp::new().await;
     let mut ada = app.browser();
