@@ -660,6 +660,23 @@ fn incremental_equals_full_for_a_turn_that_touches_two_repos() {
     at_every_boundary(events, &[("", 1), ("ada/snake", 1)]);
 }
 
+// Typed on Monday in a chat whose last reply came on Friday, and sent a quarter of an hour later.
+#[test]
+fn incremental_equals_full_for_a_prompt_written_long_after_the_last_reply() {
+    let (t0, sent) = (BASE + 3600.0, BASE + 3600.0 + 70.0 * 3600.0);
+    let at = |ts: f64, project: Option<&str>, kind: Kind| {
+        let mut e = Event::new(ts, project.map(str::to_string), kind);
+        e.harness = Some("claude-code".into());
+        e
+    };
+    let ask = |ts: f64| at(ts, Some("ada/snake"), Kind::Prompt { words: 105, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None });
+    let present = |ts: f64| at(ts, None, Kind::Present { input: None, keys: None, injected: None });
+    let mut events = vec![at(t0, Some("ada/snake"), Kind::Focus { class: Class::AgentTerminal, app: None, testing: None, editor: None }), present(t0 + 60.0), ask(t0 + 100.0)];
+    events.push(at(t0 + 400.0, Some("ada/snake"), Kind::ReplyDone { session: "s1".into(), reply_words: 100, tools: 2, files_changed: 1, model: None, wrote: Vec::new() }));
+    events.extend([present(sent - 1020.0), present(sent - 960.0), present(sent - 900.0), ask(sent)]);
+    at_every_boundary(events, &[("ada/snake", 2)]);
+}
+
 // Turns with no edits of their own take the repo the session's edits within four hours name, or stay blank when there is none.
 #[test]
 fn incremental_equals_full_for_a_turn_with_no_edits() {

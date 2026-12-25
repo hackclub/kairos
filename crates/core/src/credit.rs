@@ -1319,6 +1319,13 @@ fn latest(list: &[Interval], budget: f64) -> Vec<Interval> {
     out
 }
 
+// Input in agent windows that show `project`. Any other could be work on something else, and an editor is typed in by hand.
+fn in_own_windows(spans: &[Span], base: &[Interval], project: &str, lo: f64, hi: f64) -> Vec<Interval> {
+    let first = spans.partition_point(|s| s.end <= lo);
+    let own = |s: &&Span| is_agent(s.class) && s.class != Class::Editor && s.project == Some(project);
+    spans[first..].iter().take_while(|s| s.start < hi).filter(own).flat_map(|s| within(base, s.start.max(lo), s.end.min(hi))).collect()
+}
+
 fn typing_credits_v6<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Span], base: &[Interval], typed: &Typed, params: &V6Params, v7: bool, v13: bool, v18: bool, v19: bool) -> Labeled<'a> {
     let mut last: HashMap<&str, (f64, f64)> = HashMap::new();
     let mut replied: HashMap<&str, f64> = HashMap::new();
@@ -1337,14 +1344,20 @@ fn typing_credits_v6<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Spa
         }
         let count = typed_words(*words, *pasted, shape.as_ref(), v19);
         let near = e.ts - params.lookback_secs;
-        // Input from before the reply could be the person watching the agent work.
-        let reply = replied.get(session.as_str()).filter(|r| v19 && previous.is_none_or(|p| **r >= p));
-        let from = reply.map_or(near, |r| r.max(e.ts - DRAFT_SECS).min(near));
-        let lo = from.max(previous.unwrap_or(f64::MIN));
+        let after = previous.unwrap_or(f64::MIN);
+        let lo = near.max(after);
         if hi < e.ts && hi <= lo {
             continue;
         }
-        let seconds = in_front(spans, base, e.project.as_deref(), typed_in(typed, e), lo, hi, v7);
+        let mut seconds = in_front(spans, base, e.project.as_deref(), typed_in(typed, e), lo, hi, v7);
+        // Input from before the reply could be the person watching the agent work. The server doesn't load much older replies.
+        let reply = replied.get(session.as_str()).filter(|r| v19 && **r >= after && e.ts - **r <= params.read_expiry_secs);
+        if let (Some(r), Some(project)) = (reply, e.project.as_deref()) {
+            let from = r.max(e.ts - DRAFT_SECS).max(after);
+            if from < near {
+                seconds.splice(0..0, in_own_windows(spans, base, project, from, near));
+            }
+        }
         for (start, end) in latest(&seconds, 60.0 * count as f64 / params.type_wpm) {
             out.push((Credit { start, end, project: e.project.clone(), class: CreditClass::Typing }, labels[i]));
         }
@@ -1502,14 +1515,15 @@ fn reading_credits_v6<'a>(
             }
         }
     }
-    let late = late.map_or(Vec::new(), |input| late_reading(ev, spans, input, &replies, &left, &out, params, v7));
+    let late = late.map_or(Vec::new(), |input| late_reading(ev, labels, spans, input, typed, &replies, &left, &out, params));
     (out, late)
 }
 
 // credit_v19: the person can send the next prompt first and read the reply after. What is left for its words, without the
-// time to think, goes to seconds with input in the agent's window until the session's next reply. `read` is taken already.
+// time to think, goes to seconds with input in the agent's window until the session's next reply. A window that shows no
+// project is the reply's until the person sends to another project's chat from it. `read` is taken already.
 #[allow(clippy::too_many_arguments)]
-fn late_reading<'a>(ev: &[&'a Event], spans: &[Span], input: &[Interval], replies: &[Reply<'a>], left: &[f64], read: &Labeled<'a>, params: &V6Params, v7: bool) -> Labeled<'a> {
+fn late_reading<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], spans: &[Span], input: &[Interval], typed: &Typed, replies: &[Reply<'a>], left: &[f64], read: &Labeled<'a>, params: &V6Params) -> Labeled<'a> {
     let mut done: HashMap<&str, Vec<f64>> = HashMap::new();
     for e in ev {
         if let Kind::ReplyDone { session, .. } = &e.kind {
@@ -1528,6 +1542,15 @@ fn late_reading<'a>(ev: &[&'a Event], spans: &[Span], input: &[Interval], replie
     }
     unread.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.3.session.cmp(b.3.session)));
     let free = minus(input, &union(read.iter().map(|(c, _)| (c.start, c.end)).collect()));
+    let mut sends: Vec<(f64, &str, Option<&str>, Here)> = ev
+        .iter()
+        .zip(labels)
+        .filter_map(|(e, label)| match &e.kind {
+            Kind::Prompt { session, sent, .. } => typed_in(typed, e).map(|here| (sent_at(*sent, e.ts, params.lookback_secs), session.as_str(), *label, here)),
+            _ => None,
+        })
+        .collect();
+    sends.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
     let mut next = 0;
     let mut live: Vec<usize> = Vec::new();
     let mut out = Vec::new();
@@ -1541,8 +1564,18 @@ fn late_reading<'a>(ev: &[&'a Event], spans: &[Span], input: &[Interval], replie
                 }
                 live.retain(|&i| unread[i].1 > x && unread[i].2 > EPS);
                 let upcoming = unread.get(next).map_or(f64::MAX, |u| u.0);
+                let sent = sends.partition_point(|s| s.0 <= x);
+                let upcoming = sends.get(sent).map_or(upcoming, |s| upcoming.min(s.0));
                 let stop = live.iter().map(|&i| unread[i].1).fold(end.min(upcoming), f64::min);
-                let Some(i) = live.iter().copied().rfind(|&i| fits(span, unread[i].3.project, unread[i].3.here, v7)) else {
+                let own = |i: usize| {
+                    let (closed, .., r) = unread[i];
+                    if span.project.is_some() {
+                        return span.project == r.project;
+                    }
+                    let last = sends[..sent].iter().rev().take_while(|s| s.0 > closed).find(|s| is_here(span, Some(s.3)));
+                    fits(span, r.project, r.here, true) && last.is_none_or(|s| s.1 == r.session || (s.2.is_some() && s.2 == r.label))
+                };
+                let Some(i) = live.iter().copied().rfind(|&i| own(i)) else {
                     x = stop;
                     continue;
                 };

@@ -58,6 +58,15 @@ pub fn note(path: &Path) {
     }
 }
 
+/// Whether looking at `path` can't make macOS ask the person anything: it's in no such folder, or work there let kairosd in already.
+pub fn let_in(path: &Path) -> bool {
+    TRACKER.get().is_none_or(|t| t.seen.lock().is_ok_and(|seen| reachable(&t.home, &seen, path)))
+}
+
+fn reachable(home: &Path, seen: &HashMap<Guarded, (bool, Instant)>, path: &Path) -> bool {
+    guarded(home, path).is_none_or(|(folder, _)| seen.get(&folder).is_some_and(|(blocked, _)| !blocked))
+}
+
 /// The guarded folder `path` is in, and the folder to look at to tell whether macOS lets kairosd in.
 fn guarded(home: &Path, path: &Path) -> Option<(Guarded, PathBuf)> {
     if let Ok(rel) = path.strip_prefix(home) {
@@ -98,5 +107,15 @@ mod tests {
         assert_eq!(of("/Users/ada"), None);
         assert_eq!(of("/Users/bob/Documents/app"), None);
         assert_eq!(of("/tmp/x"), None);
+    }
+
+    #[test]
+    fn a_page_is_only_looked_at_where_kairosd_was_let_in() {
+        let home = Path::new("/Users/ada");
+        let seen = HashMap::from([(Guarded::Documents, (false, Instant::now())), (Guarded::Desktop, (true, Instant::now()))]);
+        let of = |p: &str| reachable(home, &seen, Path::new(p));
+        assert!(of("/Users/ada/Projects/site/index.html") && of("/Users/ada/Documents/site/index.html"));
+        assert!(!of("/Users/ada/Desktop/site/index.html"), "macOS said no");
+        assert!(!of("/Users/ada/Downloads/receipt.html"), "nothing looked there yet");
     }
 }

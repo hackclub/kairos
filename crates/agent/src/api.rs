@@ -159,10 +159,9 @@ fn project_for_port(excluded: &Excluded, port: u16) -> Option<String> {
 }
 
 fn project_for_file(excluded: &Excluded, file: &Path) -> Option<String> {
-    if !page_file(file) {
+    if !page_file(file) || !blocked::let_in(file) {
         return None;
     }
-    blocked::note(file);
     if excluded.covers(file) || !file.is_file() {
         return None;
     }
@@ -173,8 +172,10 @@ fn project_for_file(excluded: &Excluded, file: &Path) -> Option<String> {
 /// A web page on one of this computer's own drives. Anyone's share could be behind a network path.
 fn page_file(file: &Path) -> bool {
     let page = file.extension().is_some_and(|e| ["html", "htm", "xhtml"].iter().any(|k| e.eq_ignore_ascii_case(k)));
-    let network = |p: &str| p.starts_with("//") || p.starts_with(r"\\");
-    page && !network(&file.to_string_lossy())
+    let slash = |c| matches!(c, Some('/' | '\\'));
+    let path = file.to_string_lossy();
+    let mut start = path.chars();
+    page && !(slash(start.next()) && slash(start.next()))
 }
 
 /// Pages a package or a docs tool put there, which people read rather than test.
@@ -897,7 +898,9 @@ mod tests {
             assert_eq!(project(&make(not)), None, "{not}");
         }
         assert_eq!(project(&root.join("gone.html")), None);
-        assert!(!page_file(Path::new("//host/share/index.html")) && !page_file(Path::new(r"\\host\share\index.html")));
+        for network in ["//host/share/index.html", r"\\host\share\index.html", r"/\host\share\index.html", r"\/host/share/index.html"] {
+            assert!(!page_file(Path::new(network)), "{network}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -929,6 +929,54 @@ fn v19_a_reply_can_be_read_after_the_next_prompt() {
 }
 
 #[test]
+fn v19_an_old_reply_doesnt_widen_the_search_for_typing() {
+    // A reply `ago` before the prompt, whose words were typed over 20 minutes before it was sent.
+    let typed = |ago: f64, credit: fn(&[Event], &[Vec<Event>]) -> Vec<Credit>| {
+        let sent = 100_000.0;
+        let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r")), prompt(sent - ago - 60.0, 35, false), reply(sent - ago, 10)];
+        let inputs = active(sent - 1500.0, 60);
+        events.extend([sent - 1500.0, sent - 1440.0].map(|t| present_with(t, &input_bits(t, &inputs))));
+        events.push(prompt(sent, 35, false));
+        secs_by(&credit(&events, &[]), CreditClass::Typing, Some("o/r")).round()
+    };
+    assert_eq!((typed(1800.0, credit_v18), typed(1800.0, credit_v19)), (0.0, 60.0));
+    assert_eq!(typed(3.0 * 3600.0, credit_v19), 0.0, "an upload might not see a reply that old");
+}
+
+#[test]
+fn v19_a_wider_search_for_typing_leaves_other_work_alone() {
+    // Hand editing o/r for 13 minutes, then four on 600 words in a chat of no project.
+    let ask = |ts: f64, words| ev(ts, None, Kind::Prompt { words, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None });
+    let mut events = vec![focus(0.0, Class::AgentTerminal, None), ask(50.0, 5), reply_of(100.0, "h", None, 5), focus(200.0, Class::Editor, Some("o/r")), focus(980.0, Class::AgentTerminal, None)];
+    let inputs = active(200.0, 1020);
+    events.extend((4..=21).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
+    events.push(ask(1220.0, 600));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let hand = |credit: fn(&[Event], &[Vec<Event>]) -> Vec<Credit>| secs_by(&credit(&events, &[]), CreditClass::Editing, Some("o/r")).round();
+    assert_eq!(hand(credit_v19), hand(credit_v18));
+}
+
+#[test]
+fn v19_an_old_reply_is_not_read_in_another_projects_chat() {
+    // A 1000 word reply in chat a, a quick follow-up there, then a prompt in chat b and ten minutes of input. T3 Code shows no
+    // project, or `shows`.
+    let read = |a: Option<&str>, b: Option<&str>, shows: Option<&str>, credit: fn(&[Event], &[Vec<Event>]) -> Vec<Credit>| {
+        let ask = |ts: f64, session: &str, project: Option<&str>| ev(ts, project, Kind::Prompt { words: 5, pasted: false, model: None, session: session.into(), shape: None, version: None, via: T3, permissions: None, text_hash: None, sent: None, sent_from: None });
+        let window = |ts: f64, shows: Option<&str>| ev(ts, shows, Kind::Focus { class: Class::AgentApp, app: T3, testing: None, editor: None });
+        let mut events = vec![window(0.0, None), ask(100.0, "a", a), reply_of(200.0, "a", a, 1000), ask(220.0, "a", a), ask(260.0, "b", b), window(261.0, shows)];
+        let inputs = active(0.0, 900);
+        events.extend((1..=15).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
+        events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        secs_by(&credit(&events, &[]), CreditClass::Reading, a).round()
+    };
+    let more = |a, b, shows| read(a, b, shows, credit_v19) - read(a, b, shows, credit_v18);
+    assert!((30.0..=40.0).contains(&more(Some("o/a"), Some("o/b"), None)), "only until b was sent: {}", more(Some("o/a"), Some("o/b"), None));
+    assert!((30.0..=40.0).contains(&more(None, Some("o/b"), Some("o/b"))), "not in b's own window: {}", more(None, Some("o/b"), Some("o/b")));
+    assert!(more(Some("o/a"), Some("o/a"), None) > 200.0, "two chats of one project: {}", more(Some("o/a"), Some("o/a"), None));
+    assert!(more(Some("o/a"), Some("o/b"), Some("o/a")) > 200.0, "back in a's own window: {}", more(Some("o/a"), Some("o/b"), Some("o/a")));
+}
+
+#[test]
 fn v19_reading_after_the_next_prompt_bridges_nothing() {
     // The same reply and quick prompt, then one input every 20 s in the agent's window while it works for ten minutes.
     let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r")), prompt(100.0, 35, false), agent_start(101.0), reply(1000.0, 460)];
