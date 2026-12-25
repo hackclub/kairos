@@ -207,6 +207,16 @@ impl Rule {
             _ => self.apply(events),
         }
     }
+
+    /// `apply_with` for a person who has `renames`: a turn whose edits carry a project's old and new id is named too.
+    pub fn apply_renamed(self, events: &[Event], elsewhere: &[Vec<Event>], renames: &Renames) -> Vec<Credit> {
+        let params = V6Params { renames: renames.clone(), ..V6Params::default() };
+        match self {
+            Rule::V17 => credit_v17_with(events, elsewhere, &params),
+            Rule::V18 => credit_v18_with(events, elsewhere, &params),
+            _ => self.apply_with(events, elsewhere),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -298,7 +308,12 @@ pub struct V6Params {
     pub edit_evidence_secs: f64,
     /// credit_v7 only.
     pub turn_max_secs: f64,
+    pub renames: Renames,
 }
+
+/// Project ids that are one project, each old one to the one it goes by now. They only decide what gets a name, never
+/// which seconds are credited.
+pub type Renames = HashMap<String, String>;
 
 impl Default for V6Params {
     fn default() -> V6Params {
@@ -312,6 +327,7 @@ impl Default for V6Params {
             type_wpm: TYPE_WPM,
             edit_evidence_secs: EDIT_EVIDENCE_SECS,
             turn_max_secs: TURN_MAX_SECS,
+            renames: Renames::new(),
         }
     }
 }
@@ -512,7 +528,8 @@ fn joined(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> (Has
     for theirs in elsewhere {
         let mut theirs: Vec<&Event> = theirs.iter().collect();
         theirs.sort_by(|a, b| a.ts.total_cmp(&b.ts));
-        let labels = fills(&theirs);
+        // These labels become the events' projects, which decide seconds, so renames stay out.
+        let labels = fills(&theirs, &Renames::new());
         // Each session's last prompt typed here, and its last prompt when that one's turn counts here.
         let mut state: HashMap<&str, (f64, Option<f64>)> = HashMap::new();
         let mut new: Vec<(&str, f64)> = Vec::new();
@@ -570,8 +587,10 @@ fn joined(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Params) -> (Has
 fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Params, v7: bool, v8: bool, v9: bool, v10: bool, v11: bool, v12: bool, v13: bool, v14: bool, v15: bool, v16: bool, v17: Option<&TypedHere>, v18: bool) -> Vec<Credit> {
     let mut ev: Vec<&Event> = events.into_iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
-    let labels = if v11 { fills(&ev) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
-    let filled = ev.iter().zip(&labels).any(|(e, l)| e.project.as_deref() != *l);
+    let labels = if v11 { fills(&ev, &Renames::new()) } else { ev.iter().map(|e| e.project.as_deref()).collect() };
+    // `labels` also has a say in which reply a second goes to, so what `renames` adds only names credit.
+    let named = if v11 && !params.renames.is_empty() { fills(&ev, &params.renames) } else { labels.clone() };
+    let filled = ev.iter().zip(&named).any(|(e, l)| e.project.as_deref() != *l);
     let mut focus = focuses(&ev);
     if v8 {
         focus = refocus(&focus, &editor_marks(ev.iter().map(|e| (e.ts, e.project.as_deref(), &e.kind))));
@@ -585,9 +604,9 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
     let evidence = if v8 { editor_evidence(&ev, &turns, params, v12) } else { edit_evidence(&ev, &turns, params, v7) };
     let v5 = presence_credits(&focus, &presence, class_v5);
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
-    let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &labels, &spans, &input, &typed, params, v7, v13, v18), filled);
-    let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &labels, &spans, &presence, &typed, params, v7, v16), filled);
-    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &spans, &presence, &typed, params, v7, v10, v14, v16), filled);
+    let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &named, &spans, &input, &typed, params, v7, v13, v18), filled);
+    let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &named, &spans, &presence, &typed, params, v7, v16), filled);
+    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &named, &spans, &presence, &typed, params, v7, v10, v14, v16), filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
     let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
     let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
@@ -610,7 +629,7 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
         Some(labeled) => relabel(out, &labeled),
         None => out,
     };
-    let remote = if v18 { without(remote_credits(&ev, &labels, &typed, params), &pauses) } else { Vec::new() };
+    let remote = if v18 { without(remote_credits(&ev, &named, &typed, params), &pauses) } else { Vec::new() };
     if remote.is_empty() {
         return out;
     }
@@ -1300,21 +1319,22 @@ struct Reply<'a> {
     budget: f64,
     project: Option<&'a str>,
     label: Option<&'a str>,
+    named: Option<&'a str>,
     here: Option<Here>,
 }
 
-type Pending<'a> = (f64, usize, Option<&'a str>, Option<&'a str>, Option<Here>, f64);
+type Pending<'a> = (f64, usize, Option<&'a str>, Option<&'a str>, Option<&'a str>, Option<Here>, f64);
 
 #[allow(clippy::too_many_arguments)]
-fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, params: &V6Params, v7: bool, v10: bool, v14: bool, v16: bool) -> Vec<Reply<'a>> {
+fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], named: &[Option<&'a str>], typed: &Typed, params: &V6Params, v7: bool, v10: bool, v14: bool, v16: bool) -> Vec<Reply<'a>> {
     let cap = if v10 { READ_MAX_SECS } else { f64::INFINITY };
     let mut pending: HashMap<&'a str, Pending<'a>> = HashMap::new();
     let mut here_of = HereOf::new();
     let mut out = Vec::new();
     let mut unprompted: HashMap<&'a str, f64> = HashMap::new();
-    let mut close = |session: &'a str, (from, reply_words, project, label, here, think): Pending<'a>, until: f64| {
+    let mut close = |session: &'a str, (from, reply_words, project, label, named, here, think): Pending<'a>, until: f64| {
         let until = until.min(from + params.read_expiry_secs);
-        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + think).min(cap), project, label, here });
+        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + think).min(cap), project, label, named, here });
     };
     for (i, e) in ev.iter().enumerate() {
         match &e.kind {
@@ -1322,16 +1342,17 @@ fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, para
                 let here = carried(&here_of, session, e.ts, v16);
                 let woken = v14 && unprompted.insert(session, e.ts).is_some_and(|before| e.ts - before <= params.turn_max_secs);
                 let think = if woken { 0.0 } else { params.think_secs };
-                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), labels[i], here, think)) {
+                if let Some(old) = pending.insert(session, (e.ts, *reply_words, e.project.as_deref(), labels[i], named[i], here, think)) {
                     close(session, old, e.ts);
                 }
             }
             Kind::Prompt { session, .. } => {
                 here_of.insert(session, (typed_in(typed, e), e.ts));
                 unprompted.remove(session.as_str());
-                if let Some((from, words, project, label, here, think)) = pending.remove(session.as_str()) {
+                if let Some((from, words, project, label, named, here, think)) = pending.remove(session.as_str()) {
                     let project = if v7 { project } else { project.or(e.project.as_deref()) };
-                    close(session, (from, words, project, if v7 { label } else { project }, here, think), e.ts);
+                    let (label, named) = if v7 { (label, named) } else { (project, project) };
+                    close(session, (from, words, project, label, named, here, think), e.ts);
                 }
             }
             _ => {}
@@ -1351,6 +1372,7 @@ fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], typed: &Typed, para
 fn reading_credits_v6<'a>(
     ev: &[&'a Event],
     labels: &[Option<&'a str>],
+    named: &[Option<&'a str>],
     spans: &[Span],
     presence: &[Interval],
     typed: &Typed,
@@ -1360,7 +1382,7 @@ fn reading_credits_v6<'a>(
     v14: bool,
     v16: bool,
 ) -> Labeled<'a> {
-    let replies = replies(ev, labels, typed, params, v7, v10, v14, v16);
+    let replies = replies(ev, labels, named, typed, params, v7, v10, v14, v16);
     let sends = t3_sends(ev, labels, typed, params.lookback_secs);
     let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
     let mut next = 0;
@@ -1404,7 +1426,7 @@ fn reading_credits_v6<'a>(
                     };
                     let take = left[i].min(stop - at);
                     let credit = Credit { start: at, end: at + take, project: replies[i].project.map(str::to_string), class: CreditClass::Reading };
-                    out.push((credit, replies[i].label));
+                    out.push((credit, replies[i].named));
                     left[i] -= take;
                     at += take;
                 }
@@ -1760,11 +1782,16 @@ pub fn unattributed_ai_secs(events: &[Event]) -> f64 {
 /// names one, the single project all the session's edits within FILL_SECS of the turn's prompt name. An event with a
 /// project keeps it.
 pub fn filled_projects(events: &[Event]) -> Vec<Option<&str>> {
+    filled_projects_renamed(events, &Renames::new())
+}
+
+/// `filled_projects` where edits under ids `renames` makes one project agree. The name is then the first edit's.
+pub fn filled_projects_renamed<'a>(events: &'a [Event], renames: &Renames) -> Vec<Option<&'a str>> {
     let mut order: Vec<usize> = (0..events.len()).collect();
     order.sort_by(|&a, &b| events[a].ts.total_cmp(&events[b].ts));
     let ev: Vec<&Event> = order.iter().map(|&i| &events[i]).collect();
     let mut out = vec![None; events.len()];
-    for (label, &i) in fills(&ev).into_iter().zip(&order) {
+    for (label, &i) in fills(&ev, renames).into_iter().zip(&order) {
         out[i] = label;
     }
     out
@@ -1838,19 +1865,19 @@ fn turn_of(ev: &[&Event], log: &SessionLog, i: usize) -> Option<(usize, f64)> {
 }
 
 /// The one project the session's edits from `lo` while `inside` name, or none when they name none or several.
-fn edited<'a>(ev: &[&'a Event], log: &SessionLog, lo: f64, inside: impl Fn(f64) -> bool) -> (Option<&'a str>, bool) {
+fn edited<'a>(ev: &[&'a Event], log: &SessionLog, renames: &Renames, lo: f64, inside: impl Fn(f64) -> bool) -> (Option<&'a str>, bool) {
     let (mut one, mut many) = (None, false);
     for &k in log.edits[log.edits.partition_point(|&k| ev[k].ts < lo)..].iter().take_while(|&&k| inside(ev[k].ts)) {
         match (one, ev[k].project.as_deref()) {
             (_, None) => {}
             (None, name) => one = name,
-            (Some(a), Some(b)) => many |= a != b,
+            (Some(a), Some(b)) => many |= renames.get(a).map_or(a, String::as_str) != renames.get(b).map_or(b, String::as_str),
         }
     }
     (one, many)
 }
 
-fn fills<'a>(ev: &[&'a Event]) -> Vec<Option<&'a str>> {
+fn fills<'a>(ev: &[&'a Event], renames: &Renames) -> Vec<Option<&'a str>> {
     let mut out: Vec<Option<&str>> = ev.iter().map(|e| e.project.as_deref()).collect();
     let logs = session_logs(ev);
     let mut turns: HashMap<(&str, usize), Option<&str>> = HashMap::new();
@@ -1860,10 +1887,10 @@ fn fills<'a>(ev: &[&'a Event]) -> Vec<Option<&'a str>> {
         let Some((first, end)) = turn_of(ev, log, i) else { continue };
         out[i] = *turns.entry((session, first)).or_insert_with(|| {
             let from = ev[first].ts;
-            match edited(ev, log, from, |t| t < end) {
+            match edited(ev, log, renames, from, |t| t < end) {
                 (_, true) => None,
                 (Some(p), _) => Some(p),
-                (None, _) => match edited(ev, log, from - FILL_SECS, |t| t <= from + FILL_SECS) {
+                (None, _) => match edited(ev, log, renames, from - FILL_SECS, |t| t <= from + FILL_SECS) {
                     (Some(p), false) => Some(p),
                     _ => None,
                 },
@@ -1883,6 +1910,10 @@ pub fn agent_runtime(events: &[Event]) -> Vec<Interval> {
 /// next agent_start nor its reply_done ends runs until the last event at most TURN_MAX after it, so a turn still
 /// running counts as far as the log goes and a later recompute extends it.
 pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
+    agent_turns_renamed(events, &Renames::new())
+}
+
+pub fn agent_turns_renamed<'a>(events: &'a [Event], renames: &Renames) -> Vec<(Interval, Option<&'a str>)> {
     let mut ev: Vec<&Event> = events.iter().collect();
     ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
     // These are written by kairosd about itself and the computer, not by anything the agent or the person did.
@@ -1904,7 +1935,7 @@ pub fn agent_turns(events: &[Event]) -> Vec<(Interval, Option<&str>)> {
         )
     };
     let times: Vec<f64> = ev.iter().filter(|e| !about_the_device(&e.kind)).map(|e| e.ts).collect();
-    let projects = fills(&ev);
+    let projects = fills(&ev, renames);
     turns_v7(&ev, &projects, agent_start, TURN_MAX_SECS)
         .into_iter()
         .filter_map(|t| {

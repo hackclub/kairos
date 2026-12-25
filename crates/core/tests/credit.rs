@@ -1,5 +1,5 @@
 use kairos_core::credit::{
-    agent_runtime, agent_turns, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
+    agent_runtime, agent_turns, agent_turns_renamed, filled_projects_renamed, Renames, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
     credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, credit_v18, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, with_late, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
@@ -2234,6 +2234,52 @@ fn v11_a_turn_that_edits_two_repos_stays_blank() {
     assert_eq!(agent_turns(&events), vec![((105.0, 200.0), None)]);
     let agent = |e: &Event| e.kind.session().is_some() && !matches!(e.kind, Kind::AgentEdit { .. });
     assert!(events.iter().zip(filled_projects(&events)).filter(|(e, _)| agent(e)).all(|(_, p)| p.is_none()));
+}
+
+#[test]
+fn a_turn_that_edits_a_repo_under_its_old_and_new_id_takes_its_name() {
+    let events = from_a_parent_folder(&[(150.0, "snake"), (160.0, "ada/snake")]);
+    let renames = Renames::from([("snake".to_string(), "ada/snake".to_string())]);
+    let (old, new) = (Rule::CURRENT.apply(&events), Rule::CURRENT.apply_renamed(&events, &[], &renames));
+    let (typing, reading) = (secs_by(&old, CreditClass::Typing, None), secs_by(&old, CreditClass::Reading, None));
+    assert!(typing > 0.0 && reading > 0.0, "{old:?}");
+    assert_eq!((secs_by(&new, CreditClass::Typing, Some("snake")), secs_by(&new, CreditClass::Reading, Some("snake"))), (typing, reading), "{new:?}");
+    assert_eq!(total_credit_secs(&old), total_credit_secs(&new));
+    assert_eq!(agent_turns_renamed(&events, &renames), vec![((105.0, 200.0), Some("snake"))]);
+    assert_eq!(filled_projects_renamed(&events, &renames).iter().filter(|p| **p == Some("snake")).count(), 4);
+    let other = Renames::from([("pong".to_string(), "ada/pong".to_string())]);
+    assert_eq!(Rule::CURRENT.apply_renamed(&events, &[], &other), old);
+}
+
+// In a T3 Code window that names no project, a thread's name decides which reply is read next. `a`'s, mixed and sent
+// last, matches `c`'s once named, which would read `c` before `b` and leave `b` unread when its next prompt closes it.
+#[test]
+fn a_name_from_renames_does_not_change_which_reply_is_read() {
+    let sent = |ts: f64, session: &str, via: Option<App>| {
+        ev(ts, None, Kind::Prompt { words: 20, pasted: false, model: None, session: session.into(), shape: None, version: None, via, permissions: None, text_hash: None, sent: None, sent_from: None })
+    };
+    let t3 = Some(App::T3Code);
+    let mut events = vec![
+        ev(0.0, None, Kind::Focus { class: Class::AgentApp, app: t3, testing: None }),
+        sent(30.0, "b", t3),
+        sent(40.0, "c", t3),
+        edit_in(45.0, "c", Some("ada/snake")),
+        sent(60.0, "a", t3),
+        edit_in(65.0, "a", Some("ada/snake")),
+        edit_in(70.0, "a", Some("snake")),
+        reply_of(100.0, "a", None, 10),
+        reply_of(101.0, "b", None, 100),
+        reply_of(102.0, "c", None, 100),
+        sent(300.0, "b", None),
+    ];
+    events.extend((1..=15).map(|m| present_with(60.0 * f64::from(m), &"f".repeat(15))));
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let renames = Renames::from([("snake".to_string(), "ada/snake".to_string())]);
+    let (old, new) = (Rule::CURRENT.apply(&events), Rule::CURRENT.apply_renamed(&events, &[], &renames));
+    let reading = |c: &[Credit]| c.iter().filter(|c| c.class == CreditClass::Reading).map(|c| c.end - c.start).sum::<f64>();
+    assert!(secs_by(&new, CreditClass::Reading, Some("ada/snake")) > secs_by(&old, CreditClass::Reading, Some("ada/snake")), "{new:?}");
+    assert_eq!(reading(&old), reading(&new), "{old:?} {new:?}");
+    assert_eq!(total_credit_secs(&old), total_credit_secs(&new));
 }
 
 #[test]

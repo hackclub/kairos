@@ -7,7 +7,7 @@ use anyhow::Result;
 use chrono::{DateTime, Days, NaiveDate, TimeZone};
 use chrono_tz::Tz;
 use futures_util::{pin_mut, TryStreamExt};
-use kairos_core::credit::{agent_turns, filled_projects, unsettled_labels, Rule, CLOCK_SLACK_SECS, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
+use kairos_core::credit::{agent_turns_renamed, filled_projects_renamed, unsettled_labels, Renames, Rule, CLOCK_SLACK_SECS, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS};
 use kairos_core::event::{App, Event, Kind};
 use kairos_core::{union, Interval, IntervalSet};
 use serde_json::Value;
@@ -246,9 +246,10 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
     kairos_core::credit::with_late(&mut events, &approved(tx, device_id, cut).await?);
     let n_events = events.len() + elsewhere.iter().map(Vec::len).sum::<usize>();
     phases.mark("load_events");
+    let renames = renames(tx, user_id).await?;
 
     let compute = move || {
-        let mut raw = RULE.apply_with(&events, &elsewhere);
+        let mut raw = RULE.apply_renamed(&events, &elsewhere, &renames);
         raw.retain(|c| c.end > cut && c.end > c.start);
         raw.sort_by(|a, b| a.start.total_cmp(&b.start));
         let mut coalesced: Vec<(f64, f64, Option<String>, &'static str)> = Vec::with_capacity(raw.len());
@@ -274,7 +275,7 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
             .filter(|p| p.end > p.start)
             .collect();
 
-        let turns: Vec<(Option<String>, (f64, f64))> = agent_turns(&events).into_iter().map(|(iv, project)| (project.map(str::to_string), iv)).collect();
+        let turns: Vec<(Option<String>, (f64, f64))> = agent_turns_renamed(&events, &renames).into_iter().map(|(iv, project)| (project.map(str::to_string), iv)).collect();
         // A turn's agent time grows until it ends, which can be up to TURN_MAX after it started, so one that runs at the
         // cut is stored again from its start.
         let agent_cut = turns.iter().filter(|(_, (s, e))| *s < cut && *e > cut).map(|(_, (s, _))| *s).fold(cut, f64::min).min(label_agent);
@@ -344,6 +345,11 @@ async fn recompute_device_inner(tx: &Transaction<'_>, device_id: i64, user_id: i
         tracing::warn!(device_id, user_id, events = n_events, spans = credits.len(), agent_spans = agents.len(), ms = %format!("{ms:.1}"), steps = %phases, "slow credit recompute");
     }
     days
+}
+
+async fn renames(tx: &Transaction<'_>, user_id: i64) -> Result<Renames> {
+    let rows = tx.query("SELECT alias, canonical FROM project_aliases WHERE user_id = $1", &[&user_id]).await?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 /// credit_v11's labels of events before `from` that a batch starting there can still change: where credit they label begins
@@ -868,8 +874,7 @@ async fn rebuild_tools(tx: &Transaction<'_>, user_id: i64, tz: Tz, first: NaiveD
         )
         .await?
     };
-    let aliases: HashMap<String, String> =
-        tx.query("SELECT alias, canonical FROM project_aliases WHERE user_id = $1", &[&user_id]).await?.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let aliases = renames(tx, user_id).await?;
     let mut counts: BTreeMap<(NaiveDate, String, String), i32> = BTreeMap::new();
     let mut seen: HashSet<(u64, Option<String>, String, String)> = HashSet::new();
     for device in rows.chunk_by(|a, b| a.get::<_, i64>(0) == b.get::<_, i64>(0)) {
@@ -883,7 +888,7 @@ async fn rebuild_tools(tx: &Transaction<'_>, user_id: i64, tz: Tz, first: NaiveD
                 Some(parsed.len() - 1)
             })
             .collect();
-        let filled = filled_projects(&parsed);
+        let filled = filled_projects_renamed(&parsed, &aliases);
         for ((r, body), at) in device.iter().zip(&bodies).zip(&at) {
             let ts: f64 = r.get(2);
             let Some(harness) = body.get("harness").and_then(Value::as_str).filter(|_| r.get::<_, String>(1) == "prompt") else { continue };
