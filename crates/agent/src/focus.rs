@@ -172,7 +172,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                     }
                 }
                 match (c.class, browser.current(&c.app)) {
-                    (Class::BrowserUnknown, Some(tab)) => (tab.class, tab.project, None, (tab.class == Class::Testing).then_some(Testing::Localhost)),
+                    (Class::BrowserUnknown, Some(tab)) => (tab.class, tab.project, None, tab.testing),
                     (Class::AgentApp, _) => (Class::AgentApp, c.project.map(|p| p.id), app, None),
                     (class, _) => {
                         editor = c.editor;

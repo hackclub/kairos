@@ -15,8 +15,15 @@ test('local addresses report their port', () => {
   assert.deepEqual(classify('https://LOCALHOST:8443/'), { kind: 'local', port: 8443 });
 });
 
-test('file pages and browser pages have no port to look up and count as other', () => {
-  assert.deepEqual(classify('file:///home/me/site/index.html'), { kind: 'other' });
+test('a web page file reports where it is, as the system writes it', () => {
+  assert.deepEqual(classify('file:///home/me/my%20site/index.html?x=1#top'), { kind: 'file', path: '/home/me/my site/index.html' });
+  assert.deepEqual(classify('file:///C:/Users/me/site/a.HTM'), { kind: 'file', path: 'C:/Users/me/site/a.HTM' });
+  for (const url of ['file:///home/me/tax.pdf', 'file:///home/me/', 'file://nas/share/index.html', 'file:///home/me/%E0%A4%A.html']) {
+    assert.deepEqual(classify(url), { kind: 'other' }, url);
+  }
+});
+
+test('browser pages have no port to look up and count as other', () => {
   for (const url of ['chrome://extensions', 'about:blank', 'moz-extension://x/popup.html', 'data:text/html,hi', 'view-source:http://localhost:3000', 'ftp://localhost/']) {
     assert.deepEqual(classify(url), { kind: 'other' }, url);
   }

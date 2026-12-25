@@ -33,6 +33,16 @@ test('tab reports carry only the kind and what that kind needs', async () => {
   }
 });
 
+test('a file page sends its path, or other to a Kairos that does not know them', async () => {
+  const page = { browser: 'chrome', kind: 'file', path: '/home/me/site/index.html', port: 3000 };
+  let calls = stub({});
+  await sendTab(page);
+  assert.deepEqual(calls.map((c) => JSON.parse(c.init.body)), [{ browser: 'chrome', kind: 'file', path: '/home/me/site/index.html' }]);
+  calls = stub({ error: 'invalid body' }, 400);
+  await assert.rejects(sendTab(page));
+  assert.deepEqual(JSON.parse(calls[1].init.body), { browser: 'chrome', kind: 'other' });
+});
+
 test('error replies reject', async () => {
   stub({ error: 'nope' }, 403);
   await assert.rejects(sendTab({ browser: 'chrome', kind: 'other' }));

@@ -147,6 +147,8 @@ pub enum Guarded {
 pub enum Testing {
     /// A browser tab on a local port a program in the project listens on.
     Localhost,
+    /// A browser tab on a web page file inside the project.
+    File,
     /// A program whose file is inside the project.
     Program,
     /// A known runtime (node, python, java...) started in the project's folder.

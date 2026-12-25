@@ -3,7 +3,7 @@
 //! without a preflight we refuse.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chrono::Local;
-use kairos_core::project::{note_editor_folder, project_from_files, project_of};
+use kairos_core::project::{note_editor_folder, project_from_files, project_of, tool_folder};
 use kairos_core::wakatime::Upstream;
 use kairos_core::wsl_editor;
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,8 @@ use crate::shadow::Shadow;
 use crate::status::{self, Shared, Signin, Status};
 use crate::tray::pause::Pause;
 use crate::wakatime::Via;
-use crate::{now, platform, ports, wakatime, Msg};
-use kairos_core::event::Class;
+use crate::{blocked, now, platform, ports, wakatime, Msg};
+use kairos_core::event::{Class, Testing};
 
 const MAX_BODY: usize = 16 * 1024;
 const MAX_HEARTBEAT_BODY: usize = 1024 * 1024;
@@ -39,6 +39,7 @@ const MAX_PAUSE_MINUTES: u32 = 24 * 60;
 const EXTENSION_SCHEMES: &[&str] = &["chrome-extension://", "moz-extension://", "safari-web-extension://"];
 
 type PortProject = Box<dyn Fn(u16) -> Option<String> + Send + Sync>;
+type FileProject = Box<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 type EditorKey = Box<dyn Fn() -> Option<String> + Send + Sync>;
 type PassOn = Box<dyn Fn(Entry) + Send + Sync>;
 type UpstreamOf = Box<dyn Fn() -> Option<Upstream> + Send + Sync>;
@@ -50,6 +51,7 @@ pub struct Ctx {
     excluded: Arc<Excluded>,
     msgs: Sender<Msg>,
     port_project: PortProject,
+    file_project: FileProject,
     editor_key: EditorKey,
     pass_on: PassOn,
     shadow: Arc<Shadow>,
@@ -83,7 +85,7 @@ impl Ctx {
         relay: Arc<Relay>,
         waka: Wakatime,
     ) -> Ctx {
-        let for_ports = excluded.clone();
+        let (for_ports, for_files) = (excluded.clone(), excluded.clone());
         let frames = crate::frames::page::Page::new(data.clone(), port, msgs.clone());
         let mut ctx = Ctx::with_lookups(
             port,
@@ -92,6 +94,7 @@ impl Ctx {
             excluded,
             msgs,
             Box::new(move |port| project_for_port(&for_ports, port)),
+            Box::new(move |file| project_for_file(&for_files, file)),
             Box::new(move || kairos_core::wakatime::state(&data).map(|s| s.key)),
             Box::new(move |entry| relay.push(entry)),
             waka,
@@ -107,6 +110,7 @@ impl Ctx {
         excluded: Arc<Excluded>,
         msgs: Sender<Msg>,
         port_project: PortProject,
+        file_project: FileProject,
         editor_key: EditorKey,
         pass_on: PassOn,
         waka: Wakatime,
@@ -118,6 +122,7 @@ impl Ctx {
             excluded,
             msgs,
             port_project,
+            file_project,
             editor_key,
             pass_on,
             shadow: waka.shadow,
@@ -151,6 +156,31 @@ fn project_for_port(excluded: &Excluded, port: u16) -> Option<String> {
     let pid = ports::listener_pid(port)?;
     let cwd = platform::process_cwd(pid).filter(|c| !excluded.covers(c))?;
     project_from_files(&cwd).map(|project| project.id)
+}
+
+fn project_for_file(excluded: &Excluded, file: &Path) -> Option<String> {
+    if !page_file(file) {
+        return None;
+    }
+    blocked::note(file);
+    if excluded.covers(file) || !file.is_file() {
+        return None;
+    }
+    let project = project_from_files(file)?;
+    (!excluded.covers(&project.root) && !tool_folder(&project.root) && !generated(file.strip_prefix(&project.root).ok()?)).then_some(project.id)
+}
+
+/// A web page on one of this computer's own drives. Anyone's share could be behind a network path.
+fn page_file(file: &Path) -> bool {
+    let page = file.extension().is_some_and(|e| ["html", "htm", "xhtml"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+    let network = |p: &str| p.starts_with("//") || p.starts_with(r"\\");
+    page && !network(&file.to_string_lossy())
+}
+
+/// Pages a package or a docs tool put there, which people read rather than test.
+fn generated(file: &Path) -> bool {
+    let folders: Vec<_> = file.iter().map(|c| c.to_string_lossy()).collect();
+    folders.iter().any(|c| c == "node_modules" || c == ".git") || folders.windows(2).any(|w| w[0] == "target" && w[1] == "doc")
 }
 
 pub fn spawn(ctx: Ctx, port: u16) {
@@ -520,6 +550,7 @@ impl Browser {
 #[serde(rename_all = "snake_case")]
 enum TabKind {
     Local,
+    File,
     Other,
 }
 
@@ -529,6 +560,7 @@ struct TabReport {
     browser: Browser,
     kind: TabKind,
     port: Option<u16>,
+    path: Option<PathBuf>,
 }
 
 fn tab(ctx: &Ctx, body: &[u8]) -> Resp {
@@ -546,15 +578,17 @@ fn tab(ctx: &Ctx, body: &[u8]) -> Resp {
 }
 
 fn resolve(ctx: &Ctx, r: &TabReport) -> Result<Tab, &'static str> {
-    let tab = |class, project| Tab { class, project };
-    match (r.kind, r.port) {
-        (TabKind::Local, Some(port)) if port != 0 => Ok(match (ctx.port_project)(port) {
-            Some(id) => tab(Class::Testing, Some(id)),
-            None => tab(Class::Other, None),
-        }),
-        (TabKind::Local, _) => Err("kind local needs a port"),
-        (TabKind::Other, Some(_)) => Err("a port is only for kind local"),
-        (TabKind::Other, None) => Ok(tab(Class::Other, None)),
+    let tab = |project: Option<String>, how| match project {
+        Some(id) => Tab { class: Class::Testing, project: Some(id), testing: Some(how) },
+        None => Tab { class: Class::Other, project: None, testing: None },
+    };
+    match (r.kind, r.port, &r.path) {
+        (TabKind::Local, Some(port), None) if port != 0 => Ok(tab((ctx.port_project)(port), Testing::Localhost)),
+        (TabKind::File, None, Some(path)) if path.is_absolute() => Ok(tab((ctx.file_project)(path), Testing::File)),
+        (TabKind::Local, ..) => Err("kind local needs only a port"),
+        (TabKind::File, ..) => Err("kind file needs only a full path"),
+        (TabKind::Other, None, None) => Ok(Tab { class: Class::Other, project: None, testing: None }),
+        (TabKind::Other, ..) => Err("kind other needs nothing else"),
     }
 }
 
@@ -652,6 +686,7 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc::{self, Receiver};
@@ -698,6 +733,7 @@ mod tests {
             excluded,
             tx,
             port_project,
+            Box::new(|file| file.ends_with("site/index.html").then(|| "o/site".to_string())),
             Box::new(|| Some(KEY.to_string())),
             Box::new(|_| {}),
             waka(),
@@ -827,11 +863,42 @@ mod tests {
             let resp = handle(&ctx, &post("/v1/browser/tab", Some(EXT), None), body.to_string().as_bytes());
             (resp.status, ctx.browser.current("chrome"))
         };
-        let tab = |class, project: Option<&str>| Some(Tab { class, project: project.map(String::from) });
-        assert_eq!(send(json!({"browser":"chrome","kind":"local","port":3000})), (200, tab(Class::Testing, Some("o/app"))));
-        assert_eq!(send(json!({"browser":"chrome","kind":"local","port":4000})), (200, tab(Class::Other, None)));
-        assert_eq!(send(json!({"browser":"chrome","kind":"other"})), (200, tab(Class::Other, None)));
+        let testing = |project: &str, how| (200, Some(Tab { class: Class::Testing, project: Some(project.into()), testing: Some(how) }));
+        let other = (200, Some(Tab { class: Class::Other, project: None, testing: None }));
+        let page = |name: &str| std::env::temp_dir().join(name).to_string_lossy().into_owned();
+        assert_eq!(send(json!({"browser":"chrome","kind":"local","port":3000})), testing("o/app", Testing::Localhost));
+        assert_eq!(send(json!({"browser":"chrome","kind":"local","port":4000})), other);
+        assert_eq!(send(json!({"browser":"chrome","kind":"file","path":page("site/index.html")})), testing("o/site", Testing::File));
+        assert_eq!(send(json!({"browser":"chrome","kind":"file","path":page("elsewhere.html")})), other);
+        assert_eq!(send(json!({"browser":"chrome","kind":"other"})), other);
         assert_eq!(ctx.browser.current("firefox"), None);
+    }
+
+    #[test]
+    fn a_page_is_testing_only_when_its_file_is_the_projects_own() {
+        // The temp folder never holds a project of the person's.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        let dir = repo.join("target").join(format!("page-files-{}", std::process::id()));
+        let root = dir.join("site");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[remote \"origin\"]\n\turl = https://github.com/ada/site.git\n").unwrap();
+        let make = |name: &str| {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "<p>hi</p>").unwrap();
+            file
+        };
+        let excluded = Excluded::new(dir.clone());
+        let project = |file: &Path| project_for_file(&excluded, file);
+        for own in ["index.html", "dist/index.html", ".mockups/a.HTM"] {
+            assert_eq!(project(&make(own)).as_deref(), Some("ada/site"), "{own}");
+        }
+        for not in ["notes.pdf", "node_modules/pkg/demo.html", "target/doc/site/index.html"] {
+            assert_eq!(project(&make(not)), None, "{not}");
+        }
+        assert_eq!(project(&root.join("gone.html")), None);
+        assert!(!page_file(Path::new("//host/share/index.html")) && !page_file(Path::new(r"\\host\share\index.html")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -851,6 +918,9 @@ mod tests {
         assert_eq!(bad(r#"{"browser":"chrome","kind":"other","port":3000}"#), 400);
         assert_eq!(bad(r#"{"browser":"chrome","kind":"other","host":"a.com"}"#), 400);
         assert_eq!(bad(r#"{"browser":"chrome","kind":"local"}"#), 400);
+        assert_eq!(bad(r#"{"browser":"chrome","kind":"file"}"#), 400);
+        assert_eq!(bad(r#"{"browser":"chrome","kind":"file","path":"site/index.html"}"#), 400);
+        assert_eq!(bad(r#"{"browser":"chrome","kind":"other","path":"/site/index.html"}"#), 400);
         assert_eq!(bad(r#"{"browser":"chrome","kind":"local","port":0}"#), 400);
         assert_eq!(bad(r#"{"browser":"chrome","kind":"local","port":70000}"#), 400);
         assert_eq!(bad(r#"{"browser":"chrome","kind":"local","port":3000,"host":"a.com"}"#), 400);
@@ -1223,7 +1293,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let to = Upstream { url: url.into(), key: "hackatime-key".into() };
         let waka = Wakatime { upstream: Box::new(move || Some(to.clone())), ..waka() };
-        let ctx = Ctx::with_lookups(port, status::shared(), Arc::new(BrowserState::default()), no_exclusions(), tx, Box::new(|_| None), Box::new(|| Some(KEY.to_string())), Box::new(|_| {}), waka);
+        let ctx = Ctx::with_lookups(port, status::shared(), Arc::new(BrowserState::default()), no_exclusions(), tx, Box::new(|_| None), Box::new(|_| None), Box::new(|| Some(KEY.to_string())), Box::new(|_| {}), waka);
         Arc::new(ctx)
     }
 
@@ -1341,6 +1411,7 @@ mod tests {
             no_exclusions(),
             tx,
             Box::new(|_| None),
+            Box::new(|_| None),
             Box::new(|| Some(KEY.to_string())),
             Box::new(move |entry| log.lock().unwrap().push(entry)),
             waka(),
@@ -1396,6 +1467,7 @@ mod tests {
             no_exclusions(),
             tx,
             Box::new(|_| None),
+            Box::new(|_| None),
             Box::new(|| Some(KEY.to_string())),
             Box::new(move |entry| log.lock().unwrap().push(entry)),
             waka(),
@@ -1436,6 +1508,7 @@ mod tests {
             no_exclusions(),
             tx,
             Box::new(|_| None),
+            Box::new(|_| None),
             Box::new(|| Some(KEY.to_string())),
             Box::new(move |entry| log.lock().unwrap().push(entry)),
             waka(),
@@ -1472,6 +1545,7 @@ mod tests {
             Arc::new(BrowserState::default()),
             no_exclusions(),
             tx,
+            Box::new(|_| None),
             Box::new(|_| None),
             Box::new(|| None),
             Box::new(|_| {}),

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use kairos_core::event::Class;
+use kairos_core::event::{Class, Testing};
 
 const FRESH: Duration = Duration::from_secs(90);
 
@@ -10,6 +10,7 @@ const FRESH: Duration = Duration::from_secs(90);
 pub struct Tab {
     pub class: Class,
     pub project: Option<String>,
+    pub testing: Option<Testing>,
 }
 
 #[derive(Default)]
@@ -65,7 +66,7 @@ mod tests {
     fn reports_go_stale() {
         let s = BrowserState::default();
         assert_eq!(s.current("chrome"), None);
-        s.report("chrome", Tab { class: Class::Testing, project: Some("o/app".into()) });
+        s.report("chrome", Tab { class: Class::Testing, project: Some("o/app".into()), testing: Some(Testing::Localhost) });
         assert_eq!(s.current("chrome").map(|t| t.class), Some(Class::Testing));
         assert_eq!(s.current("firefox"), None);
     }
@@ -73,12 +74,12 @@ mod tests {
     #[test]
     fn chromium_forks_fall_back_to_chrome_reports() {
         let s = BrowserState::default();
-        s.report("chrome", Tab { class: Class::Testing, project: Some("o/app".into()) });
+        s.report("chrome", Tab { class: Class::Testing, project: Some("o/app".into()), testing: Some(Testing::Localhost) });
         for app in ["brave", "vivaldi", "arc"] {
             assert_eq!(s.current(app).map(|t| t.class), Some(Class::Testing), "{app}");
         }
         assert_eq!(s.current("msedge"), None);
-        s.report("brave", Tab { class: Class::Other, project: None });
+        s.report("brave", Tab { class: Class::Other, project: None, testing: None });
         assert_eq!(s.current("brave").map(|t| t.class), Some(Class::Other));
     }
 }
