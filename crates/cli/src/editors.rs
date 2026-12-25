@@ -26,6 +26,7 @@ const CHANGE_WAIT: Duration = Duration::from_secs(120);
 const INSTALL_PLUGINS_WAIT: Duration = Duration::from_secs(300);
 const BACKFILL: &str = "editor-plugins-backfill.json";
 const BACKFILL_TRIES: u32 = 3;
+const ADDING: &str = "editor-plugins.lock";
 
 struct Code {
     name: &'static str,
@@ -138,10 +139,24 @@ enum Went {
 /// Hackatime, so this isn't a question, and each one is said and recorded so uninstall takes out exactly these.
 pub fn add_missing() {
     let Some(home) = dirs::home_dir() else { return };
-    add(missing(&home), &home, &|name, res| match res {
+    add_missing_in(&paths::data_dir(), &home, missing);
+}
+
+fn add_missing_in(data: &Path, home: &Path, find: impl FnOnce(&Path) -> Vec<Missing>) {
+    let _one = one_at_a_time(data);
+    add(find(home), home, data, &|name, res| match res {
         Ok(()) => println!("Added Hackatime's plugin to {name}. It starts the next time you open it."),
         Err(e) => println!("Could not add Hackatime's plugin to {name}: {e:#}"),
     });
+}
+
+/// Install, `kairos hackatime` and the backfill are separate processes. One looks for editors and adds to them at a
+/// time, so nothing goes in twice and no record is lost.
+fn one_at_a_time(data: &Path) -> Option<fs::File> {
+    fs::create_dir_all(data).ok()?;
+    let file = fs::File::options().create(true).truncate(false).write(true).open(data.join(ADDING)).ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 /// `kairos add-plugins`, which kairosd runs after it starts until it's done once: editors a Kairos before 0.1.58 didn't
@@ -149,23 +164,26 @@ pub fn add_missing() {
 /// it out sticks. Each editor that fails gets three tries, and an IDE that's open is waited for. False when it should run
 /// again later.
 pub fn backfill() -> bool {
-    let data = paths::data_dir();
+    dirs::home_dir().is_none_or(|home| backfill_in(&paths::data_dir(), &home, missing))
+}
+
+fn backfill_in(data: &Path, home: &Path, find: impl FnOnce(&Path) -> Vec<Missing>) -> bool {
     let file = data.join(BACKFILL);
     let mut state: Backfill = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let Some(home) = dirs::home_dir().filter(|_| !state.done || !state.flatpaks) else { return true };
     // `kairos wakatime off`: no plugins wanted.
-    if kairos_core::wakatime::state(&data).is_none() {
+    if (state.done && state.flatpaks) || kairos_core::wakatime::state(data).is_none() {
         return true;
     }
-    let before = load(&data);
-    let missing: Vec<Missing> = missing(&home)
+    let _one = one_at_a_time(data);
+    let before = load(data);
+    let missing: Vec<Missing> = find(home)
         .into_iter()
         .filter(|m| !state.done || m.name.ends_with("(Flatpak)"))
         .filter(|m| !added_before(m, &before) && state.tries.get(&m.key()).is_none_or(|&n| n < BACKFILL_TRIES))
         .collect();
     let keys: Vec<String> = missing.iter().map(Missing::key).collect();
     // This goes to kairosd.log, where `kairos doctor` looks for warnings, so an open IDE, tried every hour, says nothing.
-    let results = add(missing, &home, &|name, res| {
+    let results = add(missing, home, data, &|name, res| {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         match res {
             Ok(()) => println!("{now} kairos add-plugins: added Hackatime's plugin to {name}"),
@@ -227,14 +245,12 @@ fn added_before(m: &Missing, added: &[Added]) -> bool {
 }
 
 /// How it went for each one, said as each finishes.
-fn add(missing: Vec<Missing>, home: &Path, say: &(dyn Fn(&str, &Result<()>) + Sync)) -> Vec<Result<()>> {
-    let data = paths::data_dir();
+fn add(missing: Vec<Missing>, home: &Path, data: &Path, say: &(dyn Fn(&str, &Result<()>) + Sync)) -> Vec<Result<()>> {
     let rec_lock = std::sync::Mutex::new(());
     thread::scope(|s| {
         let handles: Vec<_> = missing
             .into_iter()
             .map(|m| {
-                let data = &data;
                 let rec_lock = &rec_lock;
                 s.spawn(move || {
                     let added = match m.jetbrains {
@@ -905,6 +921,48 @@ mod tests {
         assert!(e.is::<Open>(), "{e:#}");
         let e = add_jetbrains(studio, &t.0.join("gone.sh"), Some(&plugins), Some(&config), &t.0).unwrap_err();
         assert!(!e.is::<Open>(), "a launcher that isn't there is no open IDE");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_processes_adding_at_once_put_a_plugin_in_once() {
+        let t = Temp::new("at-once");
+        let (data, log, done, cli) = (t.0.join("data"), t.0.join("log"), t.0.join("done"), t.0.join("code"));
+        script(&cli, &format!("case $1 in --list-extensions) echo {EXTENSION} ;; *) sleep 1; echo \"$@\" >> '{}'; : > '{}' ;; esac", log.display(), done.display()));
+        let find = |_: &Path| {
+            let gone = Missing { name: "VS Code", cli: cli.clone(), jetbrains: None, plugins: None, folder: None, config: None };
+            if done.exists() { vec![] } else { vec![gone] }
+        };
+        thread::scope(|s| {
+            s.spawn(|| add_missing_in(&data, &t.0, find));
+            s.spawn(|| add_missing_in(&data, &t.0, find));
+        });
+        assert_eq!(fs::read_to_string(&log).unwrap(), format!("--install-extension {EXTENSION}\n"));
+        assert_eq!(load(&data).len(), 1);
+    }
+
+    #[test]
+    fn the_backfill_adds_nothing_after_wakatime_off() {
+        let t = Temp::new("off");
+        let (data, config) = (t.0.join("data"), t.0.join(".wakatime.cfg"));
+        let mut looked = false;
+        assert!(backfill_in(&data, &t.0, |_| {
+            looked = true;
+            vec![]
+        }));
+        kairos_core::wakatime::take(&data, &config).unwrap();
+        kairos_core::wakatime::release(&data).unwrap();
+        assert!(backfill_in(&data, &t.0, |_| {
+            looked = true;
+            vec![]
+        }));
+        assert!(!looked && !data.join(BACKFILL).exists());
+        kairos_core::wakatime::take(&data, &config).unwrap();
+        assert!(backfill_in(&data, &t.0, |_| {
+            looked = true;
+            vec![]
+        }));
+        assert!(looked, "with it on, editors are looked for");
     }
 
     #[test]
