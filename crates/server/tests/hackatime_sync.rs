@@ -430,7 +430,9 @@ async fn the_project_page_says_how_much_is_on_hackatime_and_what_comes_next() {
 
     // Half an hour of work that ended half an hour ago hasn't settled yet. It comes after earlier beats, so all of it counts.
     let ago = kairos_server::util::now() - D;
-    span(&app, &me, "editing", "sam/game", ago - 3600.0, ago - 1800.0).await;
+    // Never over midnight, where a minute goes to the gap between the days.
+    let from = if (ago - 3600.0).rem_euclid(86_400.0) > 84_600.0 { ago - 5400.0 } else { ago - 3600.0 };
+    span(&app, &me, "editing", "sam/game", from, from + 1800.0).await;
     let page = b.get(&page_path).await.body;
     let hint = page.split("id=\"hackatime\"").nth(1).unwrap_or(&page);
     assert!(hint.contains("30m more goes there around "), "{hint}");
