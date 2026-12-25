@@ -182,6 +182,7 @@ pub fn titled<'a>(title: &str, projects: &'a [Listed]) -> Titled<'a> {
     }
 }
 
+// Without the thread SQLite reads every item there is, gigabytes for someone who uses T3 Code a lot.
 const ITEMS: &str = "
     SELECT (julianday(json_extract(i.payload_json, '$.startedAt')) - 2440587.5) * 86400.0,
            json_extract(m.payload_json, '$.createdBy'),
@@ -193,7 +194,8 @@ const ITEMS: &str = "
            json_extract(p.payload_json, '$.nativeThreadRef.nativeId'),
            COALESCE(json_type(m.payload_json, '$.idleCompaction'), json_type(i.payload_json, '$.idleCompaction')) IS NOT NULL
     FROM orchestration_v2_projection_provider_threads p
-    LEFT JOIN orchestration_v2_projection_turn_items i ON i.provider_thread_id = p.provider_thread_id AND i.type = 'user_message'
+    LEFT JOIN orchestration_v2_projection_turn_items i
+        ON i.thread_id = p.thread_id AND i.provider_thread_id = p.provider_thread_id AND i.type = 'user_message'
     LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(i.payload_json, '$.messageId')
     WHERE ?1 IS NULL OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?1";
 
@@ -478,8 +480,9 @@ pub(crate) mod tests {
     use super::*;
 
     const SCHEMA: &str = "
-        CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
-        CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, provider_thread_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL);
+        CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT NOT NULL);
+        CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL);
+        CREATE INDEX items_thread_type ON orchestration_v2_projection_turn_items(thread_id, type);
         CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);";
 
     pub(crate) struct Store {
@@ -520,7 +523,7 @@ pub(crate) mod tests {
                 "nativeThreadRef": { "driver": driver, "nativeId": session, "strength": "strong" },
             })
             .to_string();
-            self.conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1, ?2)", [id, &payload]).unwrap();
+            self.conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1, 'app-' || ?1, ?2)", [id, &payload]).unwrap();
         }
 
         // `at` is seconds past 2026-11-07T05:00:00Z; `extra` goes into the message as more fields.
@@ -529,7 +532,7 @@ pub(crate) mod tests {
             let (item, message) = (format!("i{}", self.n), format!("m{}", self.n));
             let started = format!("2026-11-07T05:{:02}:{:02}.500Z", at / 60, at % 60);
             let payload = format!(r#"{{"id":"{item}","type":"user_message","messageId":"{message}","startedAt":"{started}","text":"hi"}}"#);
-            self.conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, ?2, 'user_message', ?3)", [&item, thread, &payload]).unwrap();
+            self.conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'app-' || ?2, ?2, 'user_message', ?3)", [&item, thread, &payload]).unwrap();
             let fields = if by.is_empty() { String::new() } else { format!(r#","createdBy":"{by}","creationSource":"{source}""#) };
             let payload = format!(r#"{{"id":"{message}","role":"user","text":"hi"{fields}{extra}}}"#);
             self.conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?1, ?2)", [&message, &payload]).unwrap();
@@ -543,6 +546,16 @@ pub(crate) mod tests {
     // 2026-11-07T05:00:00Z, well in the past so nothing waits for a fresh session.
     fn secs(at: u32) -> f64 {
         1_794_027_600.0 + f64::from(at)
+    }
+
+    #[test]
+    fn one_sessions_messages_are_found_without_reading_every_item() {
+        let mut s = store("plan");
+        s.thread("p1", "s1");
+        s.message("p1", 10, "user", "web", "");
+        let mut stmt = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {ITEMS}")).unwrap();
+        let plan: Vec<String> = stmt.query_map(["s1"], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+        assert!(plan.iter().any(|l| l.contains("SEARCH i USING INDEX items_thread_type")), "{plan:?}");
     }
 
     #[test]
