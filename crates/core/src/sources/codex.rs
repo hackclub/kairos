@@ -737,6 +737,8 @@ impl Source for Codex {
                 t.check_lock(&home.join("thread-writer-locks"), now(), &mut out);
             }
         }
+        let skipped = self.tail.take_skipped();
+        self.seed(skipped, now());
         // Never past now: a clock that once ran ahead would raise the floor over every thread started after it's set right.
         let newest = self.read.values().copied().fold(f64::MIN, f64::max).min(now());
         self.floor = self.floor.max(newest - READ_KEPT);
@@ -1664,6 +1666,23 @@ mod tests {
         body.push_str(&block(70, "after unarchive"));
         std::fs::write(&f, &body).unwrap();
         assert_eq!(names(&third.poll()), ["prompt", "agent_start", "reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rollout_restored_with_its_old_time_stays_history() {
+        let dir = rollouts("restored");
+        let f = dir.join(ROLLOUT);
+        let mut src = Codex::without_t3(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        std::fs::write(&f, first_turn()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86400);
+        File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+        assert!(src.poll().is_empty());
+        std::fs::rename(&f, dir.join(ARCHIVED)).unwrap();
+        assert!(src.poll().is_empty());
+        std::fs::write(&f, format!("{}{}", first_turn(), second_turn("05").replace("2026-11-19", "2099-11-19"))).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"], "only what was written after it was put back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
