@@ -64,12 +64,13 @@ pub fn is_paused(s: &Status, now: f64) -> bool {
 
 fn model_in<Tz: TimeZone>(s: &Status, now: f64, tz: &Tz) -> Vec<Item> {
     let paused = is_paused(s, now);
-    let mut items = vec![
-        Item::Label(format!("Today: {}", duration(s.today_secs))),
-        Item::Label(status_line(s, now, tz)),
-        Item::Separator,
-        Item::Entry(Action::OpenDashboard, "Open dashboard".into()),
-    ];
+    let mut items = vec![Item::Label(format!("Today: {}", duration(s.today_secs))), Item::Label(status_line(s, now, tz)), Item::Separator];
+    let projects = top_projects(&s.today_projects);
+    if !projects.is_empty() {
+        items.extend(projects.into_iter().map(Item::Label));
+        items.push(Item::Separator);
+    }
+    items.push(Item::Entry(Action::OpenDashboard, "Open dashboard".into()));
     if s.frames {
         items.push(Item::Entry(Action::OpenFrames, "Your frames".into()));
     }
@@ -86,6 +87,23 @@ fn model_in<Tz: TimeZone>(s: &Status, now: f64, tz: &Tz) -> Vec<Item> {
     items.push(Item::Separator);
     items.push(Item::Entry(Action::Quit, "Quit Kairos".into()));
     items
+}
+
+const PROJECTS_SHOWN: usize = 3;
+const NAME_MAX: usize = 32;
+
+fn top_projects(today: &[(String, f64)]) -> Vec<String> {
+    let short = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+    let shown: Vec<&(String, f64)> = today.iter().filter(|(_, secs)| *secs >= 60.0).take(PROJECTS_SHOWN).collect();
+    let line = |(id, secs): &(String, f64)| {
+        let twice = shown.iter().filter(|(other, _)| short(other) == short(id)).count() > 1;
+        let mut name = if twice { id.clone() } else { short(id) };
+        if name.chars().count() > NAME_MAX {
+            name = name.chars().take(NAME_MAX - 1).chain(['…']).collect();
+        }
+        format!("{name}: {}", duration(*secs))
+    };
+    shown.iter().map(|p| line(p)).collect()
 }
 
 fn status_line<Tz: TimeZone>(s: &Status, now: f64, tz: &Tz) -> String {
@@ -189,6 +207,16 @@ mod tests {
         );
         assert!(matches!(items[0], Item::Label(_)));
         assert!(matches!(items[1], Item::Label(_)));
+    }
+
+    #[test]
+    fn projects_with_time_today_are_listed_most_first() {
+        let today = [("hackclub/kairos", 4320.0), ("notes", 1800.0), ("ada/kairos", 600.0), ("tiny", 200.0)];
+        let mut s = signed_in();
+        s.today_projects = today.map(|(p, secs)| (p.to_string(), secs)).to_vec();
+        assert_eq!(labels(&model(&s))[..6], ["Today: 2 h 14 m", "Tracking", "hackclub/kairos: 1 h 12 m", "notes: 30 m", "ada/kairos: 10 m", "Open dashboard"]);
+        s.today_projects = vec![("hackclub/kairos".into(), 4320.0), ("x".repeat(50), 90.0), ("tiny".into(), 59.0)];
+        assert_eq!(labels(&model(&s))[2..5], ["kairos: 1 h 12 m".to_string(), format!("{}…: 2 m", "x".repeat(31)), "Open dashboard".into()]);
     }
 
     #[test]
