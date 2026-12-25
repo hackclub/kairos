@@ -673,7 +673,9 @@ fn reply(unit: &[Msg], from: i64, after: Option<i64>, sid: &str, cwd: &Option<Pa
 }
 
 fn finished(unit: &[Msg]) -> bool {
-    unit.iter().rev().find(|m| !m.wake).is_some_and(|m| m.errored || (m.completed.is_some() && m.finish.as_deref() != Some("tool-calls")))
+    // OpenCode asks the model again after a step it finishes as "tool-calls" or "unknown".
+    let answered = |m: &Msg| m.completed.is_some() && !matches!(m.finish.as_deref(), Some("tool-calls" | "unknown"));
+    unit.iter().rev().find(|m| !m.wake).is_some_and(|m| m.errored || answered(m))
 }
 
 // A background subagent's result reaches the agent as a message of its own. Once the turn has answered, what the agent
@@ -1286,6 +1288,26 @@ mod tests {
         assert!(again.poll().is_empty());
         db.user("s1", "m6", 3_000_000, "now add a test for the parser");
         assert_eq!(names(&again.poll()), ["prompt"]);
+    }
+
+    #[test]
+    fn a_step_finished_as_unknown_is_not_the_end_of_the_turn() {
+        for (name, v2) in [("unknown", false), ("unknown-v2", true)] {
+            let db = Db::new(name, v2);
+            history(&db);
+            let mut src = OpenCode::new(db.path.clone());
+            assert!(src.poll().is_empty());
+            db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+            db.assistant("s1", "m4", 2_000_100, None);
+            db.tool("s1", "m4", 1, 2_005_000, "bash", None);
+            db.finish("m4", 2_000_100, 2_010_000, "unknown");
+            assert_eq!(names(&src.poll()), ["prompt", "agent_start"], "{name}: OpenCode asks the model again");
+            db.assistant("s1", "m5", 2_010_100, None);
+            db.finish("m5", 2_010_100, 2_060_000, "stop");
+            let out = src.poll();
+            assert_eq!(names(&out), ["reply_done"]);
+            assert_eq!(out[0].ts, 2060.0);
+        }
     }
 
     const WAKE: &str = r#"<background-result kind="subagent" id="t1">The helper is in sub.py.</background-result>"#;
