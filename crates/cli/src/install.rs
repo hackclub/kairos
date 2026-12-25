@@ -1257,6 +1257,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     // before remove_later, whose retries would run out while someone reads.
     let on_hackatime = kairos_core::wakatime::config_path().is_some_and(|p| kairos_core::wakatime::on_hackatime(&paths::data_dir(), &p));
     crate::editors::remove_added(released && (on_hackatime || had_second));
+    crate::wsl::remove_all();
     if busy.is_empty() {
         let _ = fs::remove_dir(&dir);
     } else {

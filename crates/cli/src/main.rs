@@ -13,6 +13,7 @@ mod remote;
 mod report;
 mod update;
 mod wakatime;
+mod wsl;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -196,6 +197,7 @@ fn run() -> Result<ExitCode> {
             doctor::doctor()?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some("wsl-relay") => return wsl::relay(&raw[1..]),
         Some("wakatime") => {
             wakatime::command(&raw[1..])?;
             return Ok(ExitCode::SUCCESS);

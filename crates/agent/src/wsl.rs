@@ -602,7 +602,7 @@ fn inspect(target: &Target) -> Option<Shown> {
 }
 
 /// The Linux homes in a running distro that Windows can read.
-fn homes(distro: &str) -> Vec<String> {
+pub fn homes(distro: &str) -> Vec<String> {
     let root = distro_root(distro);
     let mut homes: Vec<String> = fs::read_dir(root.join("home"))
         .into_iter()
