@@ -19,7 +19,7 @@ pub fn command(args: &[String]) -> Result<()> {
             take()?;
             println!("{}", describe()?);
         }
-        Some("off") => println!("{}", release()?.unwrap_or_else(|| "Kairos had not changed your WakaTime settings.".into())),
+        Some("off") => println!("{}", say_released(wakatime::turn_off(&paths::data_dir())?).unwrap_or_else(|| "Kairos had not changed your WakaTime settings.".into())),
         Some(_) => bail!("{USAGE}"),
     }
     Ok(())
@@ -32,11 +32,15 @@ pub fn take() -> Result<PathBuf> {
 }
 
 pub fn release() -> Result<Option<String>> {
-    Ok(match wakatime::release(&paths::data_dir())? {
+    Ok(say_released(wakatime::release(&paths::data_dir())?))
+}
+
+fn say_released(released: Released) -> Option<String> {
+    match released {
         Released::Restored(p) => Some(format!("WakaTime editor plugins use your earlier settings again ({}).", p.display())),
         Released::Untouched(p) => Some(format!("Left {} as it is: it no longer points at Kairos.", p.display())),
         Released::NotTaken => None,
-    })
+    }
 }
 
 pub fn describe() -> Result<String> {

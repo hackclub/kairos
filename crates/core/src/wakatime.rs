@@ -13,6 +13,7 @@ const STATE: &str = "wakatime.json";
 const LOCK: &str = "wakatime.lock";
 const BACKUP: &str = "wakatime.cfg.before-kairos";
 const ASIDE: &str = "wakatime-also.json";
+const OFF: &str = "wakatime-off.json";
 const SECTION: &str = "settings";
 
 pub fn api_url() -> String {
@@ -335,14 +336,35 @@ struct Aside {
 }
 
 fn aside(data: &Path) -> Option<Aside> {
-    serde_json::from_str(&fs::read_to_string(data.join(ASIDE)).ok()?).ok()
+    read_aside(data, ASIDE)
+}
+
+fn read_aside(data: &Path, name: &str) -> Option<Aside> {
+    serde_json::from_str(&fs::read_to_string(data.join(name)).ok()?).ok()
 }
 
 fn drop_aside(data: &Path) -> Result<()> {
-    match fs::remove_file(data.join(ASIDE)) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", data.join(ASIDE).display())),
+    remove(data, ASIDE)
+}
+
+fn remove(data: &Path, name: &str) -> Result<()> {
+    match fs::remove_file(data.join(name)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", data.join(name).display())),
         _ => Ok(()),
     }
+}
+
+/// The Hackatime account that loses its place when the second tracker gets the config back.
+fn hackatime_account(data: &Path) -> Option<Aside> {
+    let (config, url, key) = match state(data) {
+        Some(s) => (s.also.and(Some(s.config))?, s.api_url, s.api_key),
+        None => {
+            let config = aside(data)?.config;
+            let text = read(&config).ok()??;
+            (config, get(&text, "api_url"), get(&text, "api_key"))
+        }
+    };
+    sends_to_hackatime(url.as_deref(), key.as_deref()).then_some(Aside { config, also: Tracker { url, key: key? } })
 }
 
 pub fn has_second(data: &Path) -> bool {
@@ -460,7 +482,8 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
         release_locked(data, true).with_context(|| format!("putting back {}", other.config.display()))?;
     }
     let (url, key) = (get(current, "api_url"), get(current, "api_key"));
-    let s = match saved {
+    let off = read_aside(data, OFF).filter(|o| saved.is_none() && o.config == path && !url.as_deref().is_some_and(is_hackatime));
+    let mut s = match saved {
         Some(s) if url.as_deref() == Some(api_url().as_str()) => s,
         // Changed since Kairos last looked: what [`repoint`] would have made of it.
         Some(mut s) if url.is_some() || key.is_some() => {
@@ -483,8 +506,12 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
             repointed: None,
         },
     };
+    if let Some(o) = off {
+        point(data, &mut s, o.also.url, Some(o.also.key));
+    }
     keep_original(data, current)?;
     save_state(data, &s)?;
+    remove(data, OFF)?;
     if aside(data).is_some_and(|a| a.config == path) {
         drop_aside(data)?;
     }
@@ -530,11 +557,25 @@ pub enum Released {
 }
 
 pub fn release(data: &Path) -> Result<Released> {
+    let released = give_back(data, false)?;
+    remove(data, OFF)?;
+    Ok(released)
+}
+
+/// [`release`] that remembers the Hackatime account a second tracker takes the place of, so [`take`] brings both back.
+pub fn turn_off(data: &Path) -> Result<Released> {
+    give_back(data, true)
+}
+
+fn give_back(data: &Path, remember: bool) -> Result<Released> {
     if state(data).is_none() && !parked(data) && aside(data).is_none() {
         return Ok(Released::NotTaken);
     }
     let _lock = lock(data)?;
     unmark_parked(data)?;
+    if let Some(account) = hackatime_account(data).filter(|_| remember) {
+        save_json(data, OFF, &account)?;
+    }
     if state(data).is_some() {
         release_locked(data, true)
     } else {
@@ -1242,6 +1283,37 @@ mod tests {
         assert_eq!(release(&data).unwrap(), Released::Restored(cfg.clone()), "uninstalling stops kairosd first");
         assert_eq!(settings(&cfg), pair_of(Some(SPLITTER), THEIR_KEY));
         assert!(!has_second(&data) && !parked(&data));
+    }
+
+    #[test]
+    fn turning_off_and_on_again_brings_both_back() {
+        for quit in [false, true] {
+            let (_home, data, cfg) = home(&format!("off-on-{quit}"));
+            fs::write(&cfg, config(Some(SPLITTER), THEIR_KEY)).unwrap();
+            take(&data, &cfg).unwrap();
+            connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+            if quit {
+                drop(park_to_quit(&data).unwrap());
+            }
+            assert_eq!(turn_off(&data).unwrap(), Released::Restored(cfg.clone()));
+            assert_eq!(settings(&cfg), pair_of(Some(SPLITTER), THEIR_KEY), "quit {quit}");
+            assert_eq!(turn_off(&data).unwrap(), Released::NotTaken, "off twice");
+            take(&data, &cfg).unwrap();
+            assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(SPLITTER, THEIR_KEY)), "quit {quit}");
+            assert!(!data.join(OFF).exists());
+
+            turn_off(&data).unwrap();
+            fs::write(&cfg, config(Some(HACKATIME_API_URL), NEWER_KEY)).unwrap();
+            take(&data, &cfg).unwrap();
+            assert_eq!(both(&data), (to(HACKATIME_API_URL, NEWER_KEY), None), "signed in to Hackatime by hand since");
+
+            connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+            fs::write(&cfg, config(Some(SPLITTER), THEIR_KEY)).unwrap();
+            repoint(&data, 1.0).unwrap().unwrap();
+            turn_off(&data).unwrap();
+            release(&data).unwrap();
+            assert!(!data.join(OFF).exists(), "uninstalling keeps no key");
+        }
     }
 
     #[test]
