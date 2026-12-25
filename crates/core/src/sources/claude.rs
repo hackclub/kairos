@@ -548,6 +548,11 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
     if sidechain {
         return;
     }
+    // Read while running, the turn is closed by now. Catching up reads the error and the carry-on in one poll.
+    if let Some(at) = turn.error_at.filter(|at| ts - at >= ERROR_WAIT) {
+        turn.close(at, out);
+        turn.errored = true;
+    }
     turn.cwd = cwd;
     answered(turn, e, ts, out);
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1912,6 +1917,14 @@ mod tests {
         append(&f, &[TOOL.replace("10:00:05", "10:02:00"), DONE.replace("10:01:00", "10:03:00")]);
         assert_eq!(at(&src.poll_at(base("10:03:05"))), [("agent_start", base("10:02:00")), ("reply_done", base("10:03:00"))]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catching_up_ends_a_turn_at_the_error_like_reading_it_live() {
+        let later = TOOL.replace("10:00:05", "10:02:00");
+        let out = run(&[P, TOOL, RES, ERR, &later, DONE.replace("10:01:00", "10:03:00").as_str()]);
+        let start = [("prompt", base("10:00:00")), ("agent_start", base("10:00:05")), ("reply_done", base("10:00:10"))];
+        assert_eq!(at(&out), [&start[..], &[("agent_start", base("10:02:00")), ("reply_done", base("10:03:00"))]].concat());
     }
 
     #[test]
