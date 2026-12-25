@@ -599,7 +599,8 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
         Err(resp) => return resp,
     };
     let excluded = ctx.excluded.current();
-    if via == Via::Relay {
+    let paused = ctx.status.read().is_ok_and(|s| s.paused_until.is_some());
+    if via == Via::Relay && !paused {
         for folder in wakatime::editor_folders(&beats).iter().filter(|f| !excluded.covers(f)) {
             note_editor_folder(folder);
         }
@@ -1285,6 +1286,23 @@ mod tests {
         assert!(matches!(e.kind, Kind::Heartbeat { at, .. } if at == 1_700_000_001.0));
         assert!(rx.try_recv().is_err());
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn an_editors_folder_is_not_learned_while_paused() {
+        let (ctx, _rx) = ctx();
+        let folder = dirs::home_dir().unwrap().join("kairos-paused-folder");
+        let count = folder.to_string_lossy().matches(std::path::MAIN_SEPARATOR).count() + 1;
+        let file = folder.join("main.py");
+        let beat = json!({ "entity": file, "type": "file", "project": "kairos-paused-folder", "project_root_count": count, "time": 1_700_000_000.0 });
+        let basic = format!("Basic {}", BASE64.encode(KEY));
+        let send = || handle(&ctx, &plugin("POST", "/wakatime/v1/users/current/heartbeats", Some(&basic)), beat.to_string().as_bytes()).status;
+        status::set(&ctx.status, |s| s.paused_until = Some(f64::MAX));
+        assert_eq!(send(), 202);
+        assert_eq!(project_of(&file), None);
+        status::set(&ctx.status, |s| s.paused_until = None);
+        assert_eq!(send(), 202);
+        assert_eq!(project_of(&file).map(|p| p.id).as_deref(), Some("kairos-paused-folder"));
     }
 
     #[test]
