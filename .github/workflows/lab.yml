@@ -14,20 +14,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { case: stop, label: before }
-          - { case: stop, label: before, try: 2 }
-          - { case: stop, label: after }
-          - { case: quiet, label: before }
-          - { case: quiet, label: before, try: 2 }
-          - { case: quiet, label: after }
+          - { case: commit, label: after }
+          - { case: vscode, label: after }
+          - { case: hung, label: after }
+          - { case: elevated, label: after }
+          - { case: piped, label: after }
+          - { case: awake, label: after, try: 1 }
+          - { case: awake, label: after, try: 2 }
+          - { case: awake, label: after, try: 3 }
+          - { case: close, label: after }
+          - { case: stop, label: after, try: 1 }
+          - { case: stop, label: after, try: 2 }
+          - { case: quiet, label: after, try: 1 }
           - { case: quiet, label: after, try: 2 }
+          - { case: flags, label: after, try: 1 }
+          - { case: flags, label: after, try: 2 }
     steps:
       - uses: actions/checkout@v4
       - env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         # before is 0.1.65, after is wsl-67
-        run: gh run download ${{ matrix.label == 'before' && '51697495225' || '51726806912' }} -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+        run: gh run download ${{ matrix.label == 'before' && '51697495225' || '51728950674' }} -R hackclub/kairos -n kairos-windows-x86_64 -D dist
       # The runner trusts every folder, which nobody's own computer does.
       - shell: pwsh
         run: git config --system --unset-all safe.directory; git config --system --get-all safe.directory; exit 0
@@ -35,7 +43,6 @@ jobs:
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
-          additional-packages: git
       - shell: pwsh
         run: |
           switch ('${{ matrix.case }}') {
