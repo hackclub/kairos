@@ -287,6 +287,8 @@ mod tests {
 
     #[test]
     fn a_name_in_an_excluded_folder_is_excluded() {
+        // The searches hold for one exclude list at a time, so two tests looking at once would throw out each other's.
+        let _g = crate::frames::tests::SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("kairos-place-out-{}", std::process::id()));
         let (art, private) = (home.join("art"), home.join("private (old)"));
         fs::create_dir_all(&art).unwrap();

@@ -884,7 +884,7 @@ mod tests {
     }
 
     // The settings, the window in front and the last input are process-wide.
-    static SHARED: Mutex<()> = Mutex::new(());
+    pub(super) static SHARED: Mutex<()> = Mutex::new(());
 
     fn picture(v: u8) -> Image {
         Image { w: 4, h: 4, rgb: vec![v; 48] }
