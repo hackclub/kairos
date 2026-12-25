@@ -2,8 +2,9 @@ cd "$HOME" || exit 1
 for data in .vscode-server .vscode-server-insiders; do
   setup="$data/server-env-setup"
   if [ "$1" != plugin ] && [ -f "$setup" ]; then
-    sed -i '/^# kairos: editor time in WSL$/d; /\.kairos-wsl\/env\.sh/d' "$setup"
-    [ -s "$setup" ] || rm -f "$setup"
+    # Written in place, as theirs may be a link into their dotfiles.
+    sed '/^# kairos: editor time in WSL$/d; /\.kairos-wsl\/env\.sh/d' "$setup" > .kairos-wsl/setup.new && cat .kairos-wsl/setup.new > "$setup"
+    [ -s "$setup" ] || [ -L "$setup" ] || rm -f "$setup"
   fi
   # With a key of their own in this distro the plugin goes on working, so it stays.
   if [ -f ".kairos-wsl/added$data" ] && ! grep -qsE '^[[:space:]]*(api_key|apikey|api_key_vault_cmd)[[:space:]]*[=:]' .wakatime.cfg; then

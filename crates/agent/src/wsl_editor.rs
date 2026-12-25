@@ -14,6 +14,14 @@ use crate::diag::diag;
 const EVERY: Duration = Duration::from_secs(60);
 const TRIES: u32 = 5;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Vscode {
+    None,
+    /// Its folder has no `server-env-setup`: never set up, or VS Code's folder was deleted since.
+    Bare,
+    HasSetup,
+}
+
 /// Per distro and home: how often it was tried, and None once it's in.
 #[derive(Default)]
 struct Setup(HashMap<(String, String), Option<u32>>);
@@ -23,13 +31,17 @@ impl Setup {
         &mut self,
         held: &[String],
         mut homes: impl FnMut(&str) -> Vec<String>,
-        uses_vscode: impl Fn(&str, &str) -> bool,
+        vscode: impl Fn(&str, &str) -> Vscode,
         mut install: impl FnMut(&str, &str) -> Option<i32>,
     ) {
         for distro in held {
             for home in homes(distro) {
                 let tries = self.0.get(&(distro.clone(), home.clone())).copied();
-                if tries.is_some_and(|t| t.is_none_or(|n| n >= TRIES)) || !uses_vscode(distro, &home) {
+                if tries.flatten().is_some_and(|n| n >= TRIES) {
+                    continue;
+                }
+                let there = vscode(distro, &home);
+                if there == Vscode::None || (tries == Some(None) && there == Vscode::HasSetup) {
                     continue;
                 }
                 let left = match install(distro, &home) {
@@ -51,9 +63,14 @@ impl Setup {
     }
 }
 
-fn uses_vscode(distro: &str, home: &str) -> bool {
-    let Some(home) = windows_path(&distro_root(distro), home) else { return false };
-    [".vscode-server", ".vscode-server-insiders"].iter().any(|d| home.join(d).is_dir())
+fn vscode(distro: &str, home: &str) -> Vscode {
+    let Some(home) = windows_path(&distro_root(distro), home) else { return Vscode::None };
+    let folders: Vec<PathBuf> = [".vscode-server", ".vscode-server-insiders"].iter().map(|d| home.join(d)).filter(|d| d.is_dir()).collect();
+    match folders.iter().all(|d| d.join("server-env-setup").exists()) {
+        _ if folders.is_empty() => Vscode::None,
+        true => Vscode::HasSetup,
+        false => Vscode::Bare,
+    }
 }
 
 /// Made once, as wakatime-cli takes only a UUID for a key and the forwarder knows its callers by it.
@@ -79,7 +96,7 @@ pub fn spawn(data: PathBuf) {
         loop {
             // Off or given back: nothing to send to.
             if wakatime::state(&data).is_some() && !wakatime::parked(&data) {
-                setup.look(&crate::wsl::held_distros(), crate::wsl::homes, uses_vscode, |distro, home| {
+                setup.look(&crate::wsl::held_distros(), crate::wsl::homes, vscode, |distro, home| {
                     wsl_editor::run(distro, home, &script, &[&kairos, &token(&data)?]).ok()
                 });
             }
@@ -97,7 +114,8 @@ mod tests {
         let mut setup = Setup::default();
         let mut ran = Vec::new();
         let homes = |_: &str| vec!["/home/ada".to_string(), "/home/bo".to_string()];
-        let vscode = |_: &str, home: &str| home == "/home/ada";
+        let there = std::cell::Cell::new(Vscode::HasSetup);
+        let vscode = |_: &str, home: &str| if home == "/home/ada" { there.get() } else { Vscode::None };
         let held = ["Ubuntu".to_string()];
         setup.look(&[], homes, vscode, |_, _| panic!("nothing holds a distro"));
         for _ in 0..3 {
@@ -107,6 +125,12 @@ mod tests {
             });
         }
         assert_eq!(ran, ["Ubuntu /home/ada"]);
+        there.set(Vscode::Bare);
+        setup.look(&held, homes, vscode, |d, h| {
+            ran.push(format!("{d} {h}"));
+            Some(0)
+        });
+        assert_eq!(ran.len(), 2, "VS Code's folder was deleted and made again");
     }
 
     #[test]
@@ -116,7 +140,7 @@ mod tests {
         let homes = |_: &str| vec!["/root".to_string()];
         let mut tries = 0;
         for _ in 0..20 {
-            setup.look(&held, homes, |_, _| true, |_, _| {
+            setup.look(&held, homes, |_, _| Vscode::Bare, |_, _| {
                 tries += 1;
                 Some(1)
             });
@@ -126,7 +150,7 @@ mod tests {
         let mut answers = [None, Some(1), Some(0)].into_iter();
         let mut setup = Setup::default();
         for _ in 0..5 {
-            setup.look(&held, homes, |_, _| true, |_, _| answers.next().expect("done after it worked"));
+            setup.look(&held, homes, |_, _| Vscode::HasSetup, |_, _| answers.next().expect("done after it worked"));
         }
     }
 }

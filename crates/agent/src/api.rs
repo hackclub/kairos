@@ -606,6 +606,7 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let started = Instant::now();
     let share = req.wsl.filter(|_| via == Via::Relay).and_then(wsl_editor::share);
     let _one = match share.as_ref().map(|_| ctx.reading_share.try_lock()) {
         Some(Err(std::sync::TryLockError::WouldBlock)) => return Resp::error(503, "still reading this distro's files"),
@@ -625,6 +626,10 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
     }
     let session = |s: &str| ctx.sessions.cwd(s);
     let (events, responses) = wakatime::heartbeats(&beats, req.user_agent, via, project_of, session, &excluded);
+    // `kairos wsl-relay` stopped waiting, so the distro sends these again.
+    if req.wsl.is_some() && started.elapsed() >= wsl_editor::PATIENCE {
+        return Resp::error(503, "this distro's files took too long");
+    }
     for e in events {
         if ctx.msgs.send(Msg::Event(e)).is_err() {
             return Resp::error(503, "recorder is not running");

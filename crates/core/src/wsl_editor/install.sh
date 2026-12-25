@@ -21,6 +21,8 @@ for data in .vscode-server .vscode-server-insiders; do
   [ -d "$data" ] || continue
   setup="$data/server-env-setup"
   grep -qF .kairos-wsl/env.sh "$setup" 2>/dev/null && continue
+  # VS Code's folder is new, so the plugin Kairos added went with the old one.
+  [ -e "$setup" ] || rm -f ".kairos-wsl/added$data"
   [ -s "$setup" ] && [ -n "$(tail -c 1 "$setup")" ] && echo >> "$setup"
   printf '%s\n' '# kairos: editor time in WSL' '[ -f "$HOME/.kairos-wsl/env.sh" ] && . "$HOME/.kairos-wsl/env.sh"' >> "$setup" || exit 1
 done

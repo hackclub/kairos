@@ -18,6 +18,10 @@ pub const PORT: u16 = 24818;
 /// On a heartbeat request `kairos wsl-relay` brought: the distro whose paths it names.
 pub const HEADER: &str = "X-Kairos-Wsl";
 
+/// How long kairosd may take over a distro's heartbeats. `kairos wsl-relay` waits a little longer, so what it gave up on
+/// is never passed on as well.
+pub const PATIENCE: Duration = Duration::from_secs(12);
+
 /// In Kairos's data folder, there once a distro has been set up: a random UUID the forwarder knows its callers by.
 pub const TOKEN_FILE: &str = "wsl-editor.key";
 
@@ -277,6 +281,13 @@ true"#;
         d.start();
         assert!(!d.path(EXT).exists(), "taken out by the person");
 
+        // Deleting VS Code's folder is the usual fix for a broken WSL connection.
+        std::fs::remove_dir_all(d.path("home/.vscode-server")).unwrap();
+        d.server();
+        assert_eq!(d.install(), 0);
+        d.start();
+        assert!(d.path(EXT).exists());
+
         let theirs = Distro::new("has-plugin");
         theirs.server();
         std::fs::create_dir_all(theirs.path("home/.vscode-server/extensions/wakatime.vscode-wakatime-30.0.0")).unwrap();
@@ -327,11 +338,19 @@ true"#;
         }
         let d = Distro::new("forward");
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        std::fs::write(d.path("forward.js"), include_str!("wsl_editor/forward.js").replace("@PORT@", &port.to_string())).unwrap();
-        d.program("kairos", "echo \"$@\" >> \"$HOME/asked\"\n[ \"$(cat)\" = gone ] && exit 1\nprintf '202\\n{\"ok\":1}'");
+        let run = d.path("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let script = include_str!("wsl_editor/forward.js").replace("@PORT@", &port.to_string()).replace("/run/WSL", run.to_str().unwrap());
+        std::fs::write(d.path("forward.js"), script).unwrap();
+        // The session it was started from has ended, and another one is open.
+        let open = run.join(format!("{}_interop", std::process::id()));
+        for socket in [&open, &run.join("4194999_interop")] {
+            std::fs::write(socket, "").unwrap();
+        }
+        d.program("kairos", "echo \"$WSL_INTEROP\" > \"$HOME/interop\"\necho \"$@\" >> \"$HOME/asked\"\n[ \"$(cat)\" = gone ] && exit 1\nprintf '202\\n{\"ok\":1}'");
         let node = || {
             let mut c = Command::new("node");
-            c.arg(d.path("forward.js")).arg(d.path("kairos")).arg("tok").env("HOME", d.path("home"));
+            c.arg(d.path("forward.js")).arg(d.path("kairos")).arg("tok").env("HOME", d.path("home")).env("WSL_INTEROP", run.join("4194998_interop"));
             c.spawn().unwrap()
         };
         let mut first = node();
@@ -349,6 +368,7 @@ true"#;
         let (status, answer) = ask(beats, "", "[]");
         assert!(status == "202" && answer.contains(r#"{"ok":1}"#), "{answer}");
         assert_eq!(d.read("home/asked").unwrap().trim_end(), "wsl-relay POST /wakatime/v1/users/current/heartbeats.bulk Ubuntu-24.04 cli/1 box");
+        assert_eq!(d.read("home/interop").unwrap().trim_end(), open.to_str().unwrap());
         assert_eq!(ask(beats, "", "gone").0, "503");
         assert_eq!(ask(&beats.replace("tok", "other"), "", "[]").0, "404");
         assert_eq!(ask(beats, "origin: http://evil.example\r\n", "[]").0, "404");
@@ -403,6 +423,24 @@ true"#;
         assert_eq!(d.env(), [""; 0]);
         assert!(!d.path("home/.kairos-wsl").exists() && !d.path(EXT).exists());
         assert_eq!(d.read("home/.vscode-server/server-env-setup").unwrap(), "export THEIRS=1\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lost_config_and_a_linked_setup_file_do_no_harm() {
+        let d = Distro::new("harm");
+        d.server();
+        std::fs::write(d.path("home/dotfile"), "export THEIRS=1\n").unwrap();
+        let setup = d.path("home/.vscode-server/server-env-setup");
+        std::os::unix::fs::symlink(d.path("home/dotfile"), &setup).unwrap();
+        assert_eq!(d.install(), 0);
+        assert!(d.read("home/dotfile").unwrap().contains("kairos-wsl/env.sh"));
+        std::fs::remove_file(d.path("home/.kairos-wsl/config")).unwrap();
+        let server = r#". "$HOME/.vscode-server/server-env-setup"; echo "server $THEIRS""#;
+        assert_eq!(d.sh(server, &[]), (0, "server 1\n".into()));
+        assert_eq!(d.sh(&remove_script(), &[]).0, 0);
+        assert!(setup.is_symlink());
+        assert_eq!(d.read("home/dotfile").unwrap(), "export THEIRS=1\n");
     }
 
     #[cfg(target_os = "linux")]

@@ -46,7 +46,7 @@ fn forward(data: &Path, port: u16, args: &[String], body: Vec<u8>) -> Result<Opt
         [method, path, distro, headers @ ..] if path.starts_with("/wakatime/v1/") => (method, path, distro, headers),
         _ => bail!("usage: kairos wsl-relay on"),
     };
-    let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(15)).build()?;
+    let client = reqwest::blocking::Client::builder().no_proxy().timeout(wsl_editor::PATIENCE + Duration::from_secs(5)).build()?;
     let url = format!("http://127.0.0.1:{port}{path}");
     let mut request = match method.as_str() {
         "GET" => client.get(url),

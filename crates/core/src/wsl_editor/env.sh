@@ -1,4 +1,6 @@
 # Written by Kairos. VS Code runs this before its server starts in this distro.
+# A missing file for `.` would end the shell that starts the server.
+[ -r "$HOME/.kairos-wsl/config" ] || return 0
 . "$HOME/.kairos-wsl/config"
 kairos_on=
 cfg="${WAKATIME_HOME:-$HOME}/.wakatime.cfg"
