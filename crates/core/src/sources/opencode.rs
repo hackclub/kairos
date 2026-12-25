@@ -1583,11 +1583,12 @@ mod tests {
     fn an_unchanged_database_is_not_read_again_and_a_changed_one_is() {
         let db = Db::new("unchanged", false);
         history(&db);
+        // Written long ago, so the write below can't land on the same time.
+        let file = std::fs::File::options().write(true).open(&db.path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
         let mut src = OpenCode::new(db.path.clone());
         src.poll();
         src.poll();
-        // As if the files were last written long before that read.
-        src.read = src.read.map(|(files, at)| (files, at + 60.0));
         assert!(src.poll().is_empty());
         db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
         assert!(names(&src.poll()).contains(&"prompt"));
