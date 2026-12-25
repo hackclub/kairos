@@ -103,8 +103,15 @@ fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usiz
     let mut state = State::load(dir);
     let (mut sent, mut kept) = (0, None);
     let mut stuck = false;
-    let failing = state.failing.clone();
-    let save = |s: &State| State { failing: failing.clone(), ..s.clone() }.save(dir).map_err(|e| Fail::Retry(format!("saving upload.json: {e}")));
+    let mut saved = state.clone();
+    // False when signing in wrote a new account's place meanwhile, which this one's must not replace.
+    let mut save = |s: &State| {
+        if State::load(dir) != saved {
+            return Ok(false);
+        }
+        saved = State { failing: saved.failing.clone(), ..s.clone() };
+        saved.save(dir).map(|()| true).map_err(|e| Fail::Retry(format!("saving upload.json: {e}")))
+    };
     loop {
         let flushing = Instant::now();
         upload::flush(dir);
@@ -127,7 +134,9 @@ fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usiz
                 sent += batch.lines.len();
                 state = batch.end;
                 stuck = false;
-                save(&state)?;
+                if !save(&state)? {
+                    return Ok((sent, kept));
+                }
             }
             Reply::Mismatch(server_last) => {
                 let resume = match &server_last {
@@ -138,7 +147,9 @@ fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usiz
                     Some(at) if !stuck => {
                         stuck = true;
                         state = at;
-                        save(&state)?;
+                        if !save(&state)? {
+                            return Ok((sent, kept));
+                        }
                     }
                     // The log doesn't continue from what the server has (a tail lost in a power cut after it was
                     // uploaded, files out of order): the recorder chains its next event from the server's last one,
@@ -252,6 +263,7 @@ mod tests {
         posts: usize,
         force: Option<Option<String>>,
         clocks: Vec<f64>,
+        during: Option<Box<dyn FnOnce() + Send>>,
     }
 
     fn read_request(s: &mut TcpStream) -> Option<(String, Option<f64>, Vec<u8>)> {
@@ -315,6 +327,9 @@ mod tests {
                     continue;
                 }
                 srv.posts += 1;
+                if let Some(f) = srv.during.take() {
+                    f();
+                }
                 srv.clocks.extend(clock);
                 let v: Value = serde_json::from_slice(&body).unwrap();
                 let events = v["events"].as_array().unwrap();
@@ -450,6 +465,20 @@ mod tests {
         fs::remove_dir(dir.join("upload.json.tmp")).unwrap();
         assert_eq!(settle(&dir), Some(Failing { failed: 1, since: 500.0 }));
         assert_eq!(settle(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signing_in_during_an_upload_keeps_the_new_accounts_place() {
+        let dir = tmp("signin");
+        let ev = chain(6);
+        write_log(&dir, "2026-11-19", &ev);
+        let end = upload::end(&dir);
+        let (at, theirs) = (dir.clone(), end.clone());
+        let srv = Arc::new(Mutex::new(Srv { during: Some(Box::new(move || theirs.save(&at).unwrap())), ..Srv::default() }));
+        assert_eq!(sync(&dir, &account(&stub(srv.clone())), &Client::new(), 2).unwrap().0, 2);
+        assert_eq!(State::load(&dir), end);
+        assert_eq!(srv.lock().unwrap().posts, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
