@@ -53,6 +53,10 @@ impl Log {
         Ok(Log { dir: dir.clone(), open: None, last_hash, last_focus: None, newest })
     }
 
+    pub fn is_new(&self) -> bool {
+        self.newest.is_none()
+    }
+
     pub fn append(&mut self, mut e: Event) -> Result<Event> {
         let (started, kind) = (std::time::Instant::now(), e.kind.name());
         let labels = crate::labels::take(&mut e);

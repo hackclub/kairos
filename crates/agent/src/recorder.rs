@@ -567,12 +567,18 @@ impl Recorder {
         d
     }
 
+    /// The first start on a new device goes out right away, so a working install can be told from one that never ran.
+    fn started(&mut self) {
+        let e = Event::new(now(), None, Kind::Start { version: env!("CARGO_PKG_VERSION").into(), os: std::env::consts::OS.into() });
+        if self.log.is_new() {
+            self.write(e);
+        } else {
+            self.fact(e);
+        }
+    }
+
     pub fn run(mut self, backends: Backends, rx: Receiver<Msg>) -> Result<()> {
-        self.fact(Event::new(
-            now(),
-            None,
-            Kind::Start { version: env!("CARGO_PKG_VERSION").into(), os: std::env::consts::OS.into() },
-        ));
+        self.started();
         self.set_backends(&backends);
         loop {
             match rx.recv_timeout(self.next_wake()) {
@@ -942,6 +948,24 @@ mod tests {
         let local = std::fs::read_to_string(dir.0.join(format!("local-{}.jsonl", Local::now().format("%Y-%m-%d")))).unwrap();
         let kept: Vec<Event> = local.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(kept.iter().map(|e| e.kind.name()).collect::<Vec<_>>(), ["screen", "slept"]);
+    }
+
+    #[test]
+    fn only_the_very_first_start_goes_out_before_a_session() {
+        let dir = TestDir(std::env::temp_dir().join(format!("kairos-recorder-{}-first-start", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let backends = Backends { focus: "x11", idle: "x11", focus_error: None, idle_error: None };
+        for held in [["backends"].as_slice(), ["start", "backends"].as_slice()] {
+            let mut rec = Recorder::open(&dir.0, status::shared(), false).unwrap();
+            rec.started();
+            rec.set_backends(&backends);
+            let mut sent = Vec::new();
+            for f in log_files(&dir.0) {
+                load_events_with(&f, |e| sent.push(e.kind.name())).unwrap();
+            }
+            assert_eq!(sent, ["start"]);
+            assert_eq!(rec.held.iter().map(|e| e.kind.name()).collect::<Vec<_>>(), held);
+        }
     }
 
     #[test]
