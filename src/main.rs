@@ -815,6 +815,10 @@ fn daemon_with_home(args: &Args, p: &Place, home: &Path) -> Result<Daemon> {
 /// Keeps a good run for kairos-core's lab_samples test: what the harness wrote and what kairosd made of it.
 fn sample(args: &Args, id: &str, harness: &str, version: &str, p: &Place, mine: &[Value]) -> Result<()> {
     let Some(save) = &args.save else { return Ok(()) };
+    // Read again from the start, the second account's old sessions would show up too.
+    if args.scenario == "account" {
+        return Ok(());
+    }
     let dir = std::path::absolute(save)?.join(id).join(version).join(&args.scenario);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
