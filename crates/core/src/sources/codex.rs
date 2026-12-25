@@ -130,7 +130,7 @@ impl Turn {
         json!({
             "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "armed": self.armed,
             "last_ts": self.last_ts, "reply_words": self.reply_words, "tools": self.tools,
-            "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done,
+            "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done, "texts": self.texts,
             "task": self.task, "prompted": self.prompted, "asked": self.asked, "open": self.open, "locked": self.locked, "left": self.left,
         })
     }
@@ -155,6 +155,7 @@ impl Turn {
         };
         t.files = strings("files").into_iter().map(PathBuf::from).collect();
         t.done = strings("done").into();
+        t.texts = v.get("texts").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default();
         t.task = v.get("task").and_then(Value::as_bool).unwrap_or(false);
         t.prompted = v.get("prompted").and_then(Value::as_bool).unwrap_or(false);
         t.asked = v.get("asked").and_then(Value::as_f64).unwrap_or(t.last_ts);
@@ -301,6 +302,7 @@ impl Turn {
             self.reply_words = 0;
             self.tools = 0;
             self.files.clear();
+            self.texts.clear();
             (self.locked, self.gone, self.left) = (false, None, false);
         }
         self.prompted = self.task;
@@ -1767,6 +1769,29 @@ mod tests {
             .collect();
         assert_eq!(sent, [None, Some(at(10) as f64), Some(at(12) as f64), None, None]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patch_call_keeps_its_paths_over_a_restart_and_drops_them_with_its_turn() {
+        let call = r#"{"timestamp":"2026-11-19T10:00:05Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c1","input":"*** Begin Patch\n*** Update File: sub/../a.rs\n@@\n*** End Patch"}}"#;
+        let end = r#"{"timestamp":"2026-11-19T10:00:07Z","type":"event_msg","payload":{"type":"patch_apply_end","call_id":"c1","success":true,"changes":{"/w/p/a.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n"}}}}"#;
+        let mut t = Turn::default();
+        let mut out = Vec::new();
+        let mut read = |t: &mut Turn, lines: &[&str]| {
+            for l in lines {
+                feed(t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &History::default(), &mut out);
+            }
+        };
+        read(&mut t, &[META, START, CTX, USER, call]);
+        let mut again = Turn::load(Path::new("rollout.jsonl"), &t.save());
+        read(&mut again, &[end, DONE]);
+        read(&mut t, &[DONE, START, &USER.replace("10:00:01", "10:02:00")]);
+        assert!(t.texts.is_empty(), "a new turn starts without the last one's calls");
+        let files = out.iter().find_map(|f| match f.kind {
+            Kind::ReplyDone { files_changed, .. } => Some(files_changed),
+            _ => None,
+        });
+        assert_eq!(files, Some(1));
     }
 
     #[test]
