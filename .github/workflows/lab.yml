@@ -1,32 +1,28 @@
 name: lab
 on:
   push:
-    branches: [lab-wsl-held]
+    branches: [lab-wsl-67]
 permissions:
   contents: read
   actions: read
 jobs:
-  held:
+  beats:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        case: [elevated, piped, wsl1, vscode, idle, idle2]
+        case: [windows, plain, both]
     steps:
       - uses: actions/checkout@v4
       - env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: gh run download 51687872241 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+        run: gh run download 51697495225 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
       - uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
-          wsl-version: ${{ matrix.case == 'wsl1' && 1 || 2 }}
+          wsl-version: 2
           additional-packages: git
-      - if: startsWith(matrix.case, 'idle')
-        shell: pwsh
-        run: ./prove-awake.ps1
-      - if: "!startsWith(matrix.case, 'idle')"
-        shell: pwsh
-        run: ./held.ps1 -Case ${{ matrix.case == 'wsl1' && 'piped' || matrix.case }} -Exe dist/kairosd.exe -Label after
+      - shell: pwsh
+        run: ./beats.ps1 -Case ${{ matrix.case }} -Exe dist/kairosd.exe
