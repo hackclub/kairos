@@ -546,6 +546,7 @@ impl Schema {
 
 #[derive(Default)]
 struct Msg {
+    id: String,
     user: bool,
     // Sent from OpenCode's own app (desktop, or `opencode web`): only its composer gives a message `metadata`, the TUI never does.
     app: bool,
@@ -593,10 +594,11 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
             continue;
         }
         let sent = if r.user { sent_at(&r.id, r.created) } else { None };
-        index.insert(r.id, msgs.len());
+        index.insert(r.id.clone(), msgs.len());
         let pasted: Vec<Option<String>> = r.pasted.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
         let text = pasted.iter().flatten().fold(r.text.unwrap_or_default(), |text, name| text.replacen(name.as_str(), "", 1));
         msgs.push(Msg {
+            id: r.id,
             user: r.user,
             app: r.app,
             wake: r.wake,
@@ -763,6 +765,7 @@ fn written_twice(first: &Msg, second: &Msg) -> bool {
 #[derive(Clone, Default)]
 struct Progress {
     u: i64,
+    uid: String,
     started: bool,
     done: bool,
     w: i64,
@@ -834,11 +837,16 @@ impl OpenCode {
             if u.created <= since || u.created < st.u {
                 continue;
             }
+            // Queued prompts can be delivered in one millisecond, so the last one reported is told apart by its id.
+            let tied = u.created == st.u && !st.uid.is_empty() && u.id != st.uid;
+            if tied && users[n + 1..].iter().any(|&j| msgs[j].id == st.uid) {
+                continue;
+            }
             let parts = woken(&msgs[i + 1..next.unwrap_or(msgs.len())]);
             let (unit, wakes) = (parts[0], &parts[1..]);
-            if u.created > st.u {
+            if u.created > st.u || (tied && users[..n].iter().any(|&j| msgs[j].id == st.uid)) {
                 let before = (st.u > 0).then(|| secs(st.u));
-                *st = Progress { u: u.created, w: st.w, wid: std::mem::take(&mut st.wid), ..Progress::default() };
+                *st = Progress { u: u.created, uid: u.id.clone(), w: st.w, wid: std::mem::take(&mut st.wid), ..Progress::default() };
                 st.skip = self.t3.sent_by_agent(sid, before, secs(u.created));
                 if st.skip {
                     continue;
@@ -1000,7 +1008,7 @@ impl Source for OpenCode {
         let sessions: Map<String, Value> = self
             .progress
             .iter()
-            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid, "k": p.woke, "x": p.skip })))
+            .map(|(k, p)| (k.clone(), json!({ "u": p.u, "uid": p.uid, "s": p.started, "d": p.done, "w": p.w, "wid": p.wid, "k": p.woke, "x": p.skip })))
             .collect();
         json!({ "since": self.since, "cursor": self.cursor, "sessions": sessions })
     }
@@ -1024,6 +1032,7 @@ impl Source for OpenCode {
                 k.clone(),
                 Progress {
                     u: p.get("u").and_then(Value::as_i64).unwrap_or(0),
+                    uid: p.get("uid").and_then(Value::as_str).unwrap_or_default().to_string(),
                     started: p.get("s").and_then(Value::as_bool).unwrap_or(false),
                     done: p.get("d").and_then(Value::as_bool).unwrap_or(false),
                     w: p.get("w").and_then(Value::as_i64).unwrap_or(0),
@@ -1307,6 +1316,27 @@ mod tests {
             let out = src.poll();
             assert_eq!(names(&out), ["reply_done"]);
             assert_eq!(out[0].ts, 2060.0);
+        }
+    }
+
+    #[test]
+    fn two_prompts_delivered_in_one_millisecond_both_count_once() {
+        for (name, v2) in [("same-ms", false), ("same-ms-v2", true)] {
+            let db = Db::new(name, v2);
+            history(&db);
+            let mut src = OpenCode::new(db.path.clone());
+            assert!(src.poll().is_empty());
+            db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+            db.user("s1", "m4", 2_000_000, "and add a test for it");
+            let out = src.poll();
+            assert_eq!(names(&out).iter().filter(|n| **n == "prompt").count(), 2, "{name}");
+            let mut again = OpenCode::new(db.path.clone());
+            again.restore(&src.state());
+            db.assistant("s1", "m5", 2_000_100, None);
+            db.finish("m5", 2_000_100, 2_010_000, "stop");
+            let out = again.poll();
+            assert_eq!(names(&out), ["reply_done"], "{name}");
+            assert_eq!(out[0].ts, 2010.0);
         }
     }
 
