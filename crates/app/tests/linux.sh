@@ -1,0 +1,29 @@
+# Runs kairosd under a real panel on a virtual screen and clicks its tray icon, taking a picture after each step.
+set -u
+export DISPLAY=:9 TZ=Etc/GMT-11 KAIROS_SERVER=http://127.0.0.1:9 KAIROS_DIR="${RUNNER_TEMP:-/tmp}/demo" XDG_CURRENT_DESKTOP=XFCE
+unset WAYLAND_DISPLAY; mkdir -p shots; failed=0
+is() { echo "$1: $2"; [ "$2" = "$3" ] || { echo "  expected $3"; failed=1; }; }
+shot() { import -window root "shots/$1.png"; }
+open() { pgrep -x kairos-app | wc -l; }
+click() { xdotool mousemove "$1" "$2"; sleep .15; xdotool click "${@:3}" 1; sleep 1.2; }
+status() { curl -s localhost:24816/v1/status | python3 -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
+
+python3 "$(dirname "$0")/demo.py" "$KAIROS_DIR" > /dev/null
+Xvfb :9 -screen 0 1400x900x24 > /dev/null 2>&1 & sleep 1
+eval "$(dbus-launch --sh-syntax)"; xfwm4 --compositor=off > /dev/null 2>&1 & xfce4-panel > /dev/null 2>&1 & xterm -geometry 80x20+100+400 & sleep 5
+bin/kairosd 2> shots/kairosd.log & sleep 6
+shot tray; IFS=, read -r x y <<< "$(convert shots/tray.png txt:- | grep -i '#7A70E6' | head -1 | cut -d: -f1)"
+[ -n "${y:-}" ] || { echo "the tray icon was not found"; exit 1; }
+x=$((x + 4)); y=$((y + 6)); echo "icon: $x $y"
+
+click $x $y; shot panel; is "opens" "$(open)" 1
+click 300 500; is "closes for a click elsewhere" "$(open)" 0
+click $x $y; click $x $y; is "closes for the icon" "$(open)" 0
+click $x $y --repeat 2 --delay 120; is "a double click opens it" "$(open)" 1
+eval "$(xdotool getwindowgeometry --shell "$(xdotool search --onlyvisible --name '^Kairos$' | tail -1)")"; bottom=$((Y + HEIGHT - 24))
+click $((X + 80)) $bottom; click $((X + 50)) $bottom; shot paused; is "pauses" "$([ "$(status paused_until)" != None ] && echo yes)" yes
+click $((X + 80)) $bottom; is "resumes" "$(status paused_until)" None
+xdotool key Escape; sleep .6; is "Escape closes it" "$(open)" 0
+click $x $y; click $((X + 260)) $bottom; sleep 1.5; shot window; is "opens the window" "$(pgrep -af 'kairos-app$' | wc -l)" 1
+bin/kairos-app; is "one window" "$(open)" 1; pkill -x kairos-app; sleep .3
+pkill -x kairosd; exit $failed

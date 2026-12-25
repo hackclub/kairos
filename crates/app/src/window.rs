@@ -4,15 +4,18 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{Days, Local, NaiveDate};
+use kairos_core::event::log_files;
 use kairos_core::paths;
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode, Weak};
 
-use crate::data::{self, duration, Day};
+use crate::api::Api;
+use crate::data::{self, duration, Day, Log};
 use crate::{draw, now, single, tools, view, App, ToolRow};
 
 /// Asks the window that is already open to come to the front.
 const SHOW: &str = "app.show";
 const REFRESH: Duration = Duration::from_secs(5);
+const WEEK_REFRESH: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct State {
@@ -43,6 +46,8 @@ pub fn run() -> Result<()> {
     let app = App::new()?;
     let _ = slint::set_xdg_app_id("kairos");
     app.set_mark(draw::mark(6, [0xff, 0xff, 0xff]));
+    // Shows on a light taskbar and on a dark one, like the tray icon on Linux.
+    app.set_window_icon(draw::mark(7, [0x7a, 0x70, 0xe6]));
 
     app.on_step_day({
         let weak = app.as_weak();
@@ -79,15 +84,25 @@ pub fn run() -> Result<()> {
         CloseRequestResponse::HideWindow
     });
 
+    load_status(app.as_weak());
     load_day(app.as_weak());
     load_week(app.as_weak());
     load_tools(app.as_weak());
-    let (refresh, front) = (Timer::default(), Timer::default());
+    let (refresh, week, front) = (Timer::default(), Timer::default(), Timer::default());
     refresh.start(TimerMode::Repeated, REFRESH, {
         let weak = app.as_weak();
         move || {
+            load_status(weak.clone());
             if with(|s| s.date.is_none()) {
                 load_day(weak.clone());
+            }
+        }
+    });
+    week.start(TimerMode::Repeated, WEEK_REFRESH, {
+        let weak = app.as_weak();
+        move || {
+            if with(|s| s.week.is_none()) {
+                load_week(weak.clone());
             }
         }
     });
@@ -101,7 +116,8 @@ pub fn run() -> Result<()> {
             }
         }
     });
-    app.run()?;
+    app.show()?;
+    slint::run_event_loop_until_quit()?;
     Ok(())
 }
 
@@ -112,9 +128,27 @@ fn moved(d: NaiveDate, by: i64) -> NaiveDate {
 
 fn to_front(app: &App) {
     use slint::winit_030::WinitWindowAccessor;
+
+    // A Wayland window can't ask to come forward, but one that opens does.
+    #[cfg(target_os = "linux")]
+    {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let wayland = app.window().with_winit_window(|w| matches!(w.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_))));
+        if wayland == Some(true) {
+            let _ = app.hide().and_then(|()| app.show());
+            return;
+        }
+    }
     app.window().with_winit_window(|w| {
         w.set_minimized(false);
         w.focus_window();
+    });
+}
+
+fn load_status(weak: Weak<App>) {
+    thread::spawn(move || {
+        let status = Api::new().and_then(|a| a.status()).ok();
+        let _ = weak.upgrade_in_event_loop(move |app| app.set_trouble(view::trouble(status.as_ref(), now()).unwrap_or_default().into()));
     });
 }
 
@@ -161,9 +195,10 @@ fn load_week(weak: Weak<App>) {
     let picked = with(|s| s.week);
     thread::spawn(move || {
         let last = picked.unwrap_or_else(today);
-        let dir = paths::data_dir();
+        let dates = view::week_days(last);
+        let log = Log::read(&paths::data_dir(), dates[0], last);
         let days: Vec<Day> = thread::scope(|sc| {
-            let jobs: Vec<_> = view::week_days(last).into_iter().map(|d| sc.spawn({ let dir = &dir; move || data::load(dir, d, now()) })).collect();
+            let jobs: Vec<_> = dates.iter().map(|d| sc.spawn(|| log.day(*d, now()))).collect();
             jobs.into_iter().filter_map(|j| j.join().ok()).collect()
         });
         let _ = weak.upgrade_in_event_loop(move |app| {
@@ -174,6 +209,7 @@ fn load_week(weak: Weak<App>) {
             app.set_week(view::week_title(last));
             app.set_week_next(picked.is_some());
             app.set_week_caption(if picked.is_none() { "focus time this week" } else { "focus time that week" }.into());
+            app.set_week_empty(if picked.is_none() { "No focus time this week yet." } else { "No focus time that week." }.into());
             app.set_week_total(duration(w.secs).into());
             app.set_week_kinds(view::kinds(&w.work));
             app.set_columns(w.columns);
@@ -185,9 +221,10 @@ fn load_week(weak: Weak<App>) {
 fn load_tools(weak: Weak<App>) {
     thread::spawn(move || {
         let (ai, editors) = (tools::ai(), tools::editors());
-        let name = device_name();
+        let (name, fresh) = (device_name(), log_files(&paths::data_dir()).len() <= 1);
         let _ = weak.upgrade_in_event_loop(move |app| {
             app.set_device(name.into());
+            app.set_fresh(fresh);
             app.set_found((ai.len() + editors.len()) as i32);
             let row = |name: &str, note: String| ToolRow { name: name.into(), note: note.into() };
             app.set_ai_tools(view::model(ai.iter().map(|t| row(t.name, t.used.map_or_else(String::new, |u| tools::last_used(u, today())))).collect()));

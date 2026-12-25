@@ -80,6 +80,17 @@ component Live inherits HorizontalLayout {
     VerticalLayout { alignment: center; Rectangle { width: 9px; height: 9px; background: root.color; } }
 }
 
+component Link inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout { Text { text: root.text; font-weight: 600; color: Look.field; vertical-alignment: center; } }
+    Rectangle { y: parent.height / 2 + 10px; height: 2px; background: touch.has-hover ? Look.field : transparent; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
 export component Panel inherits Window {
     in property <string> total: "0m";
     in property <image> dial;
@@ -88,6 +99,7 @@ export component Panel inherits Window {
     in property <bool> tracking;
     in property <bool> paused;
     in property <bool> offline;
+    in property <bool> signed-out;
     in property <[ProjectRow]> projects;
     in property <string> agents;
     private property <bool> choosing;
@@ -95,6 +107,7 @@ export component Panel inherits Window {
     callback resume;
     callback open;
     callback dismiss;
+    callback sign-in;
 
     title: "Kairos";
     no-frame: true;
@@ -127,6 +140,7 @@ export component Panel inherits Window {
                     Live { color: root.tracking ? Look.field : #9a96ae; }
                     Text { text: root.now-project; font-weight: 600; color: Look.ink; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                     Text { text: root.now-tool; color: Look.soft; vertical-alignment: center; }
+                    if root.signed-out: Link { text: "Sign in"; clicked => { root.sign-in(); } }
                 }
             }
             VerticalLayout {
@@ -237,7 +251,7 @@ component SessionView inherits VerticalLayout {
                     Text { text: root.item.project; font-size: 17px; font-weight: 600; color: Look.ink; overflow: elide; max-width: self.preferred-width; }
                     Text { text: root.item.tools; font-size: 14px; color: Look.soft; vertical-alignment: bottom; overflow: elide; horizontal-stretch: 1; }
                 }
-                HorizontalLayout { Image { source: root.item.strip; width: root.item.strip-width; height: 18px; image-rendering: pixelated; } Rectangle { } }
+                Rectangle { height: 18px; min-width: 0px; Image { x: 0; source: root.item.strip; width: min(root.item.strip-width, parent.width); height: 18px; image-fit: fill; image-rendering: pixelated; } }
                 if root.item.facts != "": Text { text: root.item.facts; font-size: 14px; color: Look.soft; overflow: elide; }
             }
             VerticalLayout {
@@ -270,9 +284,11 @@ component ToolList inherits VerticalLayout {
 export component App inherits Window {
     in-out property <int> tab;
     in property <image> mark;
+    in property <image> window-icon;
     in property <image> dial;
     in property <string> total: "0m";
     in property <string> caption: "focus time today";
+    in property <string> trouble;
     in property <[KindRow]> kinds;
     in property <string> agents: "0m";
     in property <string> day;
@@ -288,6 +304,8 @@ export component App inherits Window {
     in property <[ProjectRow]> projects;
     in property <string> device;
     in property <int> found;
+    in property <bool> fresh;
+    in property <string> week-empty;
     in property <[ToolRow]> ai-tools;
     in property <[ToolRow]> editors;
     callback hover(int);
@@ -295,7 +313,7 @@ export component App inherits Window {
     callback step-week(int);
 
     title: "Kairos";
-    icon: root.mark;
+    icon: root.window-icon;
     preferred-width: 1120px;
     preferred-height: 740px;
     min-width: 960px;
@@ -342,6 +360,7 @@ export component App inherits Window {
                         Text { text: root.agents; font-size: 16px; font-weight: 600; color: #dcd9f8; vertical-alignment: center; }
                     }
                     Rectangle { vertical-stretch: 1; }
+                    if root.trouble != "": Text { text: root.trouble; color: white; font-size: 15px; font-weight: 600; }
                 }
                 if root.tab == 1: VerticalLayout {
                     padding-top: 30px;
@@ -365,8 +384,8 @@ export component App inherits Window {
                     alignment: center;
                     if root.found > 0: Text { text: root.found; color: white; font-family: Look.head; font-weight: 700; font-size: 150px; letter-spacing: -6px; }
                     Text { text: root.found == 0 ? "No AI tools here yet" : root.found == 1 ? "tool found on this device" : "tools found on this device"; color: white; font-family: Look.head; font-weight: 600; font-size: 30px; wrap: word-wrap; }
-                    Rectangle { height: 18px; }
-                    Text { text: "Build like you normally do. Your first session shows up in a minute or so."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
+                    if root.fresh: Rectangle { height: 18px; }
+                    if root.fresh: Text { text: "Build like you normally do. Your first session shows up in a minute or so."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
                 }
             }
         }
@@ -421,7 +440,7 @@ export component App inherits Window {
                                 }
                             }
                         }
-                        if root.projects.length == 0: Text { height: 60px; text: "No focus time this week yet."; color: Look.soft; font-size: 16px; vertical-alignment: center; }
+                        if root.projects.length == 0: Text { height: 60px; text: root.week-empty; color: Look.soft; font-size: 16px; vertical-alignment: center; }
                     }
                     if root.tab == 2: VerticalLayout {
                         Head { text: root.device; }

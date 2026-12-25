@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use kairos_core::paths;
 
@@ -33,9 +33,9 @@ impl Lock {
         let _ = self.file.set_modified(SystemTime::now());
     }
 
-    /// Whether the one before this let go of it, with `touch`, less than `d` ago.
-    pub fn touched_within(&self, d: Duration) -> bool {
-        self.before.and_then(|t| t.elapsed().ok()).is_some_and(|e| e < d)
+    /// Whether the one before this let go of it, with `touch`, after `t`.
+    pub fn touched_since(&self, t: SystemTime) -> bool {
+        self.before.is_some_and(|b| b > t)
     }
 }
 

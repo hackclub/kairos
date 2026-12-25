@@ -12,9 +12,10 @@ cat > "$RUNNER_TEMP/click.swift" <<'S'
 import CoreGraphics
 import Foundation
 let p = CGPoint(x: Double(CommandLine.arguments[1])!, y: Double(CommandLine.arguments[2])!)
-for t in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+let times = CommandLine.arguments.count > 3 ? Int(CommandLine.arguments[3])! : 1
+for t in [CGEventType.mouseMoved] + Array(repeating: [.leftMouseDown, .leftMouseUp], count: times).joined() {
     CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)!.post(tap: .cghidEventTap)
-    usleep(120_000)
+    usleep(60_000)
 }
 S
 IFS=', ' read -r x y w h <<< "$where"
@@ -22,6 +23,8 @@ swift "$RUNNER_TEMP/click.swift" $((x + w / 2)) $((y + h / 2)); sleep 4; shot pa
 open=$(pgrep -x kairos-app | wc -l)
 swift "$RUNNER_TEMP/click.swift" 300 500; sleep 2; shot closed
 left=$(pgrep -x kairos-app | wc -l)
+click() { swift "$RUNNER_TEMP/click.swift" $((x + w / 2)) $((y + h / 2)) "$1"; sleep 2; pgrep -x kairos-app | wc -l; }
+twice=$(click 2); shot double; again=$(click 1)
 kill $d
-echo "open after the click: $open, after clicking elsewhere: $left"
-[ "$open" -eq 1 ] && [ "$left" -eq 0 ]
+echo "open after the click: $open, after clicking elsewhere: $left, after a double click: $twice, after the icon again: $again"
+[ "$open" -eq 1 ] && [ "$left" -eq 0 ] && [ "$twice" -eq 1 ] && [ "$again" -eq 0 ]

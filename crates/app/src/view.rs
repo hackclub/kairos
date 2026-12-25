@@ -3,6 +3,7 @@
 use chrono::{DateTime, Days, Local, NaiveDate};
 use slint::{Color, ModelRc, SharedString, VecModel};
 
+use crate::api::{Signin, Status};
 use crate::data::{duration, short, ByWork, Day, Project, Session, Work};
 use crate::{draw, Column, KindRow, Part, ProjectRow, SessionRow};
 
@@ -28,6 +29,18 @@ fn name(project: Option<&str>, all: &[Option<&str>]) -> SharedString {
 
 pub fn clock(t: f64) -> SharedString {
     DateTime::from_timestamp(t as i64, 0).map_or_else(String::new, |t| t.with_timezone(&Local).format("%H:%M").to_string()).into()
+}
+
+/// What keeps Kairos from tracking and sending as usual right now, in the tray menu's words.
+pub fn trouble(status: Option<&Status>, now: f64) -> Option<String> {
+    let Some(s) = status else { return Some("Kairos isn't running".into()) };
+    if let Signin::Waiting { code } = &s.signin {
+        return Some(format!("Signing in… enter code {code}"));
+    }
+    if let Some(until) = s.paused_until.filter(|u| *u > now) {
+        return Some(format!("Paused until {}", clock(until)));
+    }
+    s.signed_out().then(|| "Not signed in".into())
 }
 
 pub fn kinds(work: &ByWork) -> ModelRc<KindRow> {

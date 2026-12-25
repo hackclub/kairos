@@ -13,6 +13,23 @@ pub struct Status {
     pub username: Option<String>,
     #[serde(default)]
     pub token_rejected: bool,
+    #[serde(default)]
+    pub signin: Signin,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signin {
+    #[default]
+    Idle,
+    Waiting { code: String },
+    Failed {},
+}
+
+impl Status {
+    pub fn signed_out(&self) -> bool {
+        self.username.is_none() || self.token_rejected
+    }
 }
 
 #[derive(Clone)]

@@ -16,6 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 slint::include_modules!();
 
+/// Tells kairosd, which started this, to sign in.
+const SIGN_IN: u8 = 10;
+
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
@@ -27,7 +30,11 @@ fn main() -> ExitCode {
             println!("kairos-app {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("panel") => panel::run(panel::Anchor::parse(&args[1..])),
+        Some("panel") => match panel::run(&args[1..]) {
+            Ok(panel::Left::ToSignIn) => return ExitCode::from(SIGN_IN),
+            Ok(panel::Left::Closed) => Ok(()),
+            Err(e) => Err(e),
+        },
         _ => window::run(),
     };
     match done {

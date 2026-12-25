@@ -29,7 +29,7 @@ const WAITS: [&str; 6] =
 const SPAWN_WINDOW: f64 = 30.0;
 
 // VS Code and its forks keep each extension's tasks under globalStorage/<extension id>/tasks/<id>/.
-fn hosts() -> Vec<PathBuf> {
+pub fn hosts() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(cfg) = dirs::config_dir() {
         for name in ["Code", "Code - Insiders", "VSCodium", "Cursor", "Windsurf", "Kiro"] {

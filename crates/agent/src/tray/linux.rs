@@ -37,7 +37,7 @@ impl<const MENU: bool> ksni::Tray for Tray<MENU> {
     const MENU_ON_ACTIVATE: bool = MENU;
 
     fn activate(&mut self, x: i32, y: i32) {
-        app::panel([x, y, 0, 0]);
+        app::panel(&self.ctrl, [x, y, 0, 0], crate::now());
     }
 
     fn id(&self) -> String {
@@ -91,14 +91,17 @@ impl<const MENU: bool> ksni::Tray for Tray<MENU> {
 }
 
 pub fn run(ctrl: Arc<Controller>) -> Result<()> {
-    if app::path().is_some() {
-        serve::<false>(ctrl)
-    } else {
-        serve::<true>(ctrl)
+    loop {
+        if ctrl.view().panel {
+            serve::<false>(&ctrl)?;
+        } else {
+            serve::<true>(&ctrl)?;
+        }
     }
 }
 
-fn serve<const MENU: bool>(ctrl: Arc<Controller>) -> Result<()> {
+/// Until a click on the icon should open the other thing: `MENU` is part of the type, so that takes a new icon.
+fn serve<const MENU: bool>(ctrl: &Arc<Controller>) -> Result<()> {
     let view = ctrl.view();
     // Soft-fail a missing watcher so a tray that starts before the panel still shows up later;
     // only a missing session bus is a hard error.
@@ -111,6 +114,10 @@ fn serve<const MENU: bool>(ctrl: Arc<Controller>) -> Result<()> {
             bail!("the tray service stopped");
         }
         let next = ctrl.view();
+        if next.panel == MENU {
+            handle.shutdown().wait();
+            return Ok(());
+        }
         if next != shown {
             let view = next.clone();
             handle.update(move |t| t.view = view);

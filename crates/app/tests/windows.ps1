@@ -28,12 +28,16 @@ $p = Start-Process bin\kairos-app.exe -PassThru; Start-Sleep 5; Shot 'window'
 Stop-Process -Id $p.Id
 
 $d = Start-Process bin\kairosd.exe -PassThru; Start-Sleep 8; Shot 'tray'
-$icon = Find 'Kairos*'
-if (-not $icon) {
-  $more = Find '*hidden icons*'
-  if (-not $more) { $more = Find '*chevron*' }
-  if ($more) { $x, $y = Middle $more; Click $x $y; Start-Sleep 2; Shot 'overflow'; $icon = Find 'Kairos*' }
+function Icon {
+  $icon = Find 'Kairos*'
+  if (-not $icon) {
+    $more = Find '*hidden icons*'
+    if (-not $more) { $more = Find '*chevron*' }
+    if ($more) { $x, $y = Middle $more; Click $x $y; Start-Sleep 2; Shot 'overflow'; $icon = Find 'Kairos*' }
+  }
+  $icon
 }
+$icon = Icon
 if (-not $icon) { Stop-Process -Id $d.Id; throw 'the tray icon was not found' }
 $x, $y = Middle $icon
 "icon: $($icon.Current.Name) at $x $y"
@@ -41,6 +45,11 @@ Click $x $y; Start-Sleep 4; Shot 'panel'
 $open = Panels
 Click 200 200; Start-Sleep 2; Shot 'closed'
 $left = Panels
+$x, $y = Middle (Icon)
+Click $x $y; Start-Sleep -Milliseconds 60; Click $x $y; Start-Sleep 2; Shot 'double'
+$twice = Panels
+Click $x $y; Start-Sleep 2; Shot 'again'
+$again = Panels
 Stop-Process -Id $d.Id
-"open after the click: $open, after clicking elsewhere: $left"
-if ($open -ne 1 -or $left -ne 0) { throw 'the panel did not open and close' }
+"open after the click: $open, after clicking elsewhere: $left, after a double click: $twice, after the icon again: $again"
+if ($open -ne 1 -or $left -ne 0 -or $twice -ne 1 -or $again -ne 0) { throw 'the panel did not open and close' }

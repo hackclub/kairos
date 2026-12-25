@@ -157,13 +157,7 @@ fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     if cfg!(windows) {
         let _ = quiet(Command::new(install_dir.join(&names[0])).arg("uninstall-entry")).status();
     }
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
-    let supervisor = supervisor(
-        std::env::var("INVOCATION_ID").ok().as_deref(),
-        cgroup.as_deref(),
-        std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
-    );
-    if let Some(name) = supervisor {
+    if let Some(name) = supervised() {
         diag!("kairosd: {why}, exiting so {name} starts it");
         crate::stop::flush();
         std::process::exit(RESTART);
@@ -192,6 +186,12 @@ pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
         cmd.stderr(Stdio::null()).creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// What started kairosd and starts it again.
+pub fn supervised() -> Option<&'static str> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+    supervisor(std::env::var("INVOCATION_ID").ok().as_deref(), cgroup.as_deref(), std::env::var("XPC_SERVICE_NAME").ok().as_deref())
 }
 
 /// `INVOCATION_ID` alone is not enough: terminals started by systemd pass it on to shells.

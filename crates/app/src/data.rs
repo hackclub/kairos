@@ -1,17 +1,20 @@
 //! What the screens show, worked out from this device's own log with the same rule the server credits by.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use chrono::{Days, Local, NaiveDate, TimeZone};
-use kairos_core::credit::{agent_turns, CreditClass, Rule, TURN_MAX_SECS};
-use kairos_core::event::{load_events_with, Event, Kind as EventKind, Via};
+use chrono::{Days, Local, NaiveDate};
+use kairos_core::credit::{agent_turns, CreditClass, Renames, Rule, TURN_MAX_SECS};
+use kairos_core::event::{day_start, load_events_with, log_files, Event, Kind as EventKind, Via};
 use kairos_core::{total_secs, union, Interval};
 
 /// Work in one project with less than this between two moments of it (yours or your agent's) is one session.
 const SESSION_GAP: f64 = 15.0 * 60.0;
 /// The last session is still going when its last moment is this recent.
 const LIVE: f64 = 3.0 * 60.0;
+/// Events this far outside a day can change what it is credited.
+const AROUND: f64 = 2.0 * TURN_MAX_SECS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Work {
@@ -123,24 +126,98 @@ pub struct Day {
     pub agent_secs: f64,
 }
 
-pub fn midnight(date: NaiveDate) -> f64 {
-    Local.from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap_or_default()).earliest().map_or(0.0, |t| t.timestamp() as f64)
+fn midnight(date: NaiveDate) -> f64 {
+    day_start(&Local, date)
+}
+
+fn after(date: NaiveDate, days: u64) -> NaiveDate {
+    date.checked_add_days(Days::new(days)).unwrap_or(date)
+}
+
+/// This device's log for some days in a row.
+pub struct Log {
+    /// In order of time.
+    events: Vec<Event>,
+    renames: Renames,
+}
+
+impl Log {
+    /// kairosd files an event by the day it writes it, so what a day is credited can be in the files on either side of it:
+    /// a prompt just after midnight, or work in a time zone further west than the one before.
+    pub fn read(dir: &Path, first: NaiveDate, last: NaiveDate) -> Log {
+        let day_before = first.checked_sub_days(Days::new(1)).unwrap_or(first);
+        let (from, to) = (midnight(first) - AROUND, midnight(after(last, 1)) + AROUND);
+        let mut events = Vec::new();
+        let mut moves = Vec::new();
+        for (date, path) in log_files(dir).into_iter().filter_map(|p| Some((date_of(&p)?, p))) {
+            if date < day_before {
+                continue;
+            }
+            if date > after(last, 1) {
+                moves.extend(moves_in(&path));
+                continue;
+            }
+            let _ = load_events_with(&path, |e| {
+                moves.extend(move_of(&e));
+                if (from..to).contains(&e.ts) {
+                    events.push(e);
+                }
+            });
+        }
+        events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        Log { events, renames: renames(moves) }
+    }
+
+    pub fn day(&self, date: NaiveDate, now: f64) -> Day {
+        let at = |t: f64| self.events.partition_point(|e| e.ts < t);
+        day(date, &self.events[at(midnight(date) - AROUND)..at(midnight(after(date, 1)) + AROUND)], &self.renames, now)
+    }
 }
 
 pub fn load(dir: &Path, date: NaiveDate, now: f64) -> Day {
-    let path = |d: NaiveDate| dir.join(format!("events-{d}.jsonl"));
-    let start = midnight(date);
-    let mut events = Vec::new();
-    // Work that goes on past midnight belongs to turns and windows from the evening before.
-    if let Some(before) = date.checked_sub_days(Days::new(1)) {
-        let _ = load_events_with(&path(before), |e| {
-            if e.ts >= start - TURN_MAX_SECS {
-                events.push(e);
-            }
-        });
+    Log::read(dir, date, date).day(date, now)
+}
+
+fn date_of(log: &Path) -> Option<NaiveDate> {
+    log.file_stem()?.to_str()?.strip_prefix("events-")?.parse().ok()
+}
+
+/// A project's old id, its new one, and when it moved.
+type Move = (String, String, f64);
+
+fn move_of(e: &Event) -> Option<Move> {
+    match &e.kind {
+        EventKind::ProjectAlias { from } => Some((from.clone(), e.project.clone()?, e.ts)),
+        _ => None,
     }
-    let _ = load_events_with(&path(date), |e| events.push(e));
-    day(date, &events, now)
+}
+
+fn moves_in(path: &Path) -> Vec<Move> {
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let lines = BufReader::new(file).lines().map_while(Result::ok).filter(|l| l.contains("project_alias"));
+    lines.filter_map(|l| move_of(&serde_json::from_str(&l).ok()?)).collect()
+}
+
+/// Each old id and the one it goes by now, as the server's `aliases::resolve` has it.
+fn renames(mut moves: Vec<Move>) -> Renames {
+    moves.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut parent = Renames::new();
+    for (from, to, _) in moves.into_iter().filter(|m| m.0 != m.1) {
+        parent.remove(&to);
+        parent.insert(from, to);
+    }
+    let newest = |id: &String| {
+        let (mut cur, mut seen) = (id, BTreeSet::from([id]));
+        while let Some(next) = parent.get(cur).filter(|n| seen.insert(*n)) {
+            cur = next;
+        }
+        cur.clone()
+    };
+    parent.keys().map(|id| (id.clone(), newest(id))).filter(|(id, new)| id != new).collect()
+}
+
+fn named<'a>(renames: &'a Renames, project: Option<&'a str>) -> Option<&'a str> {
+    project.map(|p| renames.get(p).map_or(p, String::as_str))
 }
 
 /// The folder part of a project id says whose it is; two projects can share the rest.
@@ -148,25 +225,26 @@ pub fn short(project: &str) -> &str {
     project.rsplit('/').next().unwrap_or(project)
 }
 
-pub fn day(date: NaiveDate, events: &[Event], now: f64) -> Day {
+fn day(date: NaiveDate, events: &[Event], renames: &Renames, now: f64) -> Day {
     let start = midnight(date);
-    let end = date.checked_add_days(Days::new(1)).map_or(start + 86400.0, midnight);
+    let end = midnight(after(date, 1));
     let clip = |(a, b): Interval| (b > start && a < end).then(|| (a.max(start), b.min(end)));
 
     let mut spans: Vec<Span> = Rule::CURRENT
-        .apply(events)
+        .apply_renamed(events, &[], renames)
         .into_iter()
-        .filter_map(|c| clip((c.start, c.end)).map(|(a, b)| Span { start: a, end: b, work: Work::of(c.class), project: c.project }))
+        .filter_map(|c| clip((c.start, c.end)).map(|(a, b)| Span { start: a, end: b, work: Work::of(c.class), project: named(renames, c.project.as_deref()).map(str::to_string) }))
         .collect();
     spans.sort_by(|a, b| a.start.total_cmp(&b.start));
     let agents: Vec<(Interval, Option<String>)> =
-        agent_turns(events).into_iter().filter_map(|(iv, p)| Some((clip((iv.0, iv.1.min(now)))?, p.map(str::to_string)))).collect();
+        agent_turns(events).into_iter().filter_map(|(iv, p)| Some((clip((iv.0, iv.1.min(now)))?, named(renames, p).map(str::to_string)))).collect();
 
     let mut work = ByWork::new();
     for s in &spans {
         *work.entry(s.work).or_default() += s.end - s.start;
     }
-    let sessions = sessions(&spans, &agents, events, now);
+    // Nothing of a day that is over is still going.
+    let sessions = sessions(&spans, &agents, events, renames, if now < end { now } else { f64::INFINITY });
     let projects = projects(&spans, &sessions);
     Day {
         date,
@@ -203,7 +281,7 @@ fn projects(spans: &[Span], sessions: &[Session]) -> Vec<Project> {
     out
 }
 
-fn sessions(spans: &[Span], agents: &[(Interval, Option<String>)], events: &[Event], now: f64) -> Vec<Session> {
+fn sessions(spans: &[Span], agents: &[(Interval, Option<String>)], events: &[Event], renames: &Renames, now: f64) -> Vec<Session> {
     let mut by: BTreeMap<Option<&str>, Vec<Interval>> = BTreeMap::new();
     for s in spans {
         by.entry(s.project.as_deref()).or_default().push((s.start, s.end));
@@ -235,7 +313,7 @@ fn sessions(spans: &[Span], agents: &[(Interval, Option<String>)], events: &[Eve
                 commits: 0,
                 live: now - last < LIVE,
             };
-            facts(&mut s, events);
+            facts(&mut s, events, renames);
             out.push(s);
         }
     }
@@ -248,12 +326,12 @@ fn sessions(spans: &[Span], agents: &[(Interval, Option<String>)], events: &[Eve
     out
 }
 
-fn facts(s: &mut Session, events: &[Event]) {
+fn facts(s: &mut Session, events: &[Event], renames: &Renames) {
     // A save or a commit lands a little after the typing that led to it.
     let near = events.iter().filter(|e| e.ts >= s.start - 60.0 && e.ts <= s.end + 60.0);
     let (mut files, mut commits) = (BTreeSet::new(), BTreeSet::new());
     let (mut agents, mut editors): (BTreeMap<String, usize>, BTreeMap<String, usize>) = Default::default();
-    for e in near.filter(|e| s.project.is_some() && e.project == s.project) {
+    for e in near.filter(|e| s.project.is_some() && named(renames, e.project.as_deref()) == s.project.as_deref()) {
         match &e.kind {
             EventKind::Prompt { .. } => {
                 if let Some(h) = &e.harness {
@@ -388,7 +466,7 @@ mod tests {
         block(&mut ev, "a/one", h + 20.0 * 60.0, 10);
         block(&mut ev, "a/two", h + 31.0 * 60.0, 5);
         block(&mut ev, "a/one", h + 120.0 * 60.0, 10);
-        let d = day(date(), &ev, h + 86400.0);
+        let d = day(date(), &ev, &Renames::new(), h + 86400.0);
         let seen: Vec<(&str, i64)> = d.sessions.iter().map(|s| (s.project.as_deref().unwrap(), ((s.start - h) / 60.0).round() as i64)).collect();
         assert_eq!(seen, [("a/one", 0), ("a/two", 31), ("a/one", 120)]);
         assert!(d.secs > 30.0 * 60.0);
@@ -396,7 +474,7 @@ mod tests {
         assert!((d.projects.iter().map(|p| p.secs).sum::<f64>() - d.secs).abs() < 1e-6, "so do the projects");
         assert!((d.spans.iter().map(|s| s.end - s.start).sum::<f64>() - d.secs).abs() < 1e-6);
         assert!(d.sessions.iter().all(|s| !s.live));
-        assert!(day(date(), &ev, h + 130.0 * 60.0).sessions.last().unwrap().live);
+        assert!(day(date(), &ev, &Renames::new(), h + 130.0 * 60.0).sessions.last().unwrap().live);
     }
 
     #[test]
@@ -404,7 +482,7 @@ mod tests {
         let m = midnight(date());
         let mut ev = Vec::new();
         block(&mut ev, "a/one", m - 600.0, 20);
-        let (before, after) = (day(date().pred_opt().unwrap(), &ev, m + 86400.0), day(date(), &ev, m + 86400.0));
+        let (before, after) = (day(date().pred_opt().unwrap(), &ev, &Renames::new(), m + 86400.0), day(date(), &ev, &Renames::new(), m + 86400.0));
         assert_eq!((before.secs.round(), after.secs.round()), (600.0, 600.0));
         assert_eq!(after.sessions[0].start, m);
     }
@@ -415,14 +493,89 @@ mod tests {
         let m = midnight(date());
         let mut ev = Vec::new();
         block(&mut ev, "a/one", m - 600.0, 20);
-        let write = |d: NaiveDate, ev: &[&Event]| {
-            let text: String = ev.iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
-            std::fs::write(dir.path().join(format!("events-{d}.jsonl")), text).unwrap();
-        };
-        write(date().pred_opt().unwrap(), &ev.iter().filter(|e| e.ts < m).collect::<Vec<_>>());
-        write(date(), &ev.iter().filter(|e| e.ts >= m).collect::<Vec<_>>());
+        write(dir.path(), date().pred_opt().unwrap(), &ev.iter().filter(|e| e.ts < m).collect::<Vec<_>>());
+        write(dir.path(), date(), &ev.iter().filter(|e| e.ts >= m).collect::<Vec<_>>());
         assert_eq!(load(dir.path(), date(), m + 86400.0).secs.round(), 600.0);
         assert_eq!(load(dir.path(), date().succ_opt().unwrap(), m + 2.0 * 86400.0).secs, 0.0);
+    }
+
+    fn write(dir: &Path, d: NaiveDate, ev: &[&Event]) {
+        let text: String = ev.iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
+        std::fs::write(dir.join(format!("events-{d}.jsonl")), text).unwrap();
+    }
+
+    #[test]
+    fn work_filed_under_the_day_after_counts_on_its_own_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = Vec::new();
+        block(&mut ev, "a/one", midnight(date()) + 10.0 * 3600.0, 20);
+        write(dir.path(), date().succ_opt().unwrap(), &ev.iter().collect::<Vec<_>>());
+        let m = midnight(date()) + 3.0 * 86400.0;
+        assert_eq!(load(dir.path(), date(), m).secs.round(), 1200.0);
+        assert_eq!(load(dir.path(), date().succ_opt().unwrap(), m).secs, 0.0);
+    }
+
+    /// The server credits the whole history at once and then cuts it into days.
+    #[test]
+    fn a_day_read_alone_has_what_the_whole_history_gives_it() {
+        let (days, mut seed) = (6, 7u64);
+        let mut roll = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let first = midnight(date());
+        let line = |ts: f64, project: &str, rest: &str| -> Event {
+            serde_json::from_str(&format!(r#"{{"v":1,"ts":{ts},"project":"{project}","harness":"codex",{rest}}}"#)).unwrap()
+        };
+        let mut ev = Vec::new();
+        let mut t = first + 600.0;
+        while t < first + f64::from(days) * 86400.0 - 7200.0 {
+            let project = ["a/one", "a/two", "old"][roll(3) as usize];
+            let class = [Class::Terminal, Class::Editor, Class::Other, Class::Testing][roll(4) as usize];
+            ev.push(focus(t, Some(project), class));
+            for _ in 0..roll(8) {
+                t += 60.0;
+                ev.push(present(t));
+            }
+            let session = roll(3);
+            ev.push(line(t, project, &format!(r#""kind":"prompt","words":{},"pasted":false,"session":"{session}""#, 5 + roll(90))));
+            t += roll(900) as f64;
+            ev.push(line(t, project, &format!(r#""kind":"reply_done","session":"{session}","reply_words":{},"tools":2,"files_changed":1"#, roll(400))));
+            // Mostly short gaps, sometimes hours.
+            t += if roll(9) == 0 { roll(6 * 3600) } else { roll(240) } as f64;
+        }
+        ev.push(Event::new(t, Some("a/one".into()), EventKind::ProjectAlias { from: "old".into() }));
+        let dir = tempfile::tempdir().unwrap();
+        let on = |n: u32| after(date(), n.into());
+        for n in 0..=days {
+            write(dir.path(), on(n), &ev.iter().filter(|e| e.ts >= midnight(on(n)) && e.ts < midnight(on(n + 1))).collect::<Vec<_>>());
+        }
+        let renames = Renames::from([("old".to_string(), "a/one".to_string())]);
+        let mut total = 0.0;
+        for n in 0..days {
+            let (alone, whole) = (load(dir.path(), on(n), t), day(on(n), &ev, &renames, t));
+            assert!((alone.secs - whole.secs).abs() < 1e-3, "day {n}: {} and {}", alone.secs, whole.secs);
+            assert_eq!(alone.projects, whole.projects, "day {n}");
+            total += alone.secs;
+        }
+        assert!(total > 3600.0 * 5.0, "{total}");
+    }
+
+    #[test]
+    fn a_renamed_project_is_one_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = midnight(date()) + 10.0 * 3600.0;
+        let mut ev = Vec::new();
+        block(&mut ev, "Lowkey", h, 10);
+        block(&mut ev, "bri/lowkey", h + 660.0, 10);
+        write(dir.path(), date(), &ev.iter().collect::<Vec<_>>());
+        let moved = |from: &str, to: &str, ts| Event::new(ts, Some(to.into()), EventKind::ProjectAlias { from: from.into() });
+        write(dir.path(), date().checked_add_days(Days::new(5)).unwrap(), &[&moved("Lowkey", "bri/lowkey", h + 5.0 * 86400.0)]);
+        let d = load(dir.path(), date(), h + 6.0 * 86400.0);
+        assert_eq!(d.projects.iter().map(|p| p.name.as_deref()).collect::<Vec<_>>(), [Some("bri/lowkey")]);
+        assert_eq!(d.sessions.len(), 1);
+        let back = [("a", "b", 1.0), ("b", "c", 2.0), ("c", "a", 3.0)].map(|(f, t, at)| (f.to_string(), t.to_string(), at));
+        assert_eq!(renames(back.to_vec()), [("b", "a"), ("c", "a")].map(|(f, t)| (f.to_string(), t.to_string())).into());
     }
 
     #[test]
@@ -444,7 +597,7 @@ mod tests {
         ev.push(Event::new(h + 95.0, p(), commit("1", Some(Via::Commit))));
         ev.push(Event::new(h + 96.0, p(), commit("2", Some(Via::Arrived))));
         ev.sort_by(|a, b| a.ts.total_cmp(&b.ts));
-        let d = day(date(), &ev, h + 86400.0);
+        let d = day(date(), &ev, &Renames::new(), h + 86400.0);
         assert_eq!((d.sessions[0].files, d.sessions[0].commits), (2, 1));
         assert_eq!(d.sessions[0].tools, ["Codex", "VS Code"], "AI tools first");
     }

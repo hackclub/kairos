@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -70,7 +70,7 @@ fn image(paused: bool) -> Result<Icon> {
 
 impl Tray {
     fn new(view: View) -> Result<Tray> {
-        let builder = TrayIconBuilder::new().with_menu(Box::new(build_menu(&view.items)?)).with_tooltip(&view.tooltip).with_menu_on_left_click(app::path().is_none());
+        let builder = TrayIconBuilder::new().with_menu(Box::new(build_menu(&view.items)?)).with_tooltip(&view.tooltip).with_menu_on_left_click(!view.panel);
         #[cfg(windows)]
         let builder = builder.with_icon(image(view.paused)?);
         #[cfg(target_os = "macos")]
@@ -108,6 +108,9 @@ impl Tray {
         if view.tooltip != self.shown.tooltip {
             self.icon.set_tooltip(Some(&view.tooltip))?;
         }
+        if view.panel != self.shown.panel {
+            self.icon.set_show_menu_on_left_click(!view.panel);
+        }
         if view.paused != self.shown.paused {
             #[cfg(windows)]
             self.icon.set_icon(Some(image(view.paused)?))?;
@@ -119,7 +122,7 @@ impl Tray {
 }
 
 fn route_events(ctrl: &Arc<Controller>) {
-    let ctrl = ctrl.clone();
+    let (ctrl, clicks) = (ctrl.clone(), ctrl.clone());
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| match Action::from_id(e.id.as_ref()) {
         // Ends the message loop below, which takes the icon down first: Windows leaves a dead one there otherwise.
         // SAFETY: only posts to this thread's queue, and menu events come on the tray's thread.
@@ -128,11 +131,42 @@ fn route_events(ctrl: &Arc<Controller>) {
         Some(action) => ctrl.act(action),
         None => diag!("kairosd: unknown tray menu id {:?}", e.id.as_ref()),
     }));
-    TrayIconEvent::set_event_handler(Some(|e| {
-        if let TrayIconEvent::Click { rect, button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-            app::panel([rect.position.x as i32, rect.position.y as i32, rect.size.width as i32, rect.size.height as i32]);
+    let pressed = Mutex::new(0.0);
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        let TrayIconEvent::Click { rect, button: MouseButton::Left, button_state, .. } = e else { return };
+        let mut pressed = pressed.lock().unwrap_or_else(|e| e.into_inner());
+        if button_state == MouseButtonState::Down {
+            *pressed = crate::now();
+        } else if app::works() {
+            let scale = pixels_per_unit();
+            let units = |n: f64| (n / scale).round() as i32;
+            let at = [units(rect.position.x), units(rect.position.y), units(rect.size.width.into()), units(rect.size.height.into())];
+            app::panel(&clicks, at, *pressed);
         }
     }));
+}
+
+#[cfg(windows)]
+fn pixels_per_unit() -> f64 {
+    1.0
+}
+
+/// The icon's place comes multiplied by the scale of the screen it is on, which two screens side by side needn't share.
+/// Undoing that gives points, where every screen has its own place.
+#[cfg(target_os = "macos")]
+fn pixels_per_unit() -> f64 {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSScreen};
+
+    let Some(mtm) = MainThreadMarker::new() else { return 1.0 };
+    let at = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let under = screens.iter().find(|s| {
+        let f = s.frame();
+        // The top row of a screen is its upper edge, which the menu bar touches.
+        (f.origin.x..f.origin.x + f.size.width).contains(&at.x) && at.y >= f.origin.y && at.y <= f.origin.y + f.size.height
+    });
+    under.map_or(1.0, |s| s.backingScaleFactor())
 }
 
 #[cfg(windows)]
