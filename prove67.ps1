@@ -54,11 +54,11 @@ if ($Case -eq 'commit') {
     if ($diffs.Count -lt 1 -or $diffs[0].added -ne 2 -or $diffs[0].files -ne 1 -or $diffs[0].project -ne 'ada/proj-demo') { $bad += 'diff' }
     if (Select-String -Path "$env:KAIROS_DIR\*" -Pattern 'must not leave' -Quiet -ErrorAction SilentlyContinue) { $bad += 'commit message written' }
 }
-if ($Case -in 'flags', 'stop', 'close') {
-    # A distro Kairos knows a repo in is shut down (stop), with a debug shell opened after (flags), or its terminal is
-    # just closed (close). Every process start is written down to see who starts it again.
-    $log = Join-Path $env:RUNNER_TEMP 'starts.txt'
-    Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -SourceIdentifier starts | Out-Null
+if ($Case -in 'flags', 'stop', 'close', 'quiet') {
+    # A distro Kairos knows a repo in is shut down (stop, and quiet asks nothing for 12 s after), with a debug shell opened
+    # after (flags), or its terminal is just closed (close). Windows writes down every process started and its command.
+    & auditpol /set /subcategory:"{0CCE922B-69AE-11D9-BED3-505054503030}" /success:enable | Out-Null
+    & reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f | Out-Null
     if ($Label -ne 'without') { Start-Kairos }
     & wsl.exe -d $D -u tester -- bash /home/tester/work.sh | Out-Null
     $t0 = Get-Date
@@ -68,17 +68,19 @@ if ($Case -in 'flags', 'stop', 'close') {
         $i = [System.Diagnostics.ProcessStartInfo]::new('wsl.exe', '--debug-shell'); $i.UseShellExecute = $false; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
         $p = [System.Diagnostics.Process]::Start($i)
     }
+    if ($Case -eq 'quiet') { Start-Sleep 12 }
     $was = 'x'; $upAt = 0
-    while (((Get-Date) - $t0).TotalSeconds -lt 45) {
+    while (((Get-Date) - $t0).TotalSeconds -lt 40) {
         $r = Running
         if ($r -ne $was) { Write-Host "RESULT $Label ${Case} +$([math]::Round(((Get-Date) - $t0).TotalSeconds, 1))s running=[$r]"; $was = $r; if ($r) { $upAt++ } }
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 500
     }
-    $names = @{}; Get-Process | ForEach-Object { $names[[int]$_.Id] = $_.ProcessName }
-    Get-Event -SourceIdentifier starts | ForEach-Object {
-        $n = $_.SourceEventArgs.NewEvent; $names[[int]$n.ProcessID] = $n.ProcessName
-        $at = ($_.TimeGenerated - $t0).TotalSeconds
-        if ($at -gt -8 -and $n.ProcessName -match 'wsl' -and $names[[int]$n.ParentProcessID] -notmatch 'pwsh') { Write-Host "RESULT   +$([math]::Round($at, 1))s $($n.ProcessName) from $($names[[int]$n.ParentProcessID])" }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $t0.AddSeconds(-7); EndTime = $t0.AddSeconds(15) } | Sort-Object TimeCreated | ForEach-Object {
+        $x = @{}; foreach ($d in ([xml]$_.ToXml()).Event.EventData.Data) { $x[$d.Name] = $d.'#text' }
+        $from = Split-Path $x.ParentProcessName -Leaf
+        if ($x.NewProcessName -match 'wsl|git|vmmem|vmwp' -and $from -ne 'pwsh.exe' -and $x.CommandLine -notmatch '--list --running --quiet$|conhost') {
+            Write-Host "RESULT   +$([math]::Round(($_.TimeCreated - $t0).TotalSeconds, 2))s $from -> $($x.CommandLine)"
+        } elseif ($from -eq 'kairosd.exe') { Write-Host "RESULT   +$([math]::Round(($_.TimeCreated - $t0).TotalSeconds, 2))s kairosd -> $($x.CommandLine)" }
     }
     if ($Case -ne 'close' -and $upAt) { $bad += 'distro started' }
     if ($p -and -not $p.HasExited) { $p.Kill($true) }

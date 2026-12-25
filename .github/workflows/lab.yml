@@ -14,13 +14,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { case: stop, label: without }
           - { case: stop, label: before }
+          - { case: stop, label: before, try: 2 }
           - { case: stop, label: after }
-          - { case: stop, label: after, try: 2 }
-          - { case: flags, label: after }
-          - { case: close, label: before }
-          - { case: close, label: after }
+          - { case: quiet, label: before }
+          - { case: quiet, label: before, try: 2 }
+          - { case: quiet, label: after }
+          - { case: quiet, label: after, try: 2 }
     steps:
       - uses: actions/checkout@v4
       - env:
@@ -39,7 +39,7 @@ jobs:
       - shell: pwsh
         run: |
           switch ('${{ matrix.case }}') {
-            { $_ -in 'commit', 'hung', 'flags', 'stop', 'close' } { ./prove67.ps1 -Case $_ -Exe dist/kairosd.exe -Label ${{ matrix.label }} }
+            { $_ -in 'commit', 'hung', 'flags', 'stop', 'close', 'quiet' } { ./prove67.ps1 -Case $_ -Exe dist/kairosd.exe -Label ${{ matrix.label }} }
             'awake' { ./prove-awake.ps1 }
             default { ./held.ps1 -Case $_ -Exe dist/kairosd.exe -Label ${{ matrix.label }} }
           }
