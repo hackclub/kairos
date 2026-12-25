@@ -66,19 +66,26 @@ Set-Content "$settings\settings.json" '{ "security.workspace.trust.enabled": fal
 
 function Open-Code { & $code --remote "wsl+$D" --goto /home/tester/wsl-editor-demo/src/main.py:2 /home/tester/wsl-editor-demo; Start-Sleep 90 }
 function Close-Code { Get-Process Code -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 5 }
-# Needs a desktop that takes key presses. If the window check fails, nothing below it means anything.
+Add-Type -Namespace U -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr w, out uint p);'
+function Front { $p = 0; [void][U.Win]::GetWindowThreadProcessId([U.Win]::GetForegroundWindow(), [ref]$p); Get-Process -Id $p -ErrorAction SilentlyContinue }
+function Lines { [int](Bash 'tester' 'wc -l < ~/wsl-editor-demo/src/main.py') }
+# Needs a desktop that takes key presses. If the lines didn't reach the file, nothing below it means anything.
 function Type-Lines([string]$Name) {
     $shell = New-Object -ComObject WScript.Shell
     $win = Get-Process Code -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
     Write-Host "window: $($win.Id) '$($win.MainWindowTitle)' activated: $($win -and $shell.AppActivate($win.Id))"
     Start-Sleep 2
     $shell.SendKeys('^{END}')
+    $had = Lines
     foreach ($i in 1..3) {
+        $front = Front
+        if ($front.Id -ne $win.Id) { Write-Host "in front instead of VS Code: $($front.ProcessName) '$($front.MainWindowTitle)'"; [void]$shell.AppActivate($win.Id); Start-Sleep 1 }
         foreach ($c in "${Name}$i = $i".ToCharArray()) { $shell.SendKeys("$c"); Start-Sleep -Milliseconds 120 }
         $shell.SendKeys('{ENTER}'); $shell.SendKeys('^s'); Start-Sleep 45
     }
     Start-Sleep 130
     $shell.SendKeys('{ENTER}'); $shell.SendKeys('^s'); Start-Sleep 40
+    Check "typing reached the file ($Name)" ((Lines) - $had -ge 4)
 }
 
 # First connect: the server downloads and Kairos sets the distro up. Nothing changes for this server.
@@ -98,14 +105,16 @@ $ext = Bash 'tester' 'ls ~/.vscode-server/extensions'
 Check 'the plugin went in' ($ext -match 'hackatime-time-tracker')
 $flashes = "$out\flashes.txt"
 $watch = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$PWD\flashes.ps1", $flashes -WindowStyle Hidden -PassThru
-Start-Sleep 5
+foreach ($i in 1..60) { if ((Get-Content $flashes -ErrorAction SilentlyContinue) -match '^watching') { break }; Start-Sleep 1 }
 # A window of our own first, or an empty list would prove nothing.
-Start-Process conhost.exe -ArgumentList 'cmd.exe /c title watched & timeout 2' -Wait
-Check 'the watcher sees a console window' (Test-Path $flashes)
+$early = @(Get-Content $flashes -ErrorAction SilentlyContinue).Count
+Start-Process conhost.exe -ArgumentList 'cmd.exe /c title watched & ping -n 4 127.0.0.1' -Wait
+Check 'the watcher sees a console window' (@(Get-Content $flashes -ErrorAction SilentlyContinue).Count -gt $early)
 $before = @(Get-Content $flashes -ErrorAction SilentlyContinue).Count
 Type-Lines 'typed'
 $new = @(Get-Content $flashes -ErrorAction SilentlyContinue | Select-Object -Skip $before)
 Check 'no console window flashed' (-not $watch.HasExited -and $new.Count -eq 0)
+$new | Write-Host
 $watch | Stop-Process -Force -ErrorAction SilentlyContinue
 $beats = Beats
 $beats | ForEach-Object { "$($_.at) $($_.project) $($_.path) write=$($_.write) $($_.editor) line=$($_.cursor.line)/$($_.cursor.lines)" } | Tee-Object "$out\beats.txt"

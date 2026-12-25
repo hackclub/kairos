@@ -10,6 +10,7 @@ public static class Flashes {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int n);
   public static void Watch(string path) {
     var seen = new HashSet<IntPtr>();
+    var first = true;
     while (true) {
       EnumWindows((w, l) => {
         if (!IsWindowVisible(w) || seen.Contains(w)) return true;
@@ -21,6 +22,8 @@ public static class Flashes {
         File.AppendAllText(path, DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + name + " " + t + "\n");
         return true;
       }, IntPtr.Zero);
+      if (first) File.AppendAllText(path, "watching\n");
+      first = false;
       Thread.Sleep(10);
     }
   }
