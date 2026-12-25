@@ -782,7 +782,7 @@ fn testing_labels_exclusion_counts_and_frames_do_not_change_credit() {
                 let ts = rng.range(lo, hi);
                 let shown = sorted.iter().take_while(|e| e.ts <= ts).filter(|e| matches!(e.kind, Kind::Focus { .. })).last();
                 if let Some(Event { project, kind: Kind::Focus { class: Class::Testing, app, .. }, .. }) = shown {
-                    more.push(Event::new(ts, project.clone(), Kind::Focus { class: Class::Testing, app: *app, testing: Some(Testing::Runtime) }));
+                    more.push(Event::new(ts, project.clone(), Kind::Focus { class: Class::Testing, app: *app, testing: Some(Testing::Runtime), editor: None }));
                 }
                 more.push(Event::new(rng.range(lo, hi), None, Kind::Exclusions { count: rng.below(4) as u32 }));
                 let project = sorted.get(rng.below(sorted.len().max(1))).and_then(|e| e.project.clone());

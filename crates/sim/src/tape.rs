@@ -48,7 +48,7 @@ impl Tape {
     }
 
     pub fn focus(&mut self, ts: f64, class: Class, project: Option<&str>) {
-        self.at(ts, project, Kind::Focus { class, app: None, testing: None });
+        self.at(ts, project, Kind::Focus { class, app: None, testing: None, editor: None });
     }
 
     pub fn touch(&mut self, a: f64, b: f64) {

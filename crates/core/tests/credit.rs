@@ -13,7 +13,7 @@ fn ev(ts: f64, project: Option<&str>, kind: Kind) -> Event {
 }
 
 fn focus(ts: f64, class: Class, project: Option<&str>) -> Event {
-    ev(ts, project, Kind::Focus { class, app: None, testing: None })
+    ev(ts, project, Kind::Focus { class, app: None, testing: None, editor: None })
 }
 
 fn present(ts: f64) -> Event {
@@ -394,7 +394,7 @@ fn new_focus_classes_round_trip_and_old_logs_parse() {
     ] {
         let text = serde_json::to_string(&focus(1.0, class, None)).unwrap();
         assert!(text.contains(&format!("\"class\":\"{name}\"")), "{text}");
-        assert_eq!(serde_json::from_str::<Event>(&text).unwrap().kind, Kind::Focus { class, app: None, testing: None });
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap().kind, Kind::Focus { class, app: None, testing: None, editor: None });
     }
     let old = r#"{"v":1,"ts":1.0,"kind":"focus","class":"browser_unknown","prev":"","hash":""}"#;
     assert!(serde_json::from_str::<Event>(old).is_ok());
@@ -537,7 +537,7 @@ fn unknown_kinds_and_classes_still_parse() {
     let e: Event = serde_json::from_str(r#"{"v":1,"ts":5.0,"kind":"hologram","depth":3,"prev":"","hash":""}"#).unwrap();
     assert_eq!(e.kind, Kind::Unknown);
     let f: Event = serde_json::from_str(r#"{"v":1,"ts":5.0,"kind":"focus","class":"vr_headset","prev":"","hash":""}"#).unwrap();
-    assert_eq!(f.kind, Kind::Focus { class: Class::Unknown, app: None, testing: None });
+    assert_eq!(f.kind, Kind::Focus { class: Class::Unknown, app: None, testing: None, editor: None });
 }
 
 #[test]
@@ -900,7 +900,7 @@ fn v16_a_prompt_typed_in_an_agent_terminal_that_shows_no_project_fits_it() {
 
 // T3 Code in front from 0 showing `shows`, the person's input every second for `typing` seconds.
 fn in_t3_code(shows: Option<&str>, typing: u32) -> Vec<Event> {
-    let mut events = vec![ev(0.0, shows, Kind::Focus { class: Class::AgentApp, app: Some(App::T3Code), testing: None })];
+    let mut events = vec![ev(0.0, shows, Kind::Focus { class: Class::AgentApp, app: Some(App::T3Code), testing: None, editor: None })];
     let inputs = active(0.0, typing);
     events.extend((1..=10).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
     events
@@ -938,7 +938,7 @@ fn v17_needs_the_app_in_front_with_input_just_before_the_prompt() {
     nothing(&in_t3_code(None, 100), on_the_server(None), "not from the app: a terminal there, an agent, a phone");
     nothing(&in_t3_code(None, 100), on_the_server(Some(App::CodexApp)), "another app");
     let mut codex = in_t3_code(None, 100);
-    codex[0] = ev(0.0, None, Kind::Focus { class: Class::AgentApp, app: Some(App::CodexApp), testing: None });
+    codex[0] = ev(0.0, None, Kind::Focus { class: Class::AgentApp, app: Some(App::CodexApp), testing: None, editor: None });
     nothing(&codex, on_the_server(T3), "another app in front");
     // Its reply can't be read while the window shows a project of this device.
     let other = credit_v17(&in_t3_code(Some("x/y"), 100), &[on_the_server(T3)]);
@@ -1034,7 +1034,7 @@ fn v17_counts_a_session_two_devices_have_once() {
 #[test]
 fn v17_credit_in_another_window_does_not_say_what_t3_code_shows() {
     // Typed in an editor's project window on both sides of a stretch in T3 Code.
-    let work = |t: f64, class, app| ev(t, if app == T3 { None } else { Some("o/r") }, Kind::Focus { class, app, testing: None });
+    let work = |t: f64, class, app| ev(t, if app == T3 { None } else { Some("o/r") }, Kind::Focus { class, app, testing: None, editor: None });
     let mut events = vec![work(0.0, Class::AgentTerminal, None), work(110.0, Class::AgentApp, T3), work(190.0, Class::AgentTerminal, None)];
     let inputs = active(0.0, 600);
     events.extend((1..=10).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
@@ -1253,7 +1253,7 @@ fn v9_is_the_live_rule() {
 // An agent app window in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a
 // 35 word prompt for o/r its log says was typed in the Codex app, and a 230 word reply 100 s later read in the window.
 fn in_the_codex_app(t0: f64, front: App, shows: Option<&str>, typing: u32) -> Vec<Event> {
-    let mut events = vec![ev(t0, shows, Kind::Focus { class: Class::AgentApp, app: Some(front), testing: None })];
+    let mut events = vec![ev(t0, shows, Kind::Focus { class: Class::AgentApp, app: Some(front), testing: None, editor: None })];
     let inputs = active(t0, typing);
     events.extend((1..=10).map(|m| t0 + 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
     events.push(ev(t0 + 100.0, Some("o/r"), Kind::Prompt { words: 35, pasted: false, model: None, session: "app".into(), shape: None, version: None, via: Some(App::CodexApp), permissions: None, text_hash: None, sent: None, sent_from: None }));
@@ -2260,7 +2260,7 @@ fn a_name_from_renames_does_not_change_which_reply_is_read() {
     };
     let t3 = Some(App::T3Code);
     let mut events = vec![
-        ev(0.0, None, Kind::Focus { class: Class::AgentApp, app: t3, testing: None }),
+        ev(0.0, None, Kind::Focus { class: Class::AgentApp, app: t3, testing: None, editor: None }),
         sent(30.0, "b", t3),
         sent(40.0, "c", t3),
         edit_in(45.0, "c", Some("ada/snake")),

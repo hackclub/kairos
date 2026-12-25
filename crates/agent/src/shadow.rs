@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
-use kairos_core::event::{Event, Kind};
+use kairos_core::event::{Event, Kind, NoRelay};
 use kairos_core::paths::API_PORT;
 use kairos_core::wakatime::{self, Points};
 use kairos_core::wakatime_cli;
@@ -129,11 +129,13 @@ pub fn spawn(shadow: Arc<Shadow>, data: PathBuf, bound: Arc<AtomicBool>, tx: Sen
             }
             let cli = wakatime_cli::find();
             let bound_now = bound.load(Ordering::Relaxed);
+            let why = no_relay(&data, bound_now, wakatime::config_path().as_deref());
             let seen = Kind::WakatimeSetup {
-                relay: bound_now && relaying(&data),
+                relay: why.is_none(),
                 cli: cli.as_deref().and_then(|c| versions.of(c)),
                 shadow: bound_now && cli.is_some() && failed.is_none(),
                 ai_sync: wakatime::config_path().and_then(|p| wakatime::ai_sync(&p)),
+                why,
             };
             if setup.as_ref().is_none_or(|(s, at): &(Kind, Instant)| *s != seen || at.elapsed() >= SETUP_AGAIN) {
                 let _ = tx.send(Msg::Event(Event::new(now(), None, seen.clone())));
@@ -169,12 +171,24 @@ fn install_retry(failures: u32) -> Duration {
     INSTALL_RETRY.saturating_mul(1 << failures.saturating_sub(1).min(6)).min(INSTALL_RETRY_MAX)
 }
 
-/// Whether editor heartbeats reach Kairos: it holds the config wakatime-cli reads and that still points here.
-fn relaying(data: &Path) -> bool {
-    let (Some(s), Some(config)) = (wakatime::state(data), wakatime::config_path()) else {
-        return false;
+/// Why editor heartbeats don't reach Kairos, none when they do: kairosd has the port, holds the config wakatime-cli reads
+/// and that still points here.
+fn no_relay(data: &Path, bound: bool, config: Option<&Path>) -> Option<NoRelay> {
+    if !bound {
+        return Some(NoRelay::Port);
+    }
+    let Some(s) = wakatime::state(data) else {
+        return Some(if wakatime::parked(data) { NoRelay::Parked } else { NoRelay::NotHeld });
     };
-    s.config == config && matches!(wakatime::points(&config), Ok(Points::Kairos))
+    let Some(config) = config.filter(|c| *c == s.config) else {
+        return Some(NoRelay::OtherPath);
+    };
+    match wakatime::points(config) {
+        Ok(Points::Kairos) => None,
+        Ok(_) if wakatime::emptied(config) => Some(NoRelay::Emptied),
+        Ok(_) => Some(NoRelay::Elsewhere),
+        Err(_) => Some(NoRelay::Unreadable),
+    }
 }
 
 pub(crate) fn run(dir: &Path, cli: &Path, url: &str, key: &str, claude: Option<&Path>) -> Result<()> {
@@ -266,6 +280,41 @@ fn version(cli: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_editor_heartbeats_dont_come_through_kairos() {
+        let dir = std::env::temp_dir().join(format!("kairos-shadow-relay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join(".wakatime.cfg");
+        let hackatime = "[settings]\napi_url = https://hackatime.hackclub.com/api/hackatime/v1\napi_key = 00000000-0000-4000-8000-000000000000\n";
+        let why = |bound| no_relay(&dir, bound, Some(&config));
+        assert_eq!(why(true), Some(NoRelay::NotHeld));
+        fs::write(&config, hackatime).unwrap();
+        wakatime::take(&dir, &config).unwrap();
+        assert_eq!(why(true), None);
+        assert_eq!(why(false), Some(NoRelay::Port));
+        assert_eq!(no_relay(&dir, true, Some(&dir.join("other.cfg"))), Some(NoRelay::OtherPath));
+        assert_eq!(no_relay(&dir, true, None), Some(NoRelay::OtherPath));
+        for (text, expected) in [
+            (hackatime, NoRelay::Elsewhere),
+            ("[settings]\napi_key = 00000000-0000-4000-8000-000000000000\n", NoRelay::Elsewhere),
+            ("[settings]\ndebug = true\n", NoRelay::Emptied),
+        ] {
+            fs::write(&config, text).unwrap();
+            assert_eq!(why(true), Some(expected), "{text}");
+        }
+        fs::remove_file(&config).unwrap();
+        assert_eq!(why(true), Some(NoRelay::Emptied));
+        fs::create_dir(&config).unwrap();
+        assert_eq!(why(true), Some(NoRelay::Unreadable));
+        fs::remove_dir(&config).unwrap();
+        fs::write(&config, hackatime).unwrap();
+        wakatime::take(&dir, &config).unwrap();
+        wakatime::park(&dir).unwrap();
+        assert_eq!(why(true), Some(NoRelay::Parked));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_run_is_told_of_a_claude_folder_wakatime_cli_wouldnt_read() {

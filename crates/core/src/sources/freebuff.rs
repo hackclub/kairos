@@ -702,10 +702,10 @@ mod tests {
         fs::write(chat.join(MESSAGES), &full[..full.len() / 2]).unwrap();
         fs::write(chat.join(format!("{MESSAGES}.4242.0b1c9e.tmp")), &full).unwrap();
         assert!(src.poll().is_empty());
-        assert_eq!(src.health(), Health { read: 1, unreadable: 1 });
+        assert_eq!(src.health(), Health { read: 1, unreadable: 1, ..Default::default() });
         fs::write(chat.join(MESSAGES), &full).unwrap();
         assert_eq!(names(&src.poll()), ["prompt", "reply_done"]);
-        assert_eq!(src.health(), Health { read: 2, unreadable: 0 });
+        assert_eq!(src.health(), Health { read: 2, unreadable: 0, ..Default::default() });
 
         msgs.push(json!({ "id": "user-soon", "variant": "user", "content": "a bubble with a name the reader can't date" }));
         msgs.push(json!(42));
@@ -715,7 +715,7 @@ mod tests {
         let out = src.poll();
         assert_eq!(names(&out), ["prompt", "reply_done"]);
         assert_eq!(out[1].ts, t0 + 55.0);
-        assert_eq!(src.health(), Health { read: 4, unreadable: 2 });
+        assert_eq!(src.health(), Health { read: 4, unreadable: 2, ..Default::default() });
         let _ = fs::remove_dir_all(&dir);
     }
 

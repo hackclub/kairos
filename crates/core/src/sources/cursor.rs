@@ -811,10 +811,10 @@ mod tests {
         assert!(src.poll().is_empty());
         f.user("c1", "b1", now() + 1.0, "please fix the failing parser test now");
         src.poll();
-        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 0 });
+        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 0, ..Default::default() });
         f.c.execute_batch("ALTER TABLE cursorDiskKV RENAME TO somethingElse").unwrap();
         src.poll();
-        assert_eq!(src.health(), super::super::Health { read: 0, unreadable: 1 });
+        assert_eq!(src.health(), super::super::Health { read: 0, unreadable: 1, ..Default::default() });
     }
 
     #[test]

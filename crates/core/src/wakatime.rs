@@ -468,6 +468,14 @@ pub fn points(path: &Path) -> Result<Points> {
     })
 }
 
+/// Neither `api_url` nor `api_key` (or no file), which [`repoint`] leaves alone.
+pub fn emptied(path: &Path) -> bool {
+    read(path).is_ok_and(|t| {
+        let t = t.unwrap_or_default();
+        get(&t, "api_url").is_none() && get(&t, "api_key").is_none()
+    })
+}
+
 pub fn take(data: &Path, path: &Path) -> Result<()> {
     let _lock = lock(data)?;
     unmark_parked(data)?;

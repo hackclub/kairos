@@ -71,7 +71,7 @@ fn renamed_mid_turn(t: f64) -> Chain {
     let mut chain = Chain::default();
     let edit = |path: &str| Kind::AgentEdit { session: "s1".into(), path: path.into(), added: 1, removed: 0 };
     let present = |chain: &mut Chain, minute: i32| chain.push(t + 60.0 * f64::from(minute), None, Kind::Present { input: Some("f".repeat(15)), keys: None, injected: None });
-    chain.push(t, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None });
+    chain.push(t, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None, editor: None });
     present(&mut chain, 1);
     chain.push_from(t + 100.0, None, "claude-code", Kind::Prompt { words: 20, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None });
     chain.push_from(t + 105.0, None, "claude-code", Kind::AgentStart { session: "s1".into() });

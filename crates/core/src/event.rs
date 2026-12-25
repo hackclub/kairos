@@ -1,6 +1,7 @@
 //! A device's record of focus time. Hack Club programs read it when they give out prizes, so events come only from what
 //! the recorder saw.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -167,6 +168,40 @@ pub enum Ask {
     Unknown,
 }
 
+/// Why editor heartbeats don't come through Kairos. Only these names leave the computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoRelay {
+    /// The API port isn't kairosd's.
+    Port,
+    /// Kairos gave the config back and hasn't taken it again.
+    Parked,
+    NotHeld,
+    /// The config Kairos holds isn't the one this process's wakatime-cli would read.
+    OtherPath,
+    /// No `api_url` and no `api_key`.
+    Emptied,
+    Elsewhere,
+    Unreadable,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The only kinds of skipped session a reader event names. A harness lets any program put its own text where the kind goes,
+/// so that text is never sent.
+pub const SKIPPED_KINDS: [&str; 10] = [
+    "thread:subagent",
+    "thread:guardian_review",
+    "thread:memory_consolidation",
+    "thread:tui_side_chat",
+    "thread:other",
+    "source:exec",
+    "source:custom",
+    "source:internal",
+    "source:subagent",
+    "source:other",
+];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
@@ -238,6 +273,9 @@ pub enum Kind {
         app: Option<App>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         testing: Option<Testing>,
+        /// For an editor window with no project, its entry in kairosd's own list of editors.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        editor: Option<String>,
     },
     /// `input` is 15 hex digits of a u64 whose bit i is set when there was input in the second [ts - 60 + i, ts - 59 + i).
     /// `keys` is the same for key presses on a keyboard, and `injected` for input a program made (X11's XTEST devices).
@@ -351,6 +389,9 @@ pub enum Kind {
         shadow: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ai_sync: Option<bool>,
+        /// Set when `relay` is false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<NoRelay>,
     },
     /// The project root `from` now resolves to the event's project (a remote was added or the repo renamed), so the server can keep the earlier time with it.
     ProjectAlias {
@@ -382,6 +423,12 @@ pub enum Kind {
     Reader {
         read: u64,
         unreadable: u64,
+        /// Sessions with new lines that the reader left out as not a person's, by kind (`SKIPPED_KINDS`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        skipped: BTreeMap<String, u64>,
+        /// Seconds the slowest pass over all readers took, when it was slow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        longest_pass: Option<u64>,
     },
     /// Uploads failed this many times, the first at `since`, before one went through just now.
     Uploads {
@@ -747,4 +794,50 @@ pub fn log_files(dir: &Path) -> Vec<std::path::PathBuf> {
         .collect();
     files.sort();
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_from_before_the_newer_facts_keep_their_hash() {
+        for line in [
+            r#"{"v":1,"ts":10.0,"kind":"focus","class":"editor"}"#,
+            r#"{"v":1,"ts":10.0,"kind":"wakatime_setup","relay":false}"#,
+            r#"{"v":1,"ts":10.0,"harness":"codex","kind":"reader","read":3,"unreadable":0}"#,
+        ] {
+            let mut e: Event = serde_json::from_str(line).unwrap();
+            e.seal(GENESIS);
+            let mut kept: Value = serde_json::from_str(line).unwrap();
+            kept["prev"] = GENESIS.into();
+            kept["hash"] = e.hash.into();
+            verify_chain([kept.to_string().as_str()].into_iter(), Some(GENESIS)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_newer_facts_survive_a_round_trip() {
+        let skipped = BTreeMap::from([("source:custom".to_string(), 2), ("thread:subagent".to_string(), 1)]);
+        let mut prev = GENESIS.to_string();
+        let lines: Vec<String> = [
+            (Kind::Focus { class: Class::Editor, app: None, testing: None, editor: Some("code".into()) }, r#""editor":"code""#),
+            (Kind::WakatimeSetup { relay: false, cli: None, shadow: false, ai_sync: None, why: Some(NoRelay::OtherPath) }, r#""why":"other_path""#),
+            (Kind::Reader { read: 3, unreadable: 0, skipped, longest_pass: Some(7) }, r#""skipped":{"source:custom":2,"thread:subagent":1},"longest_pass":7"#),
+        ]
+        .into_iter()
+        .map(|(kind, json)| {
+            let mut e = Event::new(10.0, None, kind);
+            e.seal(&prev);
+            prev = e.hash.clone();
+            let line = serde_json::to_string(&e).unwrap();
+            assert!(line.contains(json), "{line}");
+            assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), e);
+            line
+        })
+        .collect();
+        verify_chain(lines.iter().map(String::as_str), Some(GENESIS)).unwrap();
+        let newer: Kind = serde_json::from_str(r#"{"kind":"wakatime_setup","relay":false,"why":"something_new"}"#).unwrap();
+        assert!(matches!(newer, Kind::WakatimeSetup { why: Some(NoRelay::Unknown), .. }));
+    }
 }

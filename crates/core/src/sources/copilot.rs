@@ -364,10 +364,10 @@ mod tests {
         assert!(src.poll().is_empty());
         dir.append(&line(json!({ "kind": 0, "v": { "version": 3, "sessionId": "s1", "requests": [] } })));
         src.poll();
-        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 0 });
+        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 0, ..Default::default() });
         fs::write(dir.session(), "a format from the future\n").unwrap();
         src.poll();
-        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 1 });
+        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 1, ..Default::default() });
     }
 
     #[test]

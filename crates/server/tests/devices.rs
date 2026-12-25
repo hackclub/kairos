@@ -335,7 +335,7 @@ async fn ingest_rejects_broken_chains_and_bad_times() {
 
     let mut future = Chain::default();
     let later = kairos_server::util::now() + 86_400.0;
-    future.push(later, Some("acme/app"), Kind::Focus { class: Class::Editor, app: None, testing: None });
+    future.push(later, Some("acme/app"), Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None });
     let res = upload(&app, &token, future.take()).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
     assert_eq!(res.json()["error"], "bad_ts");
@@ -539,7 +539,7 @@ async fn a_device_reaches_far_behind_what_it_already_sent_only_a_few_times() {
     let uid = user_id(&app, "ada").await;
     let events = "SELECT count(*) FROM events e JOIN devices d ON d.id = e.device_id WHERE d.user_id = $1";
     let now = kairos_server::util::now();
-    let focus = || Kind::Focus { class: Class::Editor, app: None, testing: None };
+    let focus = || Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None };
 
     let mut chain = Chain::default();
     chain.editing("acme/app", now - 600.0, now - 300.0);
@@ -611,7 +611,7 @@ async fn t3_code_and_a_pi(app: &TestApp, name: &str, ahead: f64, pi_first: bool)
     let (laptop, pi) = (b.pair("laptop").await, b.pair("pi").await);
     let t0 = kairos_server::util::now().floor() - 1800.0;
     let mut here = Chain::default();
-    here.push(t0, None, Kind::Focus { class: Class::AgentApp, app: Some(App::T3Code), testing: None });
+    here.push(t0, None, Kind::Focus { class: Class::AgentApp, app: Some(App::T3Code), testing: None, editor: None });
     // Input in every second of the first two minutes.
     for m in 1..=10 {
         let input = if m <= 2 { "fffffffffffffff" } else { "000000000000000" };
@@ -648,5 +648,60 @@ async fn a_prompt_typed_in_t3_code_counts_when_its_agent_runs_on_another_device(
         let of = |class: &str| days.iter().filter(|d| d.1 == "ada/bot" && d.2 == class).map(|d| d.3).sum::<f64>();
         assert!((of("typing") - 60.0).abs() < 1.0 && (of("reading") - 180.0).abs() < 1.0, "clock {ahead}, pi first {pi_first}: {days:?}");
     }
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn facts_about_a_devices_trouble_are_stored_and_read_back_without_earning_anything() {
+    use kairos_core::event::NoRelay;
+
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let token = b.pair("laptop").await;
+    let uid = user_id(&app, "ada").await;
+    let now = kairos_server::util::now();
+    let skipped = |k: &str| [(k.to_string(), 2), ("source:exec".to_string(), 1)].into_iter().collect();
+    let focus = |editor: &str| Kind::Focus { class: Class::Editor, app: None, testing: None, editor: Some(editor.into()) };
+
+    let mut chain = Chain::default();
+    chain.push(now - 600.0, Some("acme/app"), focus("code"));
+    chain.push(now - 599.0, None, Kind::WakatimeSetup { relay: false, cli: None, shadow: false, ai_sync: None, why: Some(NoRelay::Emptied) });
+    chain.push_from(now - 598.0, None, "codex", Kind::Reader { read: 3, unreadable: 0, skipped: skipped("thread:subagent"), longest_pass: Some(9) });
+    chain.push_from(now - 597.0, None, "codex", Kind::Reader { read: 1, unreadable: 0, skipped: skipped("thread:acme"), longest_pass: None });
+    chain.push(now - 596.0, Some("acme/app"), focus("Acme Editor"));
+    for i in 1..=5 {
+        chain.push(now - 596.0 + f64::from(i) * 60.0, None, Kind::Present { input: None, keys: None, injected: None });
+    }
+    let sent = chain.events.len();
+    let res = upload(&app, &token, chain.take()).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+
+    let c = app.st.pool.get().await.unwrap();
+    let device: i64 = c.query_one("SELECT id FROM devices WHERE user_id = $1", &[&uid]).await.unwrap().get(0);
+    let (events, _) = kairos_server::credit::load(&**c, device, uid, 0.0, now).await.unwrap();
+    assert_eq!(events.len(), sent, "none is lost in the rebuild");
+    let facts: Vec<String> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::Focus { editor, .. } => Some(format!("{editor:?}")),
+            Kind::WakatimeSetup { why, .. } => Some(format!("{why:?}")),
+            Kind::Reader { skipped, longest_pass, .. } => Some(format!("{skipped:?} {longest_pass:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            r#"Some("code")"#,
+            "Some(Emptied)",
+            r#"{"source:exec": 1, "thread:subagent": 2} Some(9)"#,
+            r#"{"source:exec": 1} None"#,
+            "None",
+        ]
+    );
+    drop(c);
+    let total: f64 = day_seconds(&app, uid).await.iter().map(|d| d.3).sum();
+    assert!(total > 200.0, "{total}");
     app.finish().await;
 }
