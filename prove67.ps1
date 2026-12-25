@@ -54,17 +54,34 @@ if ($Case -eq 'commit') {
     if ($diffs.Count -lt 1 -or $diffs[0].added -ne 2 -or $diffs[0].files -ne 1 -or $diffs[0].project -ne 'ada/proj-demo') { $bad += 'diff' }
     if (Select-String -Path "$env:KAIROS_DIR\*" -Pattern 'must not leave' -Quiet -ErrorAction SilentlyContinue) { $bad += 'commit message written' }
 }
-if ($Case -eq 'flags') {
-    # Kairos knows a repo in the distro, which is then stopped with only a debug shell open.
-    Start-Kairos
+if ($Case -in 'flags', 'stop', 'close') {
+    # A distro Kairos knows a repo in is shut down (stop), with a debug shell opened after (flags), or its terminal is
+    # just closed (close). Every process start is written down to see who starts it again.
+    $log = Join-Path $env:RUNNER_TEMP 'starts.txt'
+    Register-CimIndicationEvent -ClassName Win32_ProcessStartTrace -SourceIdentifier starts | Out-Null
+    if ($Label -ne 'without') { Start-Kairos }
     & wsl.exe -d $D -u tester -- bash /home/tester/work.sh | Out-Null
-    & wsl.exe --terminate $D; Start-Sleep 3
-    $i = [System.Diagnostics.ProcessStartInfo]::new('wsl.exe', '--debug-shell'); $i.UseShellExecute = $false; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
-    $p = [System.Diagnostics.Process]::Start($i); $up = 0
-    foreach ($t in 1..20) { Start-Sleep 2; if (Running) { $up++ } }
-    Write-Host "RESULT $Label flags: debug shell open=$(-not $p.HasExited), distro running in $up of 20 looks"
-    if ($p.HasExited -or $up) { $bad += 'distro started' }
-    if (-not $p.HasExited) { $p.Kill($true) }
+    $t0 = Get-Date
+    if ($Case -ne 'close') { & wsl.exe --terminate $D }
+    if ($Case -eq 'flags') {
+        Start-Sleep 3
+        $i = [System.Diagnostics.ProcessStartInfo]::new('wsl.exe', '--debug-shell'); $i.UseShellExecute = $false; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
+        $p = [System.Diagnostics.Process]::Start($i)
+    }
+    $was = 'x'; $upAt = 0
+    while (((Get-Date) - $t0).TotalSeconds -lt 45) {
+        $r = Running
+        if ($r -ne $was) { Write-Host "RESULT $Label ${Case} +$([math]::Round(((Get-Date) - $t0).TotalSeconds, 1))s running=[$r]"; $was = $r; if ($r) { $upAt++ } }
+        Start-Sleep -Milliseconds 300
+    }
+    $names = @{}; Get-Process | ForEach-Object { $names[[int]$_.Id] = $_.ProcessName }
+    Get-Event -SourceIdentifier starts | ForEach-Object {
+        $n = $_.SourceEventArgs.NewEvent; $names[[int]$n.ProcessID] = $n.ProcessName
+        $at = ($_.TimeGenerated - $t0).TotalSeconds
+        if ($at -gt -8 -and $n.ProcessName -match 'wsl' -and $names[[int]$n.ParentProcessID] -notmatch 'pwsh') { Write-Host "RESULT   +$([math]::Round($at, 1))s $($n.ProcessName) from $($names[[int]$n.ParentProcessID])" }
+    }
+    if ($Case -ne 'close' -and $upAt) { $bad += 'distro started' }
+    if ($p -and -not $p.HasExited) { $p.Kill($true) }
 }
 if ($Case -eq 'hung') {
     Add-Type -Namespace K -Name W -MemberDefinition @'
