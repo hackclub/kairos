@@ -402,7 +402,7 @@ fn exec_args(s: &str) -> Option<(String, Option<String>)> {
             (r[..n].to_string(), &r[n..])
         };
         r = rest.trim_start().strip_prefix(':')?.trim_start();
-        if r.starts_with(['"', '\'']) {
+        if r.starts_with(['"', '\'', '`']) {
             let (v, rest) = js_string(r)?;
             match key.as_str() {
                 "cmd" => cmd = Some(v),
@@ -427,6 +427,10 @@ fn js_string(s: &str) -> Option<(String, &str)> {
     while let Some((i, c)) = chars.next() {
         if c == quote {
             return Some((out, &s[i + 1..]));
+        }
+        // A template that fills something in: what ran isn't in the script.
+        if quote == '`' && c == '$' && s[i + 1..].starts_with('{') {
+            return None;
         }
         if c != '\\' {
             out.push(c);
@@ -1444,6 +1448,11 @@ mod tests {
 
         let bare = exec_call("x2", "const r = await tools.exec_command({cmd: 'git commit -m \"it\\'s done\"', workdir: \"/w/q\"});\ntext(r.output);");
         assert_eq!(commits(&run(&[META, START, CTX, USER, &bare, &exec_result("x2", &[printed])])), [("abc1234".into(), Some("/w/q".into()))]);
+
+        let backticks = exec_call("x5", "const r = await tools.exec_command({cmd:`git commit -m 'add \\`x\\` for $5'`, workdir:\"/w/q\"});\ntext(r.output);");
+        assert_eq!(commits(&run(&[META, START, CTX, USER, &backticks, &exec_result("x5", &[printed])])), [("abc1234".into(), Some("/w/q".into()))]);
+        let filled = exec_call("x6", "const r = await tools.exec_command({cmd:`cd ${dir} && git commit -m x`, workdir:\"/w/q\"});");
+        assert!(commits(&run(&[META, START, CTX, USER, &filled, &exec_result("x6", &[printed])])).is_empty(), "what was filled in is not known");
 
         let again = [META, START, CTX, USER, &call, &exec_result("x1", &[printed]), &call, &exec_result("x1", &[printed])];
         assert_eq!(commits(&run(&again)).len(), 1, "one sha is one commit");
