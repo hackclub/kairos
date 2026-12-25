@@ -38,7 +38,11 @@ enum Fail {
 /// Takes the labels off a prompt, so they are never part of what is written to the log and uploaded.
 pub fn take(e: &mut Event) -> Option<Labels> {
     match &mut e.kind {
-        Kind::Prompt { shape: Some(s), .. } => s.labels.take(),
+        Kind::Prompt { shape: Some(s), .. } => {
+            // Labels from Claude Code's prompt history saw only the typed line, so "ok" + a paste looked like a go-ahead.
+            let pasted = s.marked.as_ref().is_some_and(|m| m.pastes > 0);
+            s.labels.take().map(|l| Labels { go: l.go && !pasted, ..l })
+        }
         _ => None,
     }
 }
@@ -215,7 +219,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
 
-    use kairos_core::shape::Shape;
+    use kairos_core::shape::{Marked, Shape};
 
     use super::*;
     use crate::log::Log;
@@ -249,6 +253,16 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].hash.as_str(), rows[0].labels.question, rows[0].labels.preview.as_str()), (written.hash.as_str(), true, "why does the build fail?"));
         assert_eq!((rows[0].project.as_deref(), rows[0].harness.as_deref(), rows[0].sent), (Some("p1"), Some("claude"), false));
+    }
+
+    #[test]
+    fn a_go_ahead_with_a_paste_is_not_one() {
+        for (pastes, go) in [(0, true), (1, false)] {
+            let mut e = prompt(1.0, "ok");
+            let Kind::Prompt { shape: Some(s), .. } = &mut e.kind else { unreachable!() };
+            s.marked = Some(Marked { pastes, words: pastes * 300 });
+            assert_eq!(take(&mut e).map(|l| l.go), Some(go), "{pastes} pastes");
+        }
     }
 
     fn stub(on: bool, bodies: Arc<Mutex<Vec<String>>>) -> String {
