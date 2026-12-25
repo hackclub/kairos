@@ -149,4 +149,9 @@ if ($Case -eq 'share') {
     Write-Host "RESULT $Label ${Case}: prompts_recorded=$($prompts.Count) (1 is right) project=$($prompts.project)"
 }
 Get-Process kairosd -ErrorAction SilentlyContinue | Stop-Process -Force
+if ($Case -eq 'vscode') {
+    $ed = @($focus | Where-Object class -eq 'editor')
+    Write-Host "RESULT $Label editor: windows=$($ed.Count) with a project=$(@($ed | Where-Object project).Count)"
+    if ($Label -eq 'after' -and ($ed.Count -eq 0 -or @($ed | Where-Object project).Count)) { exit 1 }
+}
 if ($Label -eq 'after' -and $Case -ne 'share' -and $prompts.Count -ne 1) { exit 1 }

@@ -6,23 +6,45 @@ permissions:
   contents: read
   actions: read
 jobs:
-  beats:
+  wsl:
+    name: ${{ matrix.case }} ${{ matrix.label }} ${{ matrix.try }}
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        case: [windows, both]
+        include:
+          - { case: commit, label: before }
+          - { case: commit, label: after }
+          - { case: vscode, label: before }
+          - { case: vscode, label: after }
+          - { case: hung, label: before }
+          - { case: hung, label: after }
+          - { case: elevated, label: after }
+          - { case: piped, label: after }
+          - { case: awake, label: after, try: 1 }
+          - { case: awake, label: after, try: 2 }
+          - { case: awake, label: after, try: 3 }
+          - { case: flags, label: after }
     steps:
       - uses: actions/checkout@v4
       - env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: gh run download 51697495225 -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+        # before is 0.1.65, after is wsl-67
+        run: gh run download ${{ matrix.label == 'before' && '51697495225' || '51725032546' }} -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+      # The runner trusts every folder, which nobody's own computer does.
+      - shell: pwsh
+        run: git config --system --unset-all safe.directory; git config --system --get-all safe.directory; exit 0
       - uses: Vampire/setup-wsl@v7.2.0
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
           additional-packages: git
       - shell: pwsh
-        run: ./beats.ps1 -Case ${{ matrix.case }} -Exe dist/kairosd.exe
+        run: |
+          switch ('${{ matrix.case }}') {
+            { $_ -in 'commit', 'hung', 'flags' } { ./prove67.ps1 -Case $_ -Exe dist/kairosd.exe -Label ${{ matrix.label }} }
+            'awake' { ./prove-awake.ps1 }
+            default { ./held.ps1 -Case $_ -Exe dist/kairosd.exe -Label ${{ matrix.label }} }
+          }

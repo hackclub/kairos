@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 function Invoke-WslBash([string]$User, [string]$Script) {
     $Script | & wsl.exe -d Ubuntu-24.04 -u $User -- bash -c "tr -d '\r' | bash"
@@ -87,6 +87,8 @@ ts1=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"sess-p1","cwd":"/home/tester/proj","source":"cli","thread_source":"user","cli_version":"0.167.0"}}\n' "$ts1" > "$f"
 printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"one"}}\n' "$ts1" >> "$f"
 sleep 6
+cd ~/proj; printf 'a\nb\n' > src/new.rs; git add src/new.rs; git commit -q -m second; echo x >> src/main.rs
+sleep 14
 ts2=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","message":"one two"}}\n' "$ts2" >> "$f"
 f2=~/.codex/sessions/2026/12/24/rollout-2026-12-24T17-10-06-lastsec.jsonl
@@ -100,6 +102,8 @@ Start-Sleep -Seconds 10
 $rStayStopped = Get-RunningDistros
 Write-Host "10s after stopping: running=$($rStayStopped -join ',')"
 
+$git1 = @(Get-Content "$dirFix\events-*.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.kind -in 'commit', 'diff' })
+Write-Host "RESULT git asked the distro in Phase 1: $(($git1 | ForEach-Object { "$($_.kind) +$($_.added) $($_.project)" }) -join '; ')"
 $prompts1 = Read-Prompts $dirFix
 Write-Host "Prompts after Phase 1 ($($prompts1.Count)):"
 $prompts1 | Format-Table -AutoSize | Out-String | Write-Host
@@ -138,5 +142,6 @@ foreach ($expected in @(1, 2, 3, 4, 5)) {
         $ok = $false
     }
 }
+if (@($git1 | Where-Object kind -eq 'commit').Count -ne 1) { Write-Host 'FAIL: the commit made in Phase 1 is missing'; $ok = $false }
 if (-not $ok) { exit 1 }
 Write-Host "ALL CHECKS PASSED"
