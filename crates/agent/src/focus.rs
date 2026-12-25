@@ -22,6 +22,19 @@ const RECHECK_LOOKING: Duration = Duration::from_millis(500);
 /// How long a window's processes and project may take to look up on Windows, where a WSL distro's share can hang.
 const LOOK_LIMIT: Duration = Duration::from_secs(3);
 
+type Seen = (Class, Option<String>, Option<App>, Option<Testing>);
+
+// `editor` isn't compared, so on its own it makes no event.
+fn change(last: &mut Option<Seen>, state: Seen, editor: Option<&str>) -> Option<Event> {
+    if last.as_ref() == Some(&state) {
+        return None;
+    }
+    let kind = Kind::Focus { class: state.0, app: state.2, testing: state.3, editor: editor.map(str::to_string) };
+    let e = Event::new(now(), state.1.clone(), kind);
+    *last = Some(state);
+    Some(e)
+}
+
 /// Looks windows up on threads of their own, so one that hangs doesn't keep the windows after it from being seen.
 struct Looks<T> {
     stuck: Vec<(Foreground, Receiver<T>)>,
@@ -50,7 +63,7 @@ pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: 
 
 fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded, godot: godot::Handle) {
     let mut current: Option<Foreground> = None;
-    let mut last: Option<(Class, Option<String>, Option<App>, Option<Testing>)> = None;
+    let mut last: Option<Seen> = None;
     let mut recheck = RECHECK;
     let mut looks = Looks { stuck: Vec::new() };
     let mut looked: Option<Foreground> = None;
@@ -75,6 +88,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
             };
             if cfg!(windows) { looks.look(fg, LOOK_LIMIT, look) } else { Some(look()) }
         });
+        let mut editor = None;
         let state = match (&current, got) {
             // Still in front, so it stays what it was until it can be looked up again.
             (Some(fg), None) if looked.as_ref() == Some(fg) => {
@@ -125,16 +139,17 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 match (c.class, browser.current(&c.app)) {
                     (Class::BrowserUnknown, Some(tab)) => (tab.class, tab.project, None, (tab.class == Class::Testing).then_some(Testing::Localhost)),
                     (Class::AgentApp, _) => (Class::AgentApp, c.project.map(|p| p.id), app, None),
-                    (class, _) => (class, c.project.map(|p| p.id), None, c.testing),
+                    (class, _) => {
+                        editor = c.editor;
+                        (class, c.project.map(|p| p.id), None, c.testing)
+                    }
                 }
             }
         };
-        if last.as_ref() != Some(&state) {
-            let e = Event::new(now(), state.1.clone(), Kind::Focus { class: state.0, app: state.2, testing: state.3 });
+        if let Some(e) = change(&mut last, state, editor) {
             if events.send(Msg::Event(e)).is_err() {
                 return;
             }
-            last = Some(state);
         }
     }
 }
@@ -142,6 +157,17 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_editor_alone_makes_no_focus_event() {
+        let mut last = None;
+        let state = |class| (class, None, None, None);
+        let first = change(&mut last, state(Class::Editor), Some("code")).unwrap();
+        assert!(matches!(first.kind, Kind::Focus { editor: Some(e), .. } if e == "code"));
+        assert_eq!(change(&mut last, state(Class::Editor), Some("zed")), None);
+        assert_eq!(change(&mut last, state(Class::Editor), None), None);
+        assert!(change(&mut last, state(Class::Terminal), None).is_some());
+    }
 
     #[test]
     fn a_window_whose_look_hangs_does_not_hold_up_the_next_one() {

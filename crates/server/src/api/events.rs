@@ -8,7 +8,7 @@ use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use deadpool_postgres::GenericClient;
-use kairos_core::event::{verify_chain, MAX_CHANGES, MAX_PATH_LEN};
+use kairos_core::event::{verify_chain, NoRelay, MAX_CHANGES, MAX_PATH_LEN, SKIPPED_KINDS};
 use kairos_core::project::is_repo_link;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -27,6 +27,7 @@ use crate::St;
 const MAX_BATCH: usize = 5000;
 const FUTURE_SECS: f64 = 300.0;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
+const MAX_EDITOR_LEN: usize = 48;
 const GIT_DATE_SLACK: f64 = 86_400.0;
 const VIA: [&str; 7] = ["commit", "amend", "cherry_pick", "revert", "rebase", "arrived", "unknown"];
 
@@ -68,6 +69,42 @@ fn clean_changes(v: &Value) -> Option<Value> {
         .take(MAX_CHANGES)
         .collect();
     (!kept.is_empty()).then_some(Value::Array(kept))
+}
+
+/// The facts that only help explain a device's trouble, which credit never reads. A value that isn't what kairosd would
+/// send is dropped, so it can't keep the event from being read back.
+fn clean_facts(e: &mut Value) {
+    let Some(m) = e.as_object_mut() else { return };
+    let kind = m.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut keep = |key: &str, good: fn(&Value) -> bool| {
+        if m.get(key).is_some_and(|v| !good(v)) {
+            m.remove(key);
+        }
+    };
+    match kind.as_str() {
+        "wakatime_setup" => keep("why", |v| NoRelay::deserialize(v).is_ok_and(|w| w != NoRelay::Unknown)),
+        "focus" => keep("editor", |v| {
+            let name = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'+' | b'-');
+            v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= MAX_EDITOR_LEN && s.bytes().all(name))
+        }),
+        "reader" => {
+            keep("longest_pass", Value::is_u64);
+            let skipped: serde_json::Map<String, Value> = m
+                .get("skipped")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(k, v)| SKIPPED_KINDS.contains(&k.as_str()) && v.as_u64().is_some_and(|n| n > 0))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if skipped.is_empty() {
+                m.remove("skipped");
+            } else {
+                m.insert("skipped".into(), Value::Object(skipped));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Postgres can't keep a NUL inside JSON text.
@@ -134,6 +171,7 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
         if let Some(shape) = e.get_mut("shape").and_then(Value::as_object_mut) {
             shape.remove("labels");
         }
+        clean_facts(e);
     }
     let limit = now() + FUTURE_SECS;
     let mut rows = Vec::with_capacity(up.events.len());
@@ -412,7 +450,40 @@ async fn store_heartbeats(tx: &impl GenericClient, user_id: i64, events: &[Value
 
 #[cfg(test)]
 mod tests {
-    use super::repo_url;
+    use serde_json::json;
+
+    use super::{clean_facts, repo_url};
+
+    #[test]
+    fn only_what_kairosd_would_send_is_kept_of_the_newer_facts() {
+        let cleaned = |mut v: serde_json::Value| {
+            clean_facts(&mut v);
+            v
+        };
+        let good = json!({ "kind": "reader", "read": 1, "skipped": { "source:custom": 2, "thread:other": 1 }, "longest_pass": 7 });
+        assert_eq!(cleaned(good.clone()), good);
+        let bad = json!({ "kind": "reader", "read": 1, "longest_pass": "7",
+            "skipped": { "source:custom:acme": 1, "thread:acme": 2, "source:exec": "3", "source:other": 0, "thread:subagent": -1 } });
+        assert_eq!(cleaned(bad), json!({ "kind": "reader", "read": 1 }));
+        assert_eq!(cleaned(json!({ "kind": "reader", "skipped": ["source:exec"], "longest_pass": -1 })), json!({ "kind": "reader" }));
+
+        assert_eq!(cleaned(json!({ "kind": "wakatime_setup", "why": "parked" })), json!({ "kind": "wakatime_setup", "why": "parked" }));
+        for why in [json!("/home/ada"), json!("unknown"), json!(3), json!({ "parked": 1 })] {
+            assert_eq!(cleaned(json!({ "kind": "wakatime_setup", "why": why })), json!({ "kind": "wakatime_setup" }));
+        }
+
+        for name in ["code", "notepad++", "com.apple.dt.xcode"] {
+            assert_eq!(cleaned(json!({ "kind": "focus", "editor": name })), json!({ "kind": "focus", "editor": name }));
+        }
+        for name in [json!("My Editor"), json!("/usr/bin/vim"), json!("a".repeat(49)), json!(""), json!(1), json!(null)] {
+            assert_eq!(cleaned(json!({ "kind": "focus", "editor": name })), json!({ "kind": "focus" }));
+        }
+
+        let other = json!({ "kind": "heartbeat", "editor": "VS Code" });
+        assert_eq!(cleaned(other.clone()), other);
+        let asked = json!({ "kind": "answered", "why": "question" });
+        assert_eq!(cleaned(asked.clone()), asked);
+    }
 
     #[test]
     fn repo_urls() {

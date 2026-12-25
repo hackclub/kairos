@@ -330,7 +330,13 @@ impl Recorder {
         if let Some(i) = self.held.iter().position(|f| same_fact(f, &e)) {
             // Counts held from earlier add up; for the rest the newest wins.
             match (&mut e.kind, self.held.remove(i).kind) {
-                (Kind::Reader { read, unreadable }, Kind::Reader { read: r, unreadable: u }) => (*read, *unreadable) = (*read + r, *unreadable + u),
+                (Kind::Reader { read, unreadable, skipped, longest_pass }, Kind::Reader { read: r, unreadable: u, skipped: s, longest_pass: p }) => {
+                    (*read, *unreadable) = (*read + r, *unreadable + u);
+                    for (label, n) in s {
+                        *skipped.entry(label).or_default() += n;
+                    }
+                    *longest_pass = (*longest_pass).max(p);
+                }
                 (Kind::Uploads { failed, since }, Kind::Uploads { failed: f, since: s }) => (*failed, *since) = (*failed + f, since.min(s)),
                 _ => {}
             }
@@ -684,7 +690,7 @@ mod tests {
         let yesterday = today.pred_opt().unwrap();
         let m = midnight(today);
         let present = |ts: f64| Event::new(ts, None, Kind::Present { input: Some(input_bits(ts, &[ts - 30.0])), keys: None, injected: None });
-        let terminal = Kind::Focus { class: kairos_core::event::Class::Terminal, app: None, testing: None };
+        let terminal = Kind::Focus { class: kairos_core::event::Class::Terminal, app: None, testing: None, editor: None };
         let mut day = Today::from_events(
             yesterday,
             vec![present(midnight(yesterday) - 60.0), Event::new(m - 120.0, Some("o/r".into()), terminal), present(m - 60.0), present(m)],
@@ -705,7 +711,7 @@ mod tests {
     }
 
     fn focus(ts: f64, class: Class) -> Event {
-        Event::new(ts, None, Kind::Focus { class, app: None, testing: None })
+        Event::new(ts, None, Kind::Focus { class, app: None, testing: None, editor: None })
     }
 
     fn last_present_input(rec: &Recorder) -> Option<String> {
@@ -989,7 +995,8 @@ mod tests {
         use kairos_core::event::Guarded;
         let (mut rec, dir) = recorder("about-itself");
         let reader = |ts: f64, read: u64| {
-            let mut e = Event::new(ts, None, Kind::Reader { read, unreadable: 1 });
+            let skipped = [("source:exec".to_string(), read), (format!("thread:{read}"), 1)].into_iter().collect();
+            let mut e = Event::new(ts, None, Kind::Reader { read, unreadable: 1, skipped, longest_pass: (read == 10).then_some(9) });
             e.harness = Some("codex".into());
             e
         };
@@ -1013,7 +1020,10 @@ mod tests {
         );
         let Kind::Uploads { failed, since } = rec.today.events[5].kind else { panic!("not uploads") };
         assert_eq!((failed, since), (3, 1900.0));
-        assert!(matches!(rec.today.events[6].kind, Kind::Reader { read: 15, unreadable: 2 }));
+        let Kind::Reader { read, unreadable, skipped, longest_pass } = &rec.today.events[6].kind else { panic!("not a reader") };
+        assert_eq!((*read, *unreadable, *longest_pass), (15, 2, Some(9)));
+        let skipped: Vec<(&str, u64)> = skipped.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+        assert_eq!(skipped, [("source:exec", 15), ("thread:10", 1), ("thread:5", 1)]);
         let local = std::fs::read_to_string(dir.0.join(format!("local-{}.jsonl", Local::now().format("%Y-%m-%d")))).unwrap();
         assert_eq!(local.lines().map(|l| serde_json::from_str::<Event>(l).unwrap().kind.name()).collect::<Vec<_>>(), ["receipt"]);
 

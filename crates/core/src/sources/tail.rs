@@ -449,12 +449,12 @@ mod tests {
         std::fs::write(&file, "{\"old\":1}\n").unwrap();
         let mut tail = Tail::new(vec![dir.clone()], "jsonl", |_| false);
         tail.poll(|_, _| {});
-        assert_eq!(tail.health(), Health { read: 0, unreadable: 0 }, "what was there before isn't read");
+        assert_eq!(tail.health(), Health::default(), "what was there before isn't read");
         let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
         f.write_all(b"{\"a\":1}\n{\"b\":\nnot json\n\n{\"c\":[1,2]}\n{\"half\":").unwrap();
         let mut lines = 0;
         tail.poll(|_, _| lines += 1);
-        assert_eq!((lines, tail.health()), (4, Health { read: 4, unreadable: 2 }), "a line still being written waits");
+        assert_eq!((lines, tail.health()), (4, Health { read: 4, unreadable: 2, ..Health::default() }), "a line still being written waits");
         assert_eq!(tail.health(), Health::default(), "taken once");
         std::fs::remove_dir_all(&dir).unwrap();
     }

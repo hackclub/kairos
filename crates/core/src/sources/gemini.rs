@@ -329,12 +329,12 @@ mod tests {
         fs::write(chats.join("session-1.json"), json!({ "sessionId": "g1", "messages": [] }).to_string()).unwrap();
         fs::write(chats.join("session-2.jsonl"), format!("{}\n", json!({ "sessionId": "g2", "kind": "main" }))).unwrap();
         src.poll();
-        assert_eq!(src.health(), super::super::Health { read: 2, unreadable: 0 });
+        assert_eq!(src.health(), super::super::Health { read: 2, unreadable: 0, ..Default::default() });
         fs::write(chats.join("session-3.json"), "{}").unwrap();
         fs::write(chats.join("session-4.json"), "not json").unwrap();
         fs::write(chats.join("session-5.jsonl"), "a format from the future\n").unwrap();
         src.poll();
-        assert_eq!(src.health(), super::super::Health { read: 3, unreadable: 3 });
+        assert_eq!(src.health(), super::super::Health { read: 3, unreadable: 3, ..Default::default() });
         let _ = fs::remove_dir_all(&dir);
     }
 

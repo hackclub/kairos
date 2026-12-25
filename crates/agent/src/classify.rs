@@ -278,6 +278,13 @@ pub fn is_editor_app(name: &str, wclass: &str) -> bool {
     is_one_of(EDITORS, name) || is_one_of(EDITORS, wclass) || wclass.starts_with("jetbrains-")
 }
 
+/// Only a whole match, and the list's own spelling, so nothing else of a program's name or a window's class is sent.
+fn listed_editor(name: &str, wclass: &str) -> Option<&'static str> {
+    let wclass = wclass.to_lowercase();
+    let listed = |n: &str| EDITORS.iter().copied().find(|e| *e == n);
+    listed(name).or_else(|| listed(&wclass))
+}
+
 fn is_godot(name: &str, wclass: &str) -> bool {
     is_one_of(GODOT, name) || is_one_of(GODOT, &wclass.to_lowercase())
 }
@@ -560,6 +567,7 @@ struct Guard<'a> {
     ex: &'a Exclusions,
     hit: Cell<bool>,
     tested: Cell<Option<Testing>>,
+    editor: Cell<Option<&'static str>>,
 }
 
 impl Guard<'_> {
@@ -939,6 +947,7 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
         };
     }
     if is_editor(p, &name, "", deep) {
+        g.editor.set(listed_editor(&name, ""));
         return (Class::Editor, editor_project(p, deep, g));
     }
     match process_project(p, deep, g) {
@@ -950,7 +959,7 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
 #[cfg(test)]
 pub fn classify_terminal_for_test<P: Procs>(p: &P, pid: u32) -> (Class, Option<Project>) {
     let ex = Exclusions::default();
-    classify_terminal(p, pid, false, "", &Guard { ex: &ex, hit: Cell::new(false), tested: Cell::new(None) })
+    classify_terminal(p, pid, false, "", &Guard { ex: &ex, hit: Cell::new(false), tested: Cell::new(None), editor: Cell::new(None) })
 }
 
 struct GodotRun {
@@ -1040,21 +1049,25 @@ pub struct Classified {
     pub testing: Option<Testing>,
     pub terminal: Terminal,
     pub godot_project: Option<PathBuf>,
+    /// For an editor with no project, its name in `EDITORS`.
+    pub editor: Option<&'static str>,
     /// What it runs or shows is in a folder `kairos exclude` keeps out.
     pub excluded: bool,
 }
 
 pub fn classify_with<P: Procs>(p: &P, pid: u32, wclass: &str, title: &str, terminal: Terminal, ex: &Exclusions) -> Classified {
     let app = p.name(pid);
-    let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None) };
+    let g = Guard { ex, hit: Cell::new(false), tested: Cell::new(None), editor: Cell::new(None) };
     let (class, project) = classify_parts(p, pid, &app, wclass, title, terminal == Terminal::Yes, &g);
     if g.hit.get() {
-        return Classified { class: Class::Other, project: None, app, testing: None, terminal, godot_project: None, excluded: true };
+        return Classified { class: Class::Other, project: None, app, testing: None, terminal, godot_project: None, editor: None, excluded: true };
     }
     let testing = if class == Class::Testing { g.tested.get() } else { None };
     // By program name only: `godot_holds` finds Godot by name, so a Godot it can't find must not get the addon.
     let godot_project = (class == Class::Editor && is_godot(&app, "")).then(|| godot_editor_dir(p, pid, &g)).flatten();
-    Classified { class, project, app, testing, terminal, godot_project, excluded: false }
+    // A terminal's own name and class are never an editor's, so the one running in it comes first.
+    let editor = (class == Class::Editor && project.is_none()).then(|| g.editor.get().or_else(|| listed_editor(&app, wclass))).flatten();
+    Classified { class, project, app, testing, terminal, godot_project, editor, excluded: false }
 }
 
 fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &str, terminal: bool, g: &Guard) -> (Class, Option<Project>) {
@@ -2148,6 +2161,38 @@ mod tests {
         assert!(titles_matter("firefox", "") && titles_matter("code", "") && titles_matter("", "jetbrains-idea") && titles_matter("antigravity", ""));
         assert!(titles_matter(&normalize("T3 Code (Beta).exe"), "") && titles_matter(&normalize("T3 Code.exe"), ""));
         assert!(!titles_matter("foot", "foot") && !titles_matter("bash", ""));
+    }
+
+    #[test]
+    fn an_editor_with_no_project_is_named_from_our_list_and_nothing_else() {
+        let (base, a, ab) = siblings("editor-name");
+        let ex = excluding(&base, &[a.clone()]);
+        let none = Exclusions::default();
+        let window = |name: &'static str| Fake::new(&[(10, 1, name)]);
+        let got = |f: &Fake, wclass: &str, ex: &Exclusions| {
+            let c = classify_ex(f, 10, wclass, "", ex);
+            (c.class, c.editor)
+        };
+        assert_eq!(got(&window("Code.exe"), "", &none), (Class::Editor, Some("code")));
+        assert_eq!(got(&window("electron"), "com.microsoft.VSCode", &none), (Class::Editor, Some("com.microsoft.vscode")));
+        assert_eq!(got(&window("code-insiders"), "", &none), (Class::Editor, None), "only a whole match");
+        assert_eq!(got(&window("secret-ide"), "jetbrains-secret", &none), (Class::Editor, None));
+
+        let in_terminal = |dir: Option<&Path>| {
+            let f = Fake::new(&[(10, 1, "WindowsTerminal.exe"), (11, 10, "OpenConsole.exe"), (12, 11, "pwsh.exe"), (13, 12, "nvim.exe")]);
+            match dir {
+                Some(d) => f.cwd(13, d),
+                None => f,
+            }
+        };
+        assert_eq!(got(&in_terminal(None), "", &none), (Class::Editor, Some("nvim")));
+        assert_eq!(got(&in_terminal(Some(&ab)), "", &none), (Class::Editor, None), "it has a project");
+
+        let open = window("Code.exe").args(10, &["Code.exe", a.to_str().unwrap()]);
+        assert_eq!(got(&open, "", &none), (Class::Editor, None), "it has a project");
+        assert_eq!(got(&open, "", &ex), (Class::Other, None), "excluded");
+        assert_eq!(got(&in_terminal(Some(&a)), "", &ex), (Class::Other, None), "excluded");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,6 +26,7 @@ use crate::{now, Msg};
 const EVERY: Duration = Duration::from_secs(3);
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 const HEALTH_EVERY: Duration = Duration::from_secs(3600);
+const SLOW_PASS_SECS: u64 = 5;
 // A folder's project id changes when a remote is added or the repo renamed, so lookups expire.
 const PROJECT_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHED: usize = 8192;
@@ -217,6 +219,8 @@ struct Logs {
     status: Shared,
     checkpoints: Mutex<Checkpoints>,
     health: Mutex<BTreeMap<&'static str, Health>>,
+    // Seconds, since the last report.
+    longest_pass: AtomicU64,
 }
 
 impl Logs {
@@ -266,11 +270,19 @@ impl Logs {
                     to.read += h.read;
                     to.unreadable += h.unreadable;
                 };
-                add(self.health.lock().unwrap_or_else(|e| e.into_inner()).entry(harness).or_default());
+                {
+                    let mut all = self.health.lock().unwrap_or_else(|e| e.into_inner());
+                    let total = all.entry(harness).or_default();
+                    add(total);
+                    for (label, n) in &h.skipped {
+                        *total.skipped.entry(label.clone()).or_default() += n;
+                    }
+                }
                 status::set(&self.status, |st| add(st.readers.entry(harness).or_default()));
             }
         }
         slow::note_n("source_pass", if wsl_reader { "wsl" } else { "native" }, pass, pass_found);
+        self.longest_pass.fetch_max(pass.elapsed().as_secs(), Ordering::Relaxed);
         // A failed save must retry on the next poll, even if nothing more arrived.
         if pass_found > 0 || saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
             let saving = Instant::now();
@@ -283,8 +295,10 @@ impl Logs {
 
     fn report(&self) {
         let totals = std::mem::take(&mut *self.health.lock().unwrap_or_else(|e| e.into_inner()));
+        let longest_pass = Some(self.longest_pass.swap(0, Ordering::Relaxed)).filter(|s| *s >= SLOW_PASS_SECS);
         for (harness, h) in totals {
-            let mut e = Event::new(now(), None, Kind::Reader { read: h.read, unreadable: h.unreadable });
+            let kind = Kind::Reader { read: h.read, unreadable: h.unreadable, skipped: h.skipped, longest_pass };
+            let mut e = Event::new(now(), None, kind);
             e.harness = Some(harness.to_string());
             let _ = self.tx.send(Msg::Event(e));
         }
@@ -368,6 +382,7 @@ pub fn spawn(
             tx, watch, state_path, excluded, sessions, shadow, status,
             checkpoints: Mutex::new(Checkpoints { state, text: String::new() }),
             health: Mutex::default(),
+            longest_pass: AtomicU64::new(0),
         });
         // Discovery, file walks and project lookups cross a share which can hang indefinitely.
         if cfg!(windows) {
@@ -383,6 +398,51 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reader_report_carries_skipped_kinds_and_a_slow_pass() {
+        use std::sync::mpsc::channel;
+
+        struct Slow(Duration);
+        impl sources::Source for Slow {
+            fn name(&self) -> &'static str { "codex" }
+            fn poll(&mut self) -> Vec<Found> {
+                std::thread::sleep(self.0);
+                Vec::new()
+            }
+            fn health(&mut self) -> Health {
+                Health { read: 1, unreadable: 0, skipped: BTreeMap::from([("source:exec".to_string(), 1)]) }
+            }
+            fn state(&self) -> Value { Value::Null }
+            fn restore(&mut self, _: &Value) {}
+        }
+
+        let base = std::env::temp_dir().join(format!("kairos-logs-slow-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let (tx, rx) = channel();
+        let (watch, _roots) = channel();
+        let logs = Logs {
+            tx, watch, state_path: base.join("sources.json"), excluded: Arc::new(Excluded::new(base.clone())),
+            sessions: Arc::new(Sessions::in_memory()), shadow: Arc::new(Shadow::with_key(String::new())), status: status::shared(),
+            checkpoints: Mutex::new(Checkpoints { state: Map::new(), text: String::new() }), health: Mutex::default(),
+            longest_pass: AtomicU64::new(0),
+        };
+        let poll = |wait: Duration| {
+            let mut srcs: Vec<Box<dyn sources::Source>> = vec![Box::new(Slow(wait))];
+            logs.poll(&mut srcs, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None);
+        };
+        let reported = || {
+            logs.report();
+            let Ok(Msg::Event(Event { kind: Kind::Reader { read, skipped, longest_pass, .. }, .. })) = rx.try_recv() else { panic!("no report") };
+            (read, skipped.get("source:exec").copied(), longest_pass)
+        };
+        poll(Duration::from_millis(5100));
+        poll(Duration::ZERO);
+        assert_eq!(reported(), (2, Some(2), Some(5)));
+        poll(Duration::ZERO);
+        assert_eq!(reported(), (1, Some(1), None), "the hour after");
+        fs::remove_dir_all(base).unwrap();
+    }
 
     fn project(id: &str, root: &str) -> Project {
         Project { id: id.into(), root: PathBuf::from(root) }
@@ -516,6 +576,7 @@ mod tests {
             tx, watch, state_path: base.join("sources.json"), excluded: Arc::new(Excluded::new(base.clone())),
             sessions: Arc::new(Sessions::in_memory()), shadow: Arc::new(Shadow::with_key(String::new())), status: status::shared(),
             checkpoints: Mutex::new(Checkpoints { state: Map::new(), text: String::new() }), health: Mutex::default(),
+            longest_pass: AtomicU64::new(0),
         });
         let (started, ready) = channel();
         let (unblock, release) = channel();
@@ -546,7 +607,7 @@ mod tests {
         assert_eq!(disk(), json!({"codex":true,"codex@wsl:running":true}));
         assert!(matches!(rx.try_recv(), Ok(Msg::Event(e)) if e.kind.session() == Some("codex@wsl:running")));
         logs.report();
-        assert!(matches!(rx.try_recv(), Ok(Msg::Event(Event { kind: Kind::Reader { read: 2, unreadable: 0 }, .. }))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Event(Event { kind: Kind::Reader { read: 2, unreadable: 0, .. }, .. }))));
         logs.report();
         assert!(rx.try_recv().is_err());
         fs::remove_dir_all(base).unwrap();

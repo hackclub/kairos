@@ -292,7 +292,7 @@ impl Chain {
     }
 
     pub fn editing(&mut self, project: &str, start: f64, end: f64) {
-        self.push(start, Some(project), Kind::Focus { class: Class::Editor, app: None, testing: None });
+        self.push(start, Some(project), Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None });
         let mut t = start + 60.0;
         while t <= end + 1e-9 {
             self.push(t, None, Kind::Present { input: None, keys: None, injected: None });

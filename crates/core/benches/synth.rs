@@ -57,7 +57,7 @@ pub fn synth(n: usize, projects: usize, seed: u64) -> Vec<Event> {
             8 => Class::Terminal,
             _ => Class::Testing,
         };
-        out.push(ev(t, &project, Kind::Focus { class, app: None, testing: None }));
+        out.push(ev(t, &project, Kind::Focus { class, app: None, testing: None, editor: None }));
         for m in 0..mins {
             t += 60.0;
             let bits = input_bits(t, &[t - 50.0, t - 41.0, t - 30.0, t - 12.0]);

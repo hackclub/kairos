@@ -185,7 +185,7 @@ impl Gen<'_> {
 
     fn focus(&mut self, class: Class, project: Option<&str>) {
         let ts = self.whole();
-        self.push(ts, project, None, Kind::Focus { class, app: None, testing: None });
+        self.push(ts, project, None, Kind::Focus { class, app: None, testing: None, editor: None });
     }
 
     fn random_focus(&mut self) {

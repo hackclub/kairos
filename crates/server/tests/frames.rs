@@ -94,7 +94,7 @@ async fn old_frame_edits_past_the_rewind_allowance_are_counted_later() {
         assert_eq!(res.status, StatusCode::OK, "edit {i} isn't held up: {}", res.body);
         assert_eq!(app.count(waiting, uid).await, i64::from(i >= 3), "the first three spend the allowance");
     }
-    chain.push(old, Some("ada/art"), Kind::Focus { class: kairos_core::event::Class::Editor, app: None, testing: None });
+    chain.push(old, Some("ada/art"), Kind::Focus { class: kairos_core::event::Class::Editor, app: None, testing: None, editor: None });
     assert_eq!(upload(&app, &laptop, chain.take()).await.status, StatusCode::TOO_MANY_REQUESTS, "other old events still wait");
 
     assert_eq!(kairos_server::credit::recount_later(&app.st).await.unwrap(), 1);

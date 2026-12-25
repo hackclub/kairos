@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use super::claude_history::appended;
 use super::t3code::{woke_thread, Accounts, T3Code};
 use super::tail::now;
 use super::{string_words, uri_path, work, words, Found, Source, Tail};
-use crate::event::{App, Ask, Kind};
+use crate::event::{App, Ask, Kind, SKIPPED_KINDS};
 use crate::parse::timestamp;
 use crate::secret::{digest, prompt_hash};
 use crate::{prompt_shape, prompt_stats};
@@ -38,7 +38,8 @@ pub fn default_roots() -> Vec<PathBuf> {
 #[derive(Default)]
 struct Turn {
     known: bool,
-    skip: bool,
+    // Not a person's session, and what kind it is.
+    skip: Option<&'static str>,
     items: bool,
     session: String,
     cwd: Option<PathBuf>,
@@ -185,8 +186,9 @@ impl Turn {
         // An object source is a subagent or Codex's own work, except ChatGPT's and Atlas's front ends, which Codex counts
         // among people's sessions (rollout INTERACTIVE_SESSION_SOURCES).
         let front_end = |s: &Value| matches!(s.get("custom").and_then(Value::as_str), Some("chatgpt" | "atlas"));
-        self.skip = p.get("thread_source").and_then(Value::as_str).is_some_and(|s| s != "user")
-            || source.is_some_and(|s| (s.is_object() && !front_end(s)) || s.as_str() == Some("exec"));
+        let thread = p.get("thread_source").and_then(Value::as_str).filter(|s| *s != "user");
+        let other = source.filter(|s| (s.is_object() && !front_end(s)) || s.as_str() == Some("exec"));
+        self.skip = thread.map(thread_kind).or_else(|| other.map(source_kind));
         if let Some(id) = id {
             self.session = id.to_string();
         }
@@ -329,6 +331,22 @@ impl Turn {
     fn add_file(&mut self, path: &str) -> Option<PathBuf> {
         let file = self.cwd.clone().unwrap_or_default().join(path);
         self.files.insert(file.clone()).then_some(file)
+    }
+}
+
+fn thread_kind(thread: &str) -> &'static str {
+    SKIPPED_KINDS.into_iter().find(|k| k.strip_prefix("thread:") == Some(thread)).unwrap_or("thread:other")
+}
+
+fn source_kind(source: &Value) -> &'static str {
+    if source.as_str() == Some("exec") {
+        return "source:exec";
+    }
+    match source.as_object().and_then(|o| o.keys().next()).map(String::as_str) {
+        Some("custom") => "source:custom",
+        Some("internal") => "source:internal",
+        Some("subagent") => "source:subagent",
+        _ => "source:other",
     }
 }
 
@@ -530,7 +548,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
         return;
     }
     agent_work(t, ts, ty, p, out);
-    if t.skip {
+    if t.skip.is_some() {
         return;
     }
     t.gone = None;
@@ -673,6 +691,9 @@ pub struct Codex {
     t3: T3Code,
     t3_prompts: HashMap<String, f64>,
     history: History,
+    // Skipped sessions already counted, and the kinds of the ones not reported yet.
+    counted: HashSet<String>,
+    skipped: BTreeMap<String, u64>,
 }
 
 // An archived thread can be opened again months later.
@@ -693,7 +714,7 @@ impl Codex {
         let tail = Tail::new(roots.clone(), "jsonl", |_| false);
         let mut history = History::default();
         roots.iter().for_each(|r| history.add(r));
-        Codex { history, tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, accounts: Accounts::none(), t3, t3_prompts: HashMap::new() }
+        Codex { history, tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, accounts: Accounts::none(), t3, t3_prompts: HashMap::new(), counted: HashSet::new(), skipped: BTreeMap::new() }
     }
 
     fn rollouts(&self) -> Vec<PathBuf> {
@@ -730,7 +751,7 @@ fn thread_of(path: &Path) -> Option<&str> {
 
 impl Source for Codex {
     fn health(&mut self) -> super::Health {
-        self.tail.health()
+        super::Health { skipped: std::mem::take(&mut self.skipped), ..self.tail.health() }
     }
 
     fn name(&self) -> &'static str {
@@ -755,6 +776,7 @@ impl Source for Codex {
         let floor = self.floor;
         let history = &self.history;
         let (turns, read, t3, t3_prompts) = (&mut self.turns, &mut self.read, &mut self.t3, &mut self.t3_prompts);
+        let (counted, skipped) = (&mut self.counted, &mut self.skipped);
         // A rollout read from its start still sets up its turn from the lines already read, but reports only what's newer.
         let mut cuts: HashMap<PathBuf, Option<f64>> = HashMap::new();
         self.tail.poll_lines(|path, line, from_start| {
@@ -780,6 +802,11 @@ impl Source for Codex {
             feed(t, &e, t3, history, &mut out);
             if replaying {
                 out.truncate(before);
+            } else if let Some(kind) = &t.skip {
+                if !counted.contains(&t.session) {
+                    counted.insert(t.session.clone());
+                    *skipped.entry(kind.to_string()).or_default() += 1;
+                }
             }
             if let Some(at) = t.t3_prompt {
                 if !t.session.is_empty() {
@@ -1032,6 +1059,70 @@ mod tests {
 
     fn second_turn(minute: &str) -> String {
         [START, CTX, USER, TOOL].iter().map(|l| format!("{}\n", l.replacen("T10:00:", &format!("T10:{minute}:"), 1))).collect()
+    }
+
+    #[test]
+    fn skipped_sessions_are_counted_once_by_a_kind_from_a_fixed_list() {
+        let dir = rollouts("skipped");
+        let day = dir.join("sessions/2026/11/19");
+        let meta = |id: &str, from: &str| {
+            format!(r#"{{"timestamp":"2026-11-19T09:59:59Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/w/p",{from}}}}}"#)
+        };
+        let write = |id: &str, from: &str| {
+            let file = day.join(format!("rollout-2026-11-19T09-59-59-{id}.jsonl"));
+            std::fs::write(file, format!("{}\n{START}\n{USER}\n", meta(id, from))).unwrap();
+        };
+        write("old", r#""source":"exec""#);
+        let mut src = Codex::without_t3(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        assert_eq!(src.health().skipped, BTreeMap::new(), "what was there before isn't read");
+
+        let spawned = r#""source":{"subagent":{"thread_spawn":{"parent_thread_id":"p-1","depth":1,"agent_nickname":"zelda"}}}"#;
+        for (id, from) in [
+            ("a", r#""source":"exec""#),
+            ("b", r#""source":{"custom":"acme-secret"}"#),
+            ("c", r#""source":{"subagent":{"other":"hidden-name"}}"#),
+            ("d", r#""source":"cli","thread_source":"my-private-feature""#),
+            ("e", r#""source":"cli","thread_source":"tui_side_chat""#),
+            ("f", spawned),
+            ("g", r#""source":{"internal":"guardian"}"#),
+            ("h", r#""source":{"surprise":"acme-secret"}"#),
+            ("i", r#""source":{"subagent":"review"},"thread_source":"subagent""#),
+            ("j", r#""source":"cli","thread_source":"guardian_review""#),
+            ("k", r#""source":"cli","thread_source":"memory_consolidation""#),
+            ("person", r#""source":{"custom":"chatgpt"},"thread_source":"user""#),
+        ] {
+            write(id, from);
+        }
+        assert_eq!(names(&src.poll()), ["prompt"], "only the person's");
+        let health = src.health();
+        let kinds: Vec<(&str, u64)> = health.skipped.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("source:custom", 1),
+                ("source:exec", 1),
+                ("source:internal", 1),
+                ("source:other", 1),
+                ("source:subagent", 2),
+                ("thread:guardian_review", 1),
+                ("thread:memory_consolidation", 1),
+                ("thread:other", 1),
+                ("thread:subagent", 1),
+                ("thread:tui_side_chat", 1),
+            ]
+        );
+        assert!(health.skipped.keys().all(|k| SKIPPED_KINDS.contains(&k.as_str())));
+
+        for id in ["a", "b"] {
+            let file = day.join(format!("rollout-2026-11-19T09-59-59-{id}.jsonl"));
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, format!("{text}{DONE}\n")).unwrap();
+        }
+        src.poll();
+        let health = src.health();
+        assert_eq!((health.read, health.skipped), (2, BTreeMap::new()), "a session counts once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

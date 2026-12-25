@@ -717,7 +717,7 @@ mod tests {
         set(&dir, Some(Settings::default()));
         let ex = Exclusions { roots: vec![private.clone()] };
         let see = |class, excluded, title: String| {
-            let mut c = Classified { class, project: None, app: "krita".into(), testing: None, terminal: Terminal::No, godot_project: None, excluded };
+            let mut c = Classified { class, project: None, app: "krita".into(), testing: None, terminal: Terminal::No, godot_project: None, editor: None, excluded };
             let fg = Foreground { pid: 2, wclass: "krita".into(), title, sessions: Vec::new(), window: 1 };
             let file = file_of(&mut c, &fg, &ex);
             (c.class, file)

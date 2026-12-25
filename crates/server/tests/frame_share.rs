@@ -161,7 +161,7 @@ async fn programs_get_a_timelapse_link_to_shared_frames() {
     let t = now() - 3600.0;
     let mut chain = Chain::default();
     let frame = |picture: &str| Kind::Frame { app: "krita".into(), change: Some(0.1), picture: Some(picture.into()), front: Some(30.0), pointer: None };
-    chain.push(t - 1.0, Some("ada/ship"), Kind::Focus { class: Class::Making, app: None, testing: None });
+    chain.push(t - 1.0, Some("ada/ship"), Kind::Focus { class: Class::Making, app: None, testing: None, editor: None });
     for (i, p) in [&p1, &p2, &p3].into_iter().enumerate() {
         let ts = t + 30.0 * i as f64;
         chain.push(ts, None, Kind::Present { input: None, keys: None, injected: None });
@@ -274,7 +274,7 @@ async fn deleting_or_moving_a_frame_weeks_later_changes_the_time_it_covered() {
     let laptop = b.pair("laptop").await;
     let t = now() - 20.0 * 86_400.0;
     let mut chain = Chain::default();
-    chain.push(t, Some("ada/art"), Kind::Focus { class: Class::Making, app: None, testing: None });
+    chain.push(t, Some("ada/art"), Kind::Focus { class: Class::Making, app: None, testing: None, editor: None });
     let mut pictures = Vec::new();
     for i in 1..=4 {
         let ts = t + 30.0 * f64::from(i);

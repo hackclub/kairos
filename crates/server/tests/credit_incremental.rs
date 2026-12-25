@@ -436,19 +436,19 @@ fn incremental_equals_full_for_a_long_turn_and_a_long_pause_uploaded_as_they_hap
     let p = Some("ada/site");
     let mut batches = vec![
         vec![
-            at(t0, p, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None }),
+            at(t0, p, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None, editor: None }),
             at(t0 + 10.0, p, Kind::Prompt { words: 12, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }),
             at(t0 + 20.0, p, Kind::AgentStart { session: "s1".into() }),
         ],
-        vec![at(t0 + 2.0 * h, p, Kind::Focus { class: Class::Editor, app: None, testing: None })],
+        vec![at(t0 + 2.0 * h, p, Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None })],
         vec![at(t0 + 3.0 * h, p, Kind::ReplyDone { session: "s1".into(), reply_words: 40, tools: 3, files_changed: 1, model: None })],
         vec![
             at(t0 + 4.0 * h, None, Kind::Pause { until: t0 + 16.0 * h }),
             at(t0 + 4.0 * h + 60.0, None, Kind::Pause { until: t0 + 4.0 * h + 360.0 }),
             at(t0 + 4.0 * h + 120.0, None, Kind::Pause { until: t0 + 4.0 * h + 420.0 }),
         ],
-        vec![at(t0 + 10.0 * h, p, Kind::Focus { class: Class::Terminal, app: None, testing: None })],
-        vec![at(t0 + 17.0 * h, p, Kind::Focus { class: Class::Terminal, app: None, testing: None })],
+        vec![at(t0 + 10.0 * h, p, Kind::Focus { class: Class::Terminal, app: None, testing: None, editor: None })],
+        vec![at(t0 + 17.0 * h, p, Kind::Focus { class: Class::Terminal, app: None, testing: None, editor: None })],
     ];
     for b in batches.iter_mut() {
         let from = b[0].ts;
@@ -483,7 +483,7 @@ fn incremental_equals_full_when_the_focus_before_the_context_shares_its_timestam
     let h = 3600.0;
     let t0 = BASE + h;
     let p = Some("ada/api".to_string());
-    let focus = |class: Class, project: Option<String>| Event::new(t0, project, Kind::Focus { class, app: None, testing: None });
+    let focus = |class: Class, project: Option<String>| Event::new(t0, project, Kind::Focus { class, app: None, testing: None, editor: None });
     let presents = |from: f64| (1..=10).map(move |i| Event::new(from + 60.0 * f64::from(i), None, Kind::Present { input: None, keys: None, injected: None })).collect::<Vec<_>>();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let app = rt.block_on(TestApp::new());
@@ -561,7 +561,7 @@ fn parent_folder_log(prompts: &[f64], edits: &[(f64, &str)], replies: &[f64]) ->
         e
     };
     let present = |ts: f64| Event::new(t0 + ts, None, Kind::Present { input: None, keys: None, injected: None });
-    let mut events = vec![Event::new(t0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None })];
+    let mut events = vec![Event::new(t0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None, editor: None })];
     for &p in prompts {
         events.push(at(p, None, Kind::Prompt { words: 30, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }));
         events.push(at(p + 5.0, None, Kind::AgentStart { session: "s1".into() }));
@@ -686,7 +686,7 @@ async fn a_late_edit_names_a_session_with_no_prompt_the_way_a_rebuild_does() {
     let (user, tokens, ids) = account(&app, "UTC", 1).await;
     let at = |t: f64, project: Option<&str>, kind: Kind| Event::new(BASE + t, project.map(String::from), kind);
     let mut first = vec![
-        at(0.0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None }),
+        at(0.0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None, editor: None }),
         at(105.0, None, Kind::AgentStart { session: "s".into() }),
         at(200.0, None, Kind::ReplyDone { session: "s".into(), reply_words: 100, tools: 0, files_changed: 0, model: None }),
     ];
