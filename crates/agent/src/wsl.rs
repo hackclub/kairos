@@ -494,6 +494,9 @@ fn held(d: &Distros, procs: &[Process], running: impl FnOnce() -> Vec<String>) -
         let name = if p.host {
             // The wslhost.exe that comes with Windows takes the id without a flag.
             distro_id_flag(&p.args).and_then(|id| d.by_id(id)).or_else(|| p.args.iter().skip(1).find_map(|a| d.by_id(a)))
+        } else if p.args.iter().any(|a| a == "--debug-shell") {
+            // A shell beside the distros, open while none runs.
+            None
         } else {
             parse_wsl_args(&p.args).and_then(|a| match a.distro {
                 Some(n) => d.by_name(&n).or_else(|| d.by_id(&n)),
@@ -816,6 +819,7 @@ mod tests {
         assert_eq!(held(&d, &[wsl("wsl.exe ~ -d Ubuntu-24.04")], none), ["Ubuntu-24.04"], "not the default one");
         assert_eq!(held(&d, &[wsl("wsl.exe")], none), ["Debian"], "the default distro");
         assert!(held(&d, &[wsl("wsl.exe --list --running"), wsl("wsl.exe --shutdown")], none).is_empty());
+        assert!(held(&d, &[wsl("wsl.exe --debug-shell")], none).is_empty());
 
         // Neither can be read: as before, what's running counts.
         let unread = [Process { host: true, args: Vec::new() }, Process { host: false, args: Vec::new() }];
