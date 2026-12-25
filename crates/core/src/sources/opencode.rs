@@ -1,6 +1,6 @@
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, params_from_iter, Connection, OpenFlags};
@@ -130,7 +130,12 @@ struct Tab {
     read_ms: i64,
 }
 
-thread_local! { static LAST: RefCell<HashMap<PathBuf, Tab>> = RefCell::default(); }
+// Every look at a window can come from a thread of its own.
+static LAST: Mutex<BTreeMap<PathBuf, Tab>> = Mutex::new(BTreeMap::new());
+
+fn last() -> MutexGuard<'static, BTreeMap<PathBuf, Tab>> {
+    LAST.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The app writes its store the moment a prompt is sent, and a copy made meanwhile is no good. The tab it last read
 /// stands in for this long.
@@ -141,7 +146,7 @@ fn rune_folder(db: &Path) -> Option<PathBuf> {
     if let Some(folder) = read_rune(db, now) {
         return folder;
     }
-    LAST.with_borrow(|tabs| tabs.get(db).filter(|t| (0..=TAB_KEEP_MS).contains(&(now - t.read_ms)))?.folder.clone())
+    last().get(db).filter(|t| (0..=TAB_KEEP_MS).contains(&(now - t.read_ms)))?.folder.clone()
 }
 
 // `None` when the store can't be read right now, `Some(None)` when it shows no one folder.
@@ -162,12 +167,9 @@ fn read_rune(db: &Path, now: i64) -> Option<Option<PathBuf>> {
     let hash = fingerprint(latest)?;
     // Focus checks every three seconds. Don't copy an unchanged store each time. Windows can leave both
     // file times unchanged while SQLite reuses pages in the WAL, so compare the log itself.
-    if let Some(folder) = LAST.with_borrow_mut(|tabs| {
-        let tab = tabs.get_mut(db).filter(|t| t.stamp == before && t.log == hash)?;
+    if let Some(tab) = last().get_mut(db).filter(|t| t.stamp == before && t.log == hash) {
         tab.read_ms = now;
-        Some(tab.folder.clone())
-    }) {
-        return Some(folder);
+        return Some(tab.folder.clone());
     }
     let mut tmp = tempfile::Builder::new();
     tmp.prefix(COPY_PREFIX);
@@ -192,7 +194,7 @@ fn read_rune(db: &Path, now: i64) -> Option<Option<PathBuf>> {
     }
     let conn = open(&copy)?;
     let folder = rune_window(&conn);
-    LAST.with_borrow_mut(|tabs| tabs.insert(db.to_owned(), Tab { stamp: before, log: hash, folder: folder.clone(), read_ms: now }));
+    last().insert(db.to_owned(), Tab { stamp: before, log: hash, folder: folder.clone(), read_ms: now });
     Some(folder)
 }
 
@@ -2129,14 +2131,15 @@ mod tests {
         set("tabs.recent", json!({"key":"draft:d"}));
         set("tabs", json!([{"type":"draft","draftID":"d","server":"sidecar","directory":"/w/p"}]));
         set("lastActiveUrl", json!("/new-session?draftId=d"));
-        assert_eq!(rune_folder(&db), Some(PathBuf::from("/w/p")));
+        let first = std::thread::scope(|s| s.spawn(|| rune_folder(&db)).join().unwrap());
+        assert_eq!(first, Some(PathBuf::from("/w/p")), "looked up on another thread");
 
         // A log cut short can't be read.
         let wal = dir.path().join("opencode.sqlite-wal");
         let whole = std::fs::read(&wal).unwrap();
         std::fs::write(&wal, &whole[..10]).unwrap();
         assert_eq!(rune_folder(&db), Some(PathBuf::from("/w/p")));
-        LAST.with_borrow_mut(|tabs| tabs.get_mut(&db).unwrap().read_ms -= TAB_KEEP_MS + 1000);
+        last().get_mut(&db).unwrap().read_ms -= TAB_KEEP_MS + 1000;
         assert_eq!(rune_folder(&db), None, "not for longer");
 
         // A store that reads fine and shows no project says so right away.
