@@ -20,7 +20,7 @@ async fn send(app: &TestApp, token: &str, labels: Vec<Value>) -> Value {
 
 async fn shown(app: &TestApp, uid: i64) -> Vec<String> {
     let c = app.st.pool.get().await.unwrap();
-    kairos_server::labels::view(&c, uid).await.unwrap().stats.into_iter().map(|s| s.value).collect()
+    kairos_server::labels::view(&c, uid, true).await.unwrap().stats.into_iter().map(|s| s.value).collect()
 }
 
 #[tokio::test]

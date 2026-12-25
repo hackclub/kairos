@@ -173,7 +173,7 @@ fn stat(label: &'static str, n: i64, all: i64, what: &str) -> Stat {
 
 /// The last 30 days. The rules miss more than they catch, so the counts are "at least". Only labels of prompts the
 /// device uploaded count, and a copied prompt (a fork, a reopened thread, a second device) once, the way credit counts it.
-pub async fn view(c: &impl GenericClient, user_id: i64) -> Result<View> {
+pub async fn view(c: &impl GenericClient, user_id: i64, on: bool) -> Result<View> {
     let r = c
         .query_one(
             "SELECT count(*), count(*) FILTER (WHERE go), count(*) FILTER (WHERE question) FROM (
@@ -191,7 +191,7 @@ pub async fn view(c: &impl GenericClient, user_id: i64) -> Result<View> {
         stat("Questions", question, all, "asked your agent to explain something"),
         stat("Go-aheads", go, all, "told your agent to keep going"),
     ];
-    Ok(View { on: on(c, user_id).await?, stats, empty: all == 0 })
+    Ok(View { on, stats, empty: all == 0 })
 }
 
 #[cfg(test)]
