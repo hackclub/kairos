@@ -7,8 +7,9 @@ use std::fs;
 #[cfg(windows)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 #[cfg(windows)]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::mpsc;
@@ -441,16 +442,17 @@ fn distro_id_flag(args: &[String]) -> Option<&str> {
     None
 }
 
+/// `wsl.exe -d` starts a distro that isn't running, so this is only for one `held_distros` names.
+pub fn command() -> Command {
+    let mut cmd = Command::new("wsl.exe");
+    cmd.env("WSL_UTF8", "1").env_remove("WT_SESSION").env_remove("WSLENV");
+    cmd
+}
+
 #[cfg(windows)]
 fn run_wsl(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("wsl.exe");
-    cmd.args(args)
-        .env("WSL_UTF8", "1")
-        .env_remove("WT_SESSION")
-        .env_remove("WSLENV")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let mut cmd = command();
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let Ok(mut child) = cmd.spawn() else { return None };
     let Some(mut out) = child.stdout.take() else {
@@ -548,6 +550,11 @@ pub fn held_distros() -> Vec<String> {
 }
 
 pub fn path_distro(path: &Path) -> Option<String> {
+    linux_path(path).map(|(distro, _)| distro)
+}
+
+/// The distro a Windows path is in, and the Linux path it is there.
+pub fn linux_path(path: &Path) -> Option<(String, String)> {
     let raw = path.to_string_lossy();
     let norm = raw.replace('/', "\\");
     let rest = norm.strip_prefix(r"\\?\UNC\").or_else(|| norm.strip_prefix(r"\\"))?;
@@ -555,8 +562,9 @@ pub fn path_distro(path: &Path) -> Option<String> {
     if !host.eq_ignore_ascii_case("wsl$") && !host.eq_ignore_ascii_case("wsl.localhost") {
         return None;
     }
-    let distro = tail.split('\\').next().filter(|d| !d.is_empty())?;
-    Some(distro.to_string())
+    let mut parts = tail.split('\\').filter(|p| !p.is_empty());
+    let distro = parts.next()?;
+    Some((distro.to_string(), format!("/{}", parts.collect::<Vec<_>>().join("/"))))
 }
 
 /// Only called when a live wslhost.exe for `target.distro` is in the foreground window, so the
@@ -845,6 +853,9 @@ mod tests {
         assert_eq!(path_distro(Path::new(r"C:\Users\ada\proj")), None);
         assert_eq!(path_distro(Path::new(r"\\server\share\repo")), None);
         assert_eq!(path_distro(Path::new("/home/ada/proj")), None);
+        let linux = |p: &str| linux_path(Path::new(p)).map(|(_, l)| l);
+        assert_eq!(linux(r"\\?\UNC\wsl$\Ubuntu-24.04\home\ada\my proj").as_deref(), Some("/home/ada/my proj"));
+        assert_eq!(linux(r"\\wsl$\Ubuntu-24.04").as_deref(), Some("/"));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kairos_core::event::{Event, FileChange, Kind, Via, MAX_CHANGES, MAX_PATH_LEN};
+use kairos_core::sources::wsl::{distro_root, windows_path};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +29,20 @@ const DEBOUNCE: Duration = Duration::from_millis(1500);
 const DIFF_EVERY: Duration = Duration::from_secs(300);
 const SWEEP: Duration = Duration::from_secs(600);
 const RETRY: Duration = Duration::from_secs(600);
+/// Windows reports no change in a distro's files, so the reflogs of its repos are looked at this often.
+const WSL_LOOK: Duration = Duration::from_secs(5);
+/// What wsl.exe itself exits with when it couldn't run the command.
+const WSL_FAILED: i32 = -1;
+const NO_COMMAND: i32 = 127;
+const GIT_ENV: [(&str, &str); 4] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    // A partial clone fetches what it's missing, with the ssh command its own config names.
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", ""),
+];
+// fsmonitor is a repo-config command git would run on our behalf.
+const GIT_ARGS: [&str; 4] = ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false"];
 const MAX_REPOS: usize = 32;
 const RESTORE: usize = 16;
 const MAX_SAVED: usize = 128;
@@ -54,6 +69,8 @@ enum Fail {
     Exit,
     Timeout,
     TooBig,
+    /// In a WSL distro that nothing holds open or that just stopped. Asking its git would start it.
+    Shut,
 }
 
 trait Sink: Send + 'static {
@@ -306,30 +323,56 @@ pub(crate) fn run_for_perf(root: &Path, args: &[&str]) -> bool {
 #[derive(Clone)]
 struct Git {
     program: OsString,
+    wsl: fn() -> Command,
+    wsl_held: fn() -> Vec<String>,
 }
 
 impl Default for Git {
     fn default() -> Git {
-        Git { program: "git".into() }
+        Git { program: "git".into(), wsl: crate::wsl::command, wsl_held: crate::wsl::held_distros }
+    }
+}
+
+/// Whose repo it is by its folder, as git only trusts its owner and their config has their email. None is the distro's
+/// default user.
+fn wsl_user(linux: &str) -> Option<&str> {
+    let mut parts = linux.split('/').skip(1);
+    match parts.next()? {
+        "root" => Some("root"),
+        "home" => parts.next(),
+        _ => None,
     }
 }
 
 impl Git {
     fn command(&self, root: Option<&Path>) -> Command {
-        let mut cmd = Command::new(&self.program);
-        scrub(&mut cmd, std::env::vars_os().map(|(k, _)| k));
-        cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
-        // A partial clone fetches what it's missing, with the ssh command its own config names.
-        cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "");
-        // fsmonitor is a repo-config command git would run on our behalf.
-        cmd.args(["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false"]);
-        if let Some(root) = root {
-            cmd.current_dir(root);
-        }
+        // Windows git refuses a repo on a distro's share, and reads line endings and file modes its own way.
+        let mut cmd = if let Some((distro, linux)) = root.and_then(crate::wsl::linux_path) {
+            let mut cmd = (self.wsl)();
+            cmd.args(["-d", &distro]);
+            if let Some(user) = wsl_user(&linux) {
+                cmd.args(["-u", user]);
+            }
+            cmd.args(["-e", "env"]).args(GIT_ENV.map(|(k, v)| format!("{k}={v}")));
+            cmd.arg("git").args(GIT_ARGS).args(["-C", &linux]);
+            cmd
+        } else {
+            let mut cmd = Command::new(&self.program);
+            scrub(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+            cmd.envs(GIT_ENV).args(GIT_ARGS);
+            if let Some(root) = root {
+                cmd.current_dir(root);
+            }
+            cmd
+        };
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
         cmd
+    }
+
+    fn held(&self, distro: &str) -> bool {
+        (self.wsl_held)().iter().any(|d| d.eq_ignore_ascii_case(distro))
     }
 
     fn run<S: Sink>(&self, root: Option<&Path>, args: &[&str], sink: S) -> Result<S, Fail> {
@@ -344,8 +387,11 @@ impl Git {
     }
 
     fn run_inner<S: Sink>(&self, root: Option<&Path>, args: &[&str], input: Option<Vec<u8>>, sink: S) -> Result<S, Fail> {
-        if root.is_some_and(|r| !r.is_dir()) {
-            return Err(Fail::Gone);
+        let distro = root.and_then(crate::wsl::path_distro);
+        match &distro {
+            Some(d) if !self.held(d) => return Err(Fail::Shut),
+            None if root.is_some_and(|r| !r.is_dir()) => return Err(Fail::Gone),
+            _ => {}
         }
         let mut cmd = self.command(root);
         if input.is_some() {
@@ -394,10 +440,11 @@ impl Git {
         };
         // A grandchild holding the pipe open must not hang us, so the reader gets a short grace.
         let sink = rx.recv_timeout(Duration::from_secs(2)).map_err(|_| Fail::Timeout)?;
-        if status.success() {
-            Ok(sink)
-        } else {
-            Err(Fail::Exit)
+        match status.code() {
+            Some(0) => Ok(sink),
+            Some(WSL_FAILED) if distro.is_some() => Err(Fail::Shut),
+            Some(NO_COMMAND) if distro.is_some() => Err(Fail::NoGit),
+            _ => Err(Fail::Exit),
         }
     }
 
@@ -418,8 +465,10 @@ impl Git {
         let text =
             self.text(root, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--show-superproject-working-tree"])?;
         let mut lines = text.lines();
-        let gitdir = PathBuf::from(lines.next().ok_or(Fail::Exit)?);
-        let common = PathBuf::from(lines.next().ok_or(Fail::Exit)?);
+        let distro = crate::wsl::path_distro(root).map(|d| distro_root(&d));
+        let path = |line: &str| distro.as_deref().and_then(|d| windows_path(d, line)).unwrap_or_else(|| PathBuf::from(line));
+        let gitdir = path(lines.next().ok_or(Fail::Exit)?);
+        let common = path(lines.next().ok_or(Fail::Exit)?);
         let common = if common.is_absolute() { common } else { root.join(common) };
         Ok(Dirs { gitdir, common, submodule: lines.next().is_some_and(|l| !l.is_empty()) })
     }
@@ -432,9 +481,12 @@ impl Git {
         }
     }
 
-    fn email(&self, root: &Path) -> Option<String> {
-        let t = self.text(root, &["config", "--get", "user.email"]).ok()?;
-        Some(t.trim().to_lowercase()).filter(|e| !e.is_empty())
+    fn email(&self, root: &Path) -> Result<Option<String>, Fail> {
+        match self.text(root, &["config", "--get", "user.email"]) {
+            Ok(t) => Ok(Some(t.trim().to_lowercase()).filter(|e| !e.is_empty())),
+            Err(Fail::Exit) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn commits(&self, root: &Path, from: Option<&str>, to: &str) -> Result<Vec<Rec>, Fail> {
@@ -622,10 +674,22 @@ struct Repo {
     id: String,
     gitdir: PathBuf,
     common: PathBuf,
+    /// How long HEAD's reflog was at the last look, for a repo in WSL.
+    reflog: Option<u64>,
     check_at: Option<Instant>,
     diff_pending: bool,
     next_diff: Instant,
     last_diff: Option<Stat>,
+}
+
+impl Repo {
+    fn look(&mut self, now: Instant) {
+        let len = reflog_len(&self.gitdir);
+        if len != self.reflog {
+            self.reflog = len;
+            self.check_at = Some(now);
+        }
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -639,13 +703,13 @@ struct Engine {
     git: Git,
     state_path: PathBuf,
     excluded: Arc<Excluded>,
-    wsl_held: fn() -> Vec<String>,
     saved: Saved,
     repos: HashMap<PathBuf, Repo>,
     rejected: HashMap<PathBuf, Instant>,
     avail: Avail,
     git_retry: Option<Instant>,
     next_sweep: Instant,
+    next_wsl_look: Instant,
     unwatch: Vec<PathBuf>,
     warned_cap: bool,
     dirty: bool,
@@ -662,13 +726,13 @@ impl Engine {
             git,
             state_path,
             excluded,
-            wsl_held: crate::wsl::held_distros,
             saved,
             repos: HashMap::new(),
             rejected: HashMap::new(),
             avail: Avail::Unknown,
             git_retry: None,
             next_sweep: Instant::now() + SWEEP,
+            next_wsl_look: Instant::now(),
             unwatch: Vec::new(),
             warned_cap: false,
             dirty: false,
@@ -694,14 +758,12 @@ impl Engine {
         if self.excluded.covers(&root) {
             return Vec::new();
         }
-        let in_wsl = crate::wsl::path_distro(&root).is_some();
+        let distro = crate::wsl::path_distro(&root);
+        let in_wsl = distro.is_some();
         if let Some(repo) = self.repos.get_mut(&root) {
             repo.id = id.clone();
-            // The sweep passes over a distro nothing holds open.
-            let looked = self.saved.repos.get(&key(&root)).and_then(|m| m.checked);
-            if in_wsl && looked.is_some_and(|(at, _)| now_secs - at >= SWEEP.as_secs_f64()) {
-                repo.check_at.get_or_insert(now);
-            }
+            // No save is seen there to ask for a sample.
+            repo.diff_pending |= in_wsl;
             self.remember(&root, id);
             return Vec::new();
         }
@@ -709,7 +771,10 @@ impl Engine {
         if self.avail == Avail::No && !cfg!(target_os = "macos") && self.git_retry.is_some_and(|t| now >= t) {
             self.avail = Avail::Unknown;
         }
-        if self.avail == Avail::No || self.rejected.get(&root).is_some_and(|t| now < *t) {
+        if (self.avail == Avail::No && !in_wsl) || self.rejected.get(&root).is_some_and(|t| now < *t) {
+            return Vec::new();
+        }
+        if distro.is_some_and(|d| !self.git.held(&d)) {
             return Vec::new();
         }
         if !root.join(".git").exists() {
@@ -725,7 +790,7 @@ impl Engine {
         }
         // Probed on the first repo only: a machine without repos never runs git (on macOS the
         // /usr/bin/git stub can pop up an install dialog).
-        if self.avail == Avail::Unknown {
+        if self.avail == Avail::Unknown && !in_wsl {
             if self.git.available() {
                 self.avail = Avail::Yes;
             } else {
@@ -774,6 +839,7 @@ impl Engine {
             root,
             Repo {
                 id,
+                reflog: in_wsl.then(|| reflog_len(&dirs.gitdir)).flatten(),
                 gitdir: dirs.gitdir,
                 common: dirs.common,
                 check_at: (!fresh).then_some(now),
@@ -796,7 +862,7 @@ impl Engine {
         let Some(distro) = crate::wsl::path_distro(root) else {
             return true;
         };
-        held.get_or_insert_with(|| (self.wsl_held)()).iter().any(|d| d.eq_ignore_ascii_case(&distro))
+        held.get_or_insert_with(|| (self.git.wsl_held)()).iter().any(|d| d.eq_ignore_ascii_case(&distro))
     }
 
     /// Each update restarts kairosd. Repos followed in the last two days are watched again right away, not once their project
@@ -868,24 +934,31 @@ impl Engine {
     fn tick(&mut self, now: Instant, now_secs: f64) -> Vec<Event> {
         let mut out = Vec::new();
         self.drop_excluded();
-        let mut held = None;
         if now >= self.next_sweep {
             self.next_sweep = now + SWEEP;
-            let roots: Vec<PathBuf> = self.repos.keys().cloned().collect();
-            for root in roots {
-                if self.wsl_active(&root, &mut held) {
-                    if let Some(repo) = self.repos.get_mut(&root) {
-                        repo.check_at.get_or_insert(now);
-                    }
-                }
+            for repo in self.repos.values_mut() {
+                repo.check_at.get_or_insert(now);
             }
         }
+        let look_in_wsl = now >= self.next_wsl_look;
+        if look_in_wsl {
+            self.next_wsl_look = now + WSL_LOOK;
+        }
+        let mut held = None;
         let roots: Vec<PathBuf> = self.repos.keys().cloned().collect();
         for root in roots {
+            if crate::wsl::path_distro(&root).is_some() {
+                if !look_in_wsl || !self.wsl_active(&root, &mut held) {
+                    continue;
+                }
+                if let Some(repo) = self.repos.get_mut(&root) {
+                    repo.look(now);
+                }
+            }
             if self.repos.get(&root).and_then(|r| r.check_at).is_some_and(|t| now >= t) {
                 out.extend(self.check(&root, now_secs));
             }
-            if self.repos.get(&root).is_some_and(|r| r.diff_pending && now >= r.next_diff) && self.wsl_active(&root, &mut held) {
+            if self.repos.get(&root).is_some_and(|r| r.diff_pending && now >= r.next_diff) {
                 out.extend(self.sample(&root, now, now_secs));
             }
         }
@@ -933,7 +1006,7 @@ impl Engine {
             other => other,
         };
         let Ok(mut listed) = listed else { return out };
-        let mine = self.git.email(root);
+        let Ok(mine) = self.git.email(root) else { return out };
         let since = mark.since.floor() as i64;
         let mut reflog = None;
         listed.reverse();
@@ -971,6 +1044,12 @@ impl Engine {
                     out.push(Event::new(now_secs, Some(id.clone()), kind));
                 }
                 Err(Fail::Gone) => break,
+                // Left for when the distro is open again.
+                Err(Fail::Shut) => {
+                    self.saved.seen.pop();
+                    self.dirty = true;
+                    return out;
+                }
                 Err(_) => diag!("kairosd: warning: could not size a commit, skipping it"),
             }
         }
@@ -1900,7 +1979,7 @@ mod tests {
         let f = fixture("nogit");
         let root = repo(&f.dir, "r");
         commit(&root, "a.txt", "1\n");
-        let mut e = Engine::new(Git { program: "/nonexistent/kairos-git".into() }, f.dir.join("state.json"), Arc::new(Excluded::new(f.dir.clone())));
+        let mut e = Engine::new(Git { program: "/nonexistent/kairos-git".into(), ..Git::default() }, f.dir.join("state.json"), Arc::new(Excluded::new(f.dir.clone())));
         let t = Instant::now();
         assert!(e.register(root.clone(), "o/r".into(), t, now()).is_empty());
         assert!(e.avail == Avail::No);
@@ -1914,7 +1993,7 @@ mod tests {
         let f = fixture("lategit");
         let root = repo(&f.dir, "r");
         commit(&root, "a.txt", "1\n");
-        let mut e = Engine::new(Git { program: "/nonexistent/kairos-git".into() }, f.dir.join("state.json"), Arc::new(Excluded::new(f.dir.clone())));
+        let mut e = Engine::new(Git { program: "/nonexistent/kairos-git".into(), ..Git::default() }, f.dir.join("state.json"), Arc::new(Excluded::new(f.dir.clone())));
         let t = Instant::now();
         e.register(root.clone(), "o/r".into(), t, now());
         e.git = Git::default();
@@ -1986,7 +2065,7 @@ mod tests {
         let f = fixture("wsl-idle");
         let wsl_root = PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\ada\proj");
         let mut e = engine(&f.dir);
-        e.wsl_held = Vec::new;
+        e.git.wsl_held = Vec::new;
         let t = Instant::now();
         let ts = now();
         e.saved.repos.insert(
@@ -2002,21 +2081,74 @@ mod tests {
                 id: "ada/proj".into(),
                 gitdir: wsl_root.join(".git"),
                 common: wsl_root.join(".git"),
+                reflog: None,
                 check_at: None,
                 diff_pending: true,
                 next_diff: t,
                 last_diff: None,
             },
         );
+        e.git.wsl = || panic!("asked a distro nothing holds");
+        e.register(wsl_root.clone(), "ada/proj".into(), t, ts);
         assert!(e.tick(t + SWEEP, ts + 600.0).is_empty());
-        assert!(e.repos[&wsl_root].check_at.is_none(), "the sweep leaves it alone");
-        assert!(e.repos[&wsl_root].diff_pending, "so does the sampling");
+        let repo = &e.repos[&wsl_root];
+        assert!(repo.check_at.is_some() && repo.diff_pending, "left for when it's open again");
+        let other = PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\ada\other");
+        assert!(e.register(other.clone(), "ada/other".into(), t, ts).is_empty());
+        assert!(!e.rejected.contains_key(&other) && !e.repos.contains_key(&other));
+        assert!(matches!(e.git.head(&wsl_root), Err(Fail::Shut)));
+    }
 
-        // In front in a Windows app, looked at as often as the sweep would.
-        e.register(wsl_root.clone(), "ada/proj".into(), t, ts + 60.0);
-        assert!(e.repos[&wsl_root].check_at.is_none());
-        e.register(wsl_root.clone(), "ada/proj".into(), t, ts + 600.0);
-        assert!(e.repos[&wsl_root].check_at.is_some());
+    #[test]
+    fn a_wsl_repo_is_read_by_the_distros_own_git() {
+        let args = |root: &str| {
+            let cmd = Git::default().command(Some(Path::new(root)));
+            assert_eq!(cmd.get_program(), "wsl.exe");
+            assert!(cmd.get_current_dir().is_none());
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+        };
+        let git = "-e env GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git --no-pager --no-optional-locks -c core.fsmonitor=false -C";
+        assert_eq!(args(r"\\?\UNC\wsl$\Ubuntu-24.04\home\ada\proj"), format!("-d Ubuntu-24.04 -u ada {git} /home/ada/proj"));
+        assert_eq!(args(r"\\wsl.localhost\Debian\root\x"), format!("-d Debian -u root {git} /root/x"));
+        assert_eq!(args(r"\\wsl$\Debian\srv\app"), format!("-d Debian {git} /srv/app"));
+    }
+
+    // `sh` stands in for wsl.exe: what follows its own flags runs here, on a repo at the same path.
+    #[cfg(unix)]
+    #[test]
+    fn commits_and_changes_of_a_wsl_repo_are_read_and_wait_when_it_closes() {
+        let f = fixture("wsl-git");
+        let root = repo(&f.dir, "r");
+        let share = PathBuf::from(format!(r"\\wsl$\Ubuntu{}", root.to_string_lossy().replace('/', r"\")));
+        let first = commit(&root, "a.txt", "1\n");
+        let sha = commit(&root, "a.txt", "1\n2\n");
+        fs::write(root.join("a.txt"), "1\n2\n3\n").unwrap();
+        let git = Git {
+            wsl: || {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", r#"while [ "$1" != -e ]; do shift; done; shift; exec "$@""#, "wsl"]);
+                cmd
+            },
+            wsl_held: || vec!["ubuntu".into()],
+            ..Git::default()
+        };
+        let mut e = Engine::new(git, f.dir.join("state.json"), Arc::new(Excluded::new(f.dir.clone())));
+        assert_eq!(e.git.head(&share).unwrap().as_deref(), Some(sha.as_str()));
+        assert_eq!(e.git.email(&share).unwrap().as_deref(), Some("me@example.com"));
+        assert_eq!(e.git.commits(&share, Some(&first), &sha).unwrap().len(), 1);
+        assert_eq!(e.git.commit_size(&share, &sha).unwrap().changes, [change("a.txt", 1, 0)]);
+        assert_eq!(e.git.uncommitted(&share).unwrap().changes, [change("a.txt", 1, 0)]);
+        let dirs = e.git.dirs(&share).unwrap();
+        assert_eq!(crate::wsl::linux_path(&dirs.gitdir), Some(("Ubuntu".into(), root.join(".git").to_string_lossy().into_owned())));
+
+        e.git.wsl = || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exit 127"]);
+            cmd
+        };
+        assert!(matches!(e.git.head(&share), Err(Fail::NoGit)), "a distro without git");
+        e.git.wsl_held = Vec::new;
+        assert!(matches!(e.git.email(&share), Err(Fail::Shut)));
     }
 
     // kairosd has no console, so a console program it starts opens a window unless created without one.
@@ -2116,7 +2248,7 @@ mod tests {
             assert!(!git.dirs(&repo).unwrap().submodule);
             let head = git.head(&repo).unwrap().expect("a commit");
             assert_eq!(git.commits(&repo, None, &head).unwrap().len(), 1);
-            assert_eq!(git.email(&repo).as_deref(), Some("me@example.com"));
+            assert_eq!(git.email(&repo).unwrap().as_deref(), Some("me@example.com"));
             assert_eq!(totals(&git.commit_size(&repo, &head).unwrap()), (1, 2, 0));
             assert_eq!(totals(&git.uncommitted(&repo).unwrap()), (1, 1, 0));
         }
