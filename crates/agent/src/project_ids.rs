@@ -12,6 +12,8 @@ const MAX_ROOTS: usize = 512;
 struct Seen {
     id: String,
     at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
 }
 
 pub struct ProjectIds {
@@ -44,13 +46,25 @@ impl ProjectIds {
             }
             Some(seen) => Some(std::mem::replace(&mut seen.id, id.to_string())),
             None => {
-                self.roots.insert(key, Seen { id: id.to_string(), at: now });
+                self.roots.insert(key, Seen { id: id.to_string(), at: now, link: None });
                 self.evict();
                 None
             }
         };
         self.save();
         old
+    }
+
+    /// True when no root has had `url` yet, so it's sent once, not once per look, restart or clone.
+    pub fn link(&mut self, root: &Path, url: &str) -> bool {
+        let sent = self.roots.values().any(|s| s.link.as_deref() == Some(url));
+        let Some(seen) = self.roots.get_mut(root.to_string_lossy().as_ref()) else { return false };
+        if seen.link.as_deref() == Some(url) {
+            return false;
+        }
+        seen.link = Some(url.to_string());
+        self.save();
+        !sent
     }
 
     pub fn forget(&mut self, ex: &Exclusions) {
@@ -125,6 +139,24 @@ mod tests {
         let mut ids = ProjectIds::load(&dir);
         assert_eq!(ids.observe(a, "ada/a", 2.0).as_deref(), Some("a"));
         assert_eq!(ids.observe(b, "b", 2.0), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_is_new_once_across_looks_restarts_and_clones() {
+        let dir = tmp("link");
+        let (a, b) = (Path::new("/p/a"), Path::new("/p/b"));
+        let (gitlab, codeberg) = ("https://gitlab.com/ada/game", "https://codeberg.org/ada/game");
+        let mut ids = ProjectIds::load(&dir);
+        assert!(!ids.link(a, gitlab), "a root nothing observed");
+        ids.observe(a, "ada/game", 1.0);
+        assert!(ids.link(a, gitlab));
+        assert!(!ids.link(a, gitlab));
+        let mut ids = ProjectIds::load(&dir);
+        assert!(!ids.link(a, gitlab), "not again after a restart");
+        ids.observe(b, "ada/game", 2.0);
+        assert!(!ids.link(b, gitlab), "nor for another clone");
+        assert!(ids.link(a, codeberg), "it moved");
         let _ = fs::remove_dir_all(&dir);
     }
 

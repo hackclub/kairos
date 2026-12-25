@@ -356,6 +356,11 @@ pub enum Kind {
     ProjectAlias {
         from: String,
     },
+    /// Where the event's project is on the web, when its origin is on a host `project::is_repo_link` takes: a project id
+    /// alone doesn't say the host. Never credited.
+    ProjectRepo {
+        url: String,
+    },
     Pause {
         until: f64,
     },
@@ -500,6 +505,7 @@ impl Kind {
             Kind::AiHeartbeat { .. } => "ai_heartbeat",
             Kind::WakatimeSetup { .. } => "wakatime_setup",
             Kind::ProjectAlias { .. } => "project_alias",
+            Kind::ProjectRepo { .. } => "project_repo",
             Kind::Pause { .. } => "pause",
             Kind::Resume {} => "resume",
             Kind::Receipt { .. } => "receipt",

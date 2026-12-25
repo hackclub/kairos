@@ -242,6 +242,7 @@ fn describe(e: &Event) -> String {
         }
         Kind::AgentEdit { added, removed, .. } => s.push_str(&format!(" added={added} removed={removed}")),
         Kind::ProjectAlias { from } => s.push_str(&format!(" from={from}")),
+        Kind::ProjectRepo { url } => s.push_str(&format!(" url={url}")),
         _ => {}
     }
     if let Some(p) = &e.project {
@@ -464,6 +465,8 @@ impl Recorder {
             // What the person does on the frames page still counts while paused, and a late prompt is about an earlier time.
             Msg::Event(e) if matches!(e.kind, Kind::FrameDeleted { .. } | Kind::FrameProject { .. } | Kind::LatePrompt { .. }) => self.write(e),
             Msg::Event(e) if self.paused() && matches!(e.kind, Kind::Focus { .. }) => self.held_focus = Some(e),
+            // Sent once, so a pause can't drop it: it goes out with the next event.
+            Msg::Event(e) if self.paused() && matches!(e.kind, Kind::ProjectRepo { .. }) => self.held.push(e),
             Msg::Event(e) | Msg::Hook(e) if self.paused() || self.from_pause(&e) => self.in_pause(e),
             Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
             // A receipt is stamped when it arrives, so held back it would still say when the computer was on.
@@ -1030,6 +1033,18 @@ mod tests {
 
     fn paused_at(events: &[Event]) -> f64 {
         events.iter().find(|e| matches!(e.kind, Kind::Pause { .. })).unwrap().ts
+    }
+
+    #[test]
+    fn a_repo_address_found_in_a_pause_goes_out_after_it() {
+        let (mut rec, dir) = recorder("repo-paused");
+        rec.handle(Msg::Pause(now() + 1000.0));
+        let url = "https://gitlab.com/ada/game";
+        rec.handle(Msg::Event(Event::new(now(), Some("ada/game".into()), Kind::ProjectRepo { url: url.into() })));
+        let sent = || logged(&dir).iter().any(|e| matches!(&e.kind, Kind::ProjectRepo { url: u } if u == url));
+        assert!(!sent(), "nothing from the pause");
+        rec.handle(Msg::Resume);
+        assert!(sent());
     }
 
     #[test]

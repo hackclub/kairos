@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use kairos_core::event::{Event, Kind, MAX_PATHS, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
-use kairos_core::project::{project_of, Project};
+use kairos_core::project::{git_config, normalize_remote, origin_url, project_of, repo_link, Project};
 use kairos_core::remote::home_of;
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -156,6 +156,15 @@ fn observe(root: &Path, id: &str, ids: &mut ProjectIds, out: &Sender<Msg>) {
         diag!("kairosd: project {from} is now {id}");
         let _ = out.send(Msg::Event(Event::new(now(), Some(id.to_string()), Kind::ProjectAlias { from })));
     }
+    if let Some(url) = link_of(root, id).filter(|url| ids.link(root, url)) {
+        let _ = out.send(Msg::Event(Event::new(now(), Some(id.to_string()), Kind::ProjectRepo { url })));
+    }
+}
+
+// None when the config now names another repo than the one `id` came from.
+fn link_of(root: &Path, id: &str) -> Option<String> {
+    let remote = origin_url(&std::fs::read_to_string(git_config(root)?).ok()?)?;
+    repo_link(&remote).filter(|_| normalize_remote(&remote).as_deref() == Some(id))
 }
 
 // A repo cloned inside a watched folder is its own project, as it is for agent edits.
@@ -460,6 +469,37 @@ mod tests {
         fs::write(root.join("src/a.rs"), "x").unwrap();
         assert!(orx.recv_timeout(Duration::from_secs(3)).is_err(), "nothing watches a folder only an agent edited");
         assert_eq!(grx.try_iter().count(), 0, "nor the git watcher");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_repo_on_gitlab_reports_its_address_once_and_one_on_github_never() {
+        let base = std::env::temp_dir().join(format!("kairos-watch-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data")).unwrap();
+        for (dir, url) in [("game", "https://ada:secret@gitlab.com/ada/game.git"), ("site", "git@github.com:ada/site.git")] {
+            fs::create_dir_all(base.join(dir).join(".git")).unwrap();
+            fs::write(base.join(dir).join(".git/config"), format!("[remote \"origin\"]\n\turl = {url}\n")).unwrap();
+        }
+        #[cfg(not(windows))]
+        let base = base.canonicalize().unwrap();
+        let watch = |base: &Path| {
+            let (wtx, wrx) = mpsc::channel();
+            let (otx, orx) = mpsc::channel();
+            spawn(wrx, wtx.clone(), otx, base.join("data"), mpsc::channel().0, Arc::new(Excluded::new(base.join("data"))));
+            for (dir, id) in [("site", "ada/site"), ("game", "ada/game"), ("game", "ada/game")] {
+                wtx.send(Watch::Seen(base.join(dir), id.into())).unwrap();
+            }
+            (wtx, orx)
+        };
+        let (_keep, orx) = watch(&base);
+        let Msg::Event(e) = orx.recv_timeout(Duration::from_secs(3)).unwrap() else {
+            panic!("expected an event");
+        };
+        assert_eq!((e.project.as_deref(), e.kind), (Some("ada/game"), Kind::ProjectRepo { url: "https://gitlab.com/ada/game".into() }));
+        assert!(orx.recv_timeout(Duration::from_secs(1)).is_err());
+        let (_keep2, again) = watch(&base);
+        assert!(again.recv_timeout(Duration::from_secs(1)).is_err(), "nor after a restart");
         let _ = fs::remove_dir_all(&base);
     }
 

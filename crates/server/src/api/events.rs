@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use deadpool_postgres::GenericClient;
 use kairos_core::event::{verify_chain, MAX_CHANGES, MAX_PATH_LEN};
+use kairos_core::project::is_repo_link;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -239,6 +240,11 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
             &[&dev.user_id, p, &repo_url(p), first, last],
         )
         .await?;
+    }
+    for (v, r) in up.events.iter().zip(&rows).filter(|(_, r)| r.kind == "project_repo") {
+        let url = v.get("url").and_then(Value::as_str).filter(|u| is_repo_link(u));
+        let (Some(project), Some(url)) = (r.project.as_deref(), url) else { continue };
+        tx.execute("UPDATE projects SET repo_url = $3 WHERE user_id = $1 AND id = $2", &[&dev.user_id, &project, &url]).await?;
     }
     // First seen wins, except the device that made a commit replaces a sighting pulled onto another device that uploaded first.
     let date_limit = now() + GIT_DATE_SLACK;

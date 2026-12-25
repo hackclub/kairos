@@ -146,10 +146,13 @@ macro_rules! canon_commits {
 }
 pub(crate) use canon_commits;
 
+// `link` is one a device reported (not the github.com guess from the id): the canonical project's, else a merged one's.
 macro_rules! canon_projects {
     () => {
-        "(SELECT p.id, p.repo_url, p.hidden, g.first_seen, g.last_seen FROM projects p
-          JOIN (SELECT COALESCE(a.canonical, m.id) AS id, min(m.first_seen) AS first_seen, max(m.last_seen) AS last_seen
+        "(SELECT p.id, COALESCE(g.link, p.repo_url) AS repo_url, p.hidden, g.first_seen, g.last_seen FROM projects p
+          JOIN (SELECT COALESCE(a.canonical, m.id) AS id, min(m.first_seen) AS first_seen, max(m.last_seen) AS last_seen,
+                       (array_agg(m.repo_url ORDER BY a.canonical IS NOT NULL, m.last_seen DESC)
+                            FILTER (WHERE m.repo_url NOT LIKE 'https://github.com/%'))[1] AS link
                 FROM projects m LEFT JOIN project_aliases a ON a.user_id = m.user_id AND a.alias = m.id
                 WHERE m.user_id = $1 GROUP BY 1) g ON g.id = p.id
           WHERE p.user_id = $1)"

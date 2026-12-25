@@ -12,7 +12,7 @@ use chrono::{DateTime, Months, NaiveDate, NaiveDateTime, Utc};
 use kairos_core::{total_secs, union, Interval};
 use serde_json::{json, Value};
 
-use crate::aliases;
+use crate::aliases::{self, canon_projects};
 use crate::api::stats::{hidden_projects, languages, load_carved_groups, load_carved_totals};
 use crate::auth::{User, USER_COLUMNS};
 use crate::credit::MAX_SPAN;
@@ -831,7 +831,7 @@ async fn project_rows(st: &St, t: &Target, hidden: &HashSet<String>, win: (f64, 
                     .map_err(anyhow::Error::from)
                 },
                 async {
-                    c.query("SELECT id, repo_url FROM projects WHERE user_id = $1", &[&t.user.id])
+                    c.query(&format!("SELECT id, repo_url FROM {} p", canon_projects!()), &[&t.user.id])
                         .await
                         .map_err(anyhow::Error::from)
                 },

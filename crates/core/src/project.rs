@@ -395,6 +395,30 @@ pub fn origin_url(config: &str) -> Option<String> {
     None
 }
 
+const LINK_HOSTS: [&str; 3] = ["gitlab.com", "codeberg.org", "bitbucket.org"];
+const MAX_LINK: usize = 512;
+
+/// Whether `url` is a repo's address the server may link to: https, one of `LINK_HOSTS` and a plain path.
+pub fn is_repo_link(url: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|r| r.split_once('/')) else { return false };
+    let plain = |s: &str| !s.bytes().all(|b| b == b'.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    url.len() <= MAX_LINK && LINK_HOSTS.contains(&host) && path.split('/').count() >= 2 && path.split('/').all(plain)
+}
+
+/// The web address of a remote on one of `LINK_HOSTS`. Only its host and path are kept: a remote can carry a user, a
+/// token, a port or a query.
+pub fn repo_link(remote: &str) -> Option<String> {
+    let remote = remote.trim();
+    let (authority, path) = match remote.split_once("://") {
+        Some((_, rest)) => rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len())),
+        None => remote.split_once(':')?,
+    };
+    let host = authority.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
+    let path = path.split(['?', '#']).next()?.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    Some(format!("https://{host}/{path}")).filter(|u| is_repo_link(u))
+}
+
 pub fn normalize_remote(url: &str) -> Option<String> {
     let url = url.trim();
     let path = match url.split_once("://") {
@@ -428,6 +452,47 @@ mod tests {
         assert!(!in_home(Path::new("/home/ada/.local/share/tool"), home));
         assert!(!in_home(Path::new("/opt/homebrew"), home));
         assert!(!in_home(Path::new("/home/adam/game"), home));
+    }
+
+    #[test]
+    fn only_the_address_of_a_repo_on_a_host_the_server_links_to_is_kept() {
+        for (remote, link) in [
+            ("https://gitlab.com/ada/game.git", "https://gitlab.com/ada/game"),
+            ("https://ada:glpat-secret@GitLab.com:443/a/b/c.git/?private_token=secret#x", "https://gitlab.com/a/b/c"),
+            ("ssh://git@codeberg.org:22/ada/game", "https://codeberg.org/ada/game"),
+            ("git@bitbucket.org:ada/game.git", "https://bitbucket.org/ada/game"),
+            ("  git@gitlab.com:/a/b.c/d_e-f.git  ", "https://gitlab.com/a/b.c/d_e-f"),
+            ("http://token@codeberg.org/ada/game", "https://codeberg.org/ada/game"),
+        ] {
+            assert_eq!(repo_link(remote).as_deref(), Some(link), "{remote}");
+        }
+        for remote in [
+            "https://github.com/ada/game.git",
+            "git@github.com:ada/game.git",
+            "https://gitlab.example.com/ada/game",
+            "https://gitlab.com.evil.example/ada/game",
+            "https://gitlab.com@evil.example/ada/game",
+            "https://evil.example/@gitlab.com/ada/game",
+            "https://evil.example?@gitlab.com/ada/game",
+            "https://user:pa/ss@gitlab.com/ada/game",
+            "oauth2:secret@gitlab.com:ada/game",
+            "git@gitlab-work:ada/game",
+            "https://gitlab.com/ada",
+            "https://gitlab.com/ada/../game",
+            "https://gitlab.com/ada//game",
+            "https://gitlab.com/ada/my game",
+            "https://gitlab.com/ada/g%40me",
+            "C:\\code\\game",
+            "/srv/git/game.git",
+            "",
+        ] {
+            assert_eq!(repo_link(remote), None, "{remote}");
+        }
+        assert!(is_repo_link("https://gitlab.com/a/b"));
+        for url in ["http://gitlab.com/a/b", "https://GitLab.com/a/b", "https://gitlab.com/a/b/", "https://gitlab.com/a/b?x=1", "https://u@gitlab.com/a/b", "https://gitlab.com:443/a/b", "https://gitlab.com/a/.", "https://github.com/a/b", "javascript:alert(1)"] {
+            assert!(!is_repo_link(url), "{url}");
+        }
+        assert!(!is_repo_link(&format!("https://gitlab.com/a/{}", "b".repeat(600))));
     }
 
     #[test]

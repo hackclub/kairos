@@ -424,11 +424,12 @@ impl Gen<'_> {
             r if r < 0.98 => {
                 let ts = self.t;
                 let project = self.rng.pick(&PROJECTS);
-                let kind = match self.rng.below(5) {
+                let kind = match self.rng.below(6) {
                     0 => Kind::Commit { sha: "abcdef1".into(), files: 1, added: 3, removed: 1, authored: None, committed: None, via: Some(Via::Commit), changes: vec![], replaces: None, not_before: None },
                     1 => Kind::Diff { files: 2, added: 4, removed: 4, changes: vec![] },
                     2 => Kind::AgentCommit { session: "s1".into(), sha: None },
                     3 => Kind::ProjectAlias { from: "old/name".into() },
+                    4 => Kind::ProjectRepo { url: "https://gitlab.com/old/name".into() },
                     _ => Kind::Backends { focus: "x".into(), idle: "y".into(), focus_error: None, idle_error: None },
                 };
                 self.push(ts, Some(project), None, kind);

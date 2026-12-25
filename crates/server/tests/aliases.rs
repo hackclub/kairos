@@ -6,6 +6,7 @@ use axum::http::{Method, StatusCode};
 use common::{day_seconds, upload, user_id, Browser, Chain, TestApp};
 use kairos_core::event::{Class, Event, Kind, Via};
 use kairos_server::util::now;
+use serde_json::Value;
 
 const SHA_A: &str = "abc1234def5678abc1234def5678abc1234def56";
 const SHA_B: &str = "bbbbbbb1111111111111111111111111111111aa";
@@ -420,5 +421,59 @@ async fn a_device_stops_adding_moves_at_the_cap() {
     assert_eq!(app.count("SELECT count(*) FROM project_links WHERE user_id = $1", uid).await, cap);
     assert_eq!(app.count("SELECT count(*) FROM project_links WHERE user_id = $1 AND from_id = 'a'", uid).await, 1);
     assert_eq!(app.count("SELECT count(*) FROM project_links WHERE user_id = $1 AND from_id = 'c'", uid).await, 0);
+    app.finish().await;
+}
+
+fn repo(url: &str) -> Kind {
+    Kind::ProjectRepo { url: url.into() }
+}
+
+async fn links(app: &TestApp) -> BTreeMap<String, Value> {
+    let details = app.api(Method::GET, "/api/v1/users/ada/projects/details", None, None).await.json();
+    details["projects"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), p["repo_url"].clone())).collect()
+}
+
+#[tokio::test]
+async fn a_reported_repo_address_replaces_the_github_guess() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    let (token, uid) = ada(&app, &mut b).await;
+    let t = now();
+    let mut chain = Chain::default();
+    chain.push(t - 7200.0, Some("b/c"), repo("https://gitlab.com/a/b/c"));
+    chain.editing("b/c", t - 7100.0, t - 6500.0);
+    chain.push(t - 6400.0, Some("ada/other"), repo("https://evil.example/ada/other"));
+    chain.push(t - 6300.0, Some("ada/other"), repo("javascript:alert(1)"));
+    chain.editing("ada/other", t - 6200.0, t - 5600.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    // A later upload's insert of the same project leaves it.
+    chain.editing("b/c", t - 5000.0, t - 4400.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+
+    let got = links(&app).await;
+    assert_eq!(got["b/c"], "https://gitlab.com/a/b/c");
+    assert_eq!(got["ada/other"], "https://github.com/ada/other");
+    assert!(b.get("/settings").await.body.contains("href=\"https://gitlab.com/a/b/c\""));
+    let page = b.get("/@ada/p/b/c").await;
+    assert!(page.body.contains("href=\"https://gitlab.com/a/b/c\"") && !page.body.contains("github.com/b/c"), "{}", page.body);
+
+    // Merged into a project that has only the guess or nothing, the address comes along; a project's own comes first.
+    chain.editing("game", t - 4000.0, t - 3400.0);
+    chain.editing("ada/new", t - 3300.0, t - 2700.0);
+    chain.push(t - 2600.0, Some("ada/own"), repo("https://codeberg.org/ada/own"));
+    chain.editing("ada/own", t - 2500.0, t - 1900.0);
+    chain.push(t - 1800.0, Some("x/moved"), repo("https://bitbucket.org/x/moved"));
+    chain.editing("x/moved", t - 1700.0, t - 1100.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    let csrf = b.get("/settings").await.csrf();
+    for (from, into) in [("b/c", "game"), ("x/moved", "ada/own")] {
+        assert_eq!(b.post("/settings/projects/merge", &[("csrf", &csrf), ("from", from), ("into", into)]).await.status, StatusCode::OK);
+    }
+    let got = links(&app).await;
+    assert_eq!(got["game"], "https://gitlab.com/a/b/c");
+    assert_eq!(got["ada/own"], "https://codeberg.org/ada/own");
+    assert_eq!(got["ada/new"], "https://github.com/ada/new");
+    assert!(b.get("/@ada/p/game").await.body.contains("href=\"https://gitlab.com/a/b/c\""));
+    assert_eq!(app.count("SELECT count(*) FROM projects WHERE user_id = $1 AND id = 'game' AND repo_url IS NULL", uid).await, 1, "unmerging gives it back");
     app.finish().await;
 }

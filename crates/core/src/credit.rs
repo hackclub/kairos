@@ -1928,6 +1928,7 @@ pub fn agent_turns_renamed<'a>(events: &'a [Event], renames: &Renames) -> Vec<(I
                 | Kind::Reader { .. }
                 | Kind::Blocked { .. }
                 | Kind::Exclusions { .. }
+                | Kind::ProjectRepo { .. }
                 | Kind::Frame { .. }
                 | Kind::FrameDeleted { .. }
                 | Kind::FrameProject { .. }
