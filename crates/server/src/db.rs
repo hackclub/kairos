@@ -37,6 +37,7 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[
     (30, "device_clocks", include_str!("../migrations/0030_device_clocks.sql")),
     (31, "late_prompts", include_str!("../migrations/0031_late_prompts.sql")),
     (32, "hackatime_owner", include_str!("../migrations/0032_hackatime_owner.sql")),
+    (33, "present_keys", include_str!("../migrations/0033_present_keys.sql")),
 ];
 const MIGRATION_LOCK: i64 = 0x6b61_6972_6f73;
 
