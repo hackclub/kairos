@@ -117,7 +117,21 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 fn rest_under(path: &Path, base: &Path) -> Option<PathBuf> {
-    strip_base(path, base, cfg!(windows))
+    let rest = strip_base(path, base, cfg!(windows));
+    #[cfg(unix)]
+    let rest = rest.or_else(|| strip_other_case(path, base));
+    rest
+}
+
+// macOS disks usually ignore case, but not always, so another spelling counts only when the disk says it's the same folder.
+#[cfg(unix)]
+fn strip_other_case(path: &Path, base: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut rest = path.components();
+    let lower = |c: std::path::Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let head: PathBuf = base.components().map(|b| rest.next().filter(|p| lower(*p) == lower(b))).collect::<Option<_>>()?;
+    let file = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    (file(&head)? == file(base)?).then(|| rest.as_path().to_path_buf())
 }
 
 // The part of `path` after `base`, whole components only, in `path`'s own casing. With `windows` set, case is ignored
@@ -544,6 +558,25 @@ mod tests {
         let synced = [home.clone(), home.join("OneDrive"), home.join("OneDrive/Documents")];
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/game/src"), &synced), Some(home.join("OneDrive/game")));
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/Documents/game"), &synced), Some(home.join("OneDrive/Documents/game")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_spelling_is_the_same_folder_only_when_the_disk_says_so() {
+        let home = std::env::temp_dir().join(format!("kairos-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("Documents/mygame/src")).unwrap();
+        // A disk that ignores case has this spelling already; one that keeps it gets a link standing in for it.
+        let _ = std::os::unix::fs::symlink("Documents", home.join("documents"));
+        let holders = [home.clone(), home.join("Documents")];
+        assert_eq!(loose_root(&home.join("documents/mygame/src"), &holders), Some(home.join("documents/mygame")));
+        assert!(!one_project(&home.join("documents"), &holders));
+        fs::create_dir(home.join("Code")).unwrap();
+        if fs::create_dir(home.join("code")).is_ok() {
+            assert!(!under(&home.join("code/game"), &home.join("Code")), "two folders on a disk that keeps case");
+        }
+        assert!(!under(&home.join("DOCUMENTS/mygame"), &home.join("Music")));
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
