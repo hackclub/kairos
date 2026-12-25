@@ -161,10 +161,12 @@ fn point(data: &Path, s: &mut State, url: Option<String>, key: Option<String>) {
 }
 
 /// A new key written over the config Kairos holds. Next to Kairos's own url it's for the url already saved, unless it's
-/// the second tracker's, which Hackatime would turn down.
+/// the second tracker's or one only WakaTime.com gives out, which Hackatime would turn down.
 fn written(data: &Path, s: &mut State, url: Option<String>, key: String) {
     if !url.as_deref().is_some_and(is_kairos) {
         point(data, s, url, Some(key));
+    } else if key.starts_with("waka_") && sends_to_hackatime(s.api_url.as_deref(), s.api_key.as_deref()) {
+        point(data, s, None, Some(key));
     } else if s.also.as_ref().is_none_or(|t| t.key != key) {
         s.api_key = Some(key);
     }
@@ -1251,6 +1253,26 @@ mod tests {
         assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(SPLITTER, NEWER_KEY)), "an editor key for Kairos itself");
         assert_eq!(settings(&cfg), pair_of(Some(&api_url()), &ours));
         assert_eq!(hosts(&data), ["hackatime.hackclub.com", "split.example"]);
+    }
+
+    #[test]
+    fn a_new_wakatime_key_typed_into_the_editor_never_becomes_hackatimes() {
+        const ROTATED: &str = "waka_rotated";
+        for before in [Some(THEIR_KEY), None] {
+            let (_home, data, cfg) = home(&format!("rotated-{}", before.is_some()));
+            fs::write(&cfg, before.map_or(String::new(), |key| config(None, key))).unwrap();
+            take(&data, &cfg).unwrap();
+            connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+            fs::write(&cfg, config(Some(&api_url()), ROTATED)).unwrap();
+            repoint(&data, 1.0).unwrap().unwrap();
+            assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(DEFAULT_API_URL, ROTATED)), "{before:?}");
+        }
+        let (_home, data, cfg) = home("rotated-splitter");
+        fs::write(&cfg, config(Some(SPLITTER), THEIR_KEY)).unwrap();
+        take(&data, &cfg).unwrap();
+        fs::write(&cfg, config(Some(&api_url()), ROTATED)).unwrap();
+        repoint(&data, 1.0).unwrap().unwrap();
+        assert_eq!(both(&data), (to(SPLITTER, ROTATED), None), "their only tracker keeps its url");
     }
 
     #[test]
