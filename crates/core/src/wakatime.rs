@@ -12,6 +12,7 @@ use crate::paths::API_PORT;
 const STATE: &str = "wakatime.json";
 const LOCK: &str = "wakatime.lock";
 const BACKUP: &str = "wakatime.cfg.before-kairos";
+const ASIDE: &str = "wakatime-also.json";
 const SECTION: &str = "settings";
 
 pub fn api_url() -> String {
@@ -26,10 +27,23 @@ pub fn relay_dir(data: &Path) -> PathBuf {
     data.join("relay")
 }
 
+/// What waits for the second tracker, see [`second_upstream`].
+pub fn second_relay_dir(data: &Path) -> PathBuf {
+    data.join("relay-also")
+}
+
 pub const RELAY_EXT: &str = "req";
 
 pub fn relay_waiting(data: &Path) -> usize {
-    let Ok(dir) = fs::read_dir(relay_dir(data)) else {
+    waiting_in(&relay_dir(data))
+}
+
+pub fn second_waiting(data: &Path) -> usize {
+    waiting_in(&second_relay_dir(data))
+}
+
+fn waiting_in(dir: &Path) -> usize {
+    let Ok(dir) = fs::read_dir(dir) else {
         return 0;
     };
     dir.flatten().filter(|e| e.path().extension().is_some_and(|x| x == RELAY_EXT)).count()
@@ -94,36 +108,89 @@ fn is_kairos_server(data: &Path, url: &str) -> bool {
 /// device or the server).
 pub fn upstream(data: &Path) -> Option<Upstream> {
     let s = state(data)?;
-    let key = s.api_key?;
-    let url = normalize(s.api_url.as_deref().unwrap_or(DEFAULT_API_URL)).to_string();
+    usable(data, s.api_url.as_deref(), s.api_key?)
+}
+
+/// The other tracker heartbeats go on to as well as Hackatime.
+pub fn second_upstream(data: &Path) -> Option<Upstream> {
+    let t = state(data)?.also?;
+    usable(data, t.url.as_deref(), t.key)
+}
+
+/// The hosts heartbeats go on to.
+pub fn hosts(data: &Path) -> Vec<String> {
+    [upstream(data), second_upstream(data)].into_iter().flatten().map(|u| u.host().to_string()).collect()
+}
+
+fn usable(data: &Path, url: Option<&str>, key: String) -> Option<Upstream> {
+    let url = normalize(url.unwrap_or(DEFAULT_API_URL)).to_string();
     (authority(&url).is_some() && !is_kairos(&url) && !is_kairos_server(data, &url)).then_some(Upstream { url, key })
 }
 
 /// Where Hackatime's setup points wakatime-cli.
 pub const HACKATIME_API_URL: &str = "https://hackatime.hackclub.com/api/hackatime/v1";
 const HACKATIME_HOST: &str = "hackatime.hackclub.com";
+/// Where Hackatime ran before. An account there isn't another tracker.
+const OLD_HACKATIME_HOST: &str = "waka.hackclub.com";
+
+fn is_hackatime(url: &str) -> bool {
+    authority(url).is_some_and(|host| host.eq_ignore_ascii_case(HACKATIME_HOST))
+}
+
+fn sends_to_hackatime(url: Option<&str>, key: Option<&str>) -> bool {
+    key.is_some() && url.is_some_and(is_hackatime)
+}
+
+/// `url` and `key` as a tracker to keep passing heartbeats on to once Hackatime takes their place.
+fn tracker(data: &Path, url: Option<&str>, key: Option<&str>) -> Option<Tracker> {
+    let to = usable(data, url, key?.to_string())?;
+    (!is_hackatime(&to.url) && !to.host().eq_ignore_ascii_case(OLD_HACKATIME_HOST)).then(|| Tracker { url: url.map(String::from), key: to.key })
+}
+
+/// Heartbeats now go on to `url` with `key`, written over what `s` had. Hackatime keeps its place when another tracker is
+/// written, and a tracker whose place Hackatime takes still gets them.
+fn point(data: &Path, s: &mut State, url: Option<String>, key: Option<String>) {
+    if sends_to_hackatime(url.as_deref(), key.as_deref()) {
+        s.also = tracker(data, s.api_url.as_deref(), s.api_key.as_deref()).or(s.also.take());
+    } else if sends_to_hackatime(s.api_url.as_deref(), s.api_key.as_deref()) {
+        s.also = tracker(data, url.as_deref(), key.as_deref()).or(s.also.take());
+        return;
+    }
+    (s.api_url, s.api_key) = (url, key);
+}
+
+/// A new key written over the config Kairos holds. Next to Kairos's own url it's for the url already saved, unless it's
+/// the second tracker's, which Hackatime would turn down.
+fn written(data: &Path, s: &mut State, url: Option<String>, key: String) {
+    if !url.as_deref().is_some_and(is_kairos) {
+        point(data, s, url, Some(key));
+    } else if s.also.as_ref().is_none_or(|t| t.key != key) {
+        s.api_key = Some(key);
+    }
+}
 
 /// Whether heartbeats reach a Hackatime account: through the relay when Kairos holds the config at `path`, else straight from it.
 pub fn on_hackatime(data: &Path, path: &Path) -> bool {
-    let hackatime = |url: &str| authority(url).is_some_and(|host| host.eq_ignore_ascii_case(HACKATIME_HOST));
     if state(data).is_some_and(|s| s.config == path) {
-        return upstream(data).is_some_and(|u| hackatime(&u.url));
+        return upstream(data).is_some_and(|u| is_hackatime(&u.url));
     }
     let text = read(path).ok().flatten().unwrap_or_default();
-    get(&text, "api_key").is_some() && get(&text, "api_url").is_some_and(|u| hackatime(&u))
+    sends_to_hackatime(get(&text, "api_url").as_deref(), get(&text, "api_key").as_deref())
 }
 
 /// Sends heartbeats to the Hackatime account `key` belongs to: the relay passes them on with it when Kairos holds the config,
-/// else the config at `path` gets it.
+/// else the config at `path` gets it. Another tracker they had stays as a second one.
 pub fn connect_hackatime(data: &Path, path: &Path, key: &str) -> Result<()> {
     let _lock = lock(data)?;
     if let Some(mut s) = state(data).filter(|s| s.config == path) {
-        s.api_url = Some(HACKATIME_API_URL.to_string());
-        s.api_key = Some(key.to_string());
+        point(data, &mut s, Some(HACKATIME_API_URL.to_string()), Some(key.to_string()));
         return save_state(data, &s);
     }
     let text = read(path)?.unwrap_or_default();
     keep_original(data, &text)?;
+    if let Some(also) = tracker(data, get(&text, "api_url").as_deref(), get(&text, "api_key").as_deref()) {
+        save_json(data, ASIDE, &Aside { config: path.to_path_buf(), also })?;
+    }
     write(path, &set(&set(&text, "api_url", Some(HACKATIME_API_URL)), "api_key", Some(key)))
 }
 
@@ -244,7 +311,45 @@ pub fn config_path() -> Option<PathBuf> {
     Some(if !legacy.exists() && xdg.exists() { xdg } else { legacy })
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Another tracker's `api_url` and `api_key` as the config had them. It's passed on to as well as Hackatime, and it's what
+/// the config gets back.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tracker {
+    pub url: Option<String>,
+    pub key: String,
+}
+
+impl std::fmt::Debug for Tracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = self.url.as_deref().map(|u| authority(u).unwrap_or_default());
+        f.debug_struct("Tracker").field("host", &url).field("key", &"<hidden>").finish()
+    }
+}
+
+/// The second tracker of a config Kairos isn't holding right now: given back for a while, or connected to Hackatime before
+/// Kairos took it.
+#[derive(Serialize, Deserialize)]
+struct Aside {
+    config: PathBuf,
+    also: Tracker,
+}
+
+fn aside(data: &Path) -> Option<Aside> {
+    serde_json::from_str(&fs::read_to_string(data.join(ASIDE)).ok()?).ok()
+}
+
+fn drop_aside(data: &Path) -> Result<()> {
+    match fs::remove_file(data.join(ASIDE)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", data.join(ASIDE).display())),
+        _ => Ok(()),
+    }
+}
+
+pub fn has_second(data: &Path) -> bool {
+    state(data).is_some_and(|s| s.also.is_some()) || aside(data).is_some()
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub key: String,
     pub config: PathBuf,
@@ -254,6 +359,14 @@ pub struct State {
     /// When kairosd last pointed the config back at Kairos after something else changed it (unix seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repointed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also: Option<Tracker>,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State").field("config", &self.config).field("also", &self.also).field("repointed", &self.repointed).finish_non_exhaustive()
+    }
 }
 
 pub fn state(data: &Path) -> Option<State> {
@@ -261,10 +374,14 @@ pub fn state(data: &Path) -> Option<State> {
 }
 
 fn save_state(data: &Path, s: &State) -> Result<()> {
+    save_json(data, STATE, s)
+}
+
+fn save_json<T: Serialize>(data: &Path, name: &str, value: &T) -> Result<()> {
     fs::create_dir_all(data).with_context(|| format!("creating {}", data.display()))?;
-    let target = data.join(STATE);
+    let target = data.join(name);
     let tmp = target.with_extension("json.tmp");
-    write_private(&tmp, serde_json::to_string_pretty(s)?.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
+    write_private(&tmp, serde_json::to_string_pretty(value)?.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, &target).with_context(|| format!("writing {}", target.display()))
 }
 
@@ -340,10 +457,19 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
     let current = text.as_deref().unwrap_or("");
     let saved = state(data).filter(|s| s.config == path);
     if let Some(other) = state(data).filter(|s| s.config != path) {
-        release_locked(data).with_context(|| format!("putting back {}", other.config.display()))?;
+        release_locked(data, true).with_context(|| format!("putting back {}", other.config.display()))?;
     }
+    let (url, key) = (get(current, "api_url"), get(current, "api_key"));
     let s = match saved {
-        Some(s) if get(current, "api_url").as_deref() == Some(api_url().as_str()) => s,
+        Some(s) if url.as_deref() == Some(api_url().as_str()) => s,
+        // Changed since Kairos last looked: what [`repoint`] would have made of it.
+        Some(mut s) if url.is_some() || key.is_some() => {
+            if let Some(key) = key.filter(|k| *k != s.key) {
+                written(data, &mut s, url, key);
+            }
+            (s.existed, s.repointed) = (text.is_some(), None);
+            s
+        }
         saved => State {
             key: match saved {
                 Some(s) => s.key,
@@ -351,13 +477,17 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
             },
             config: path.to_path_buf(),
             existed: text.is_some(),
-            api_url: get(current, "api_url"),
-            api_key: get(current, "api_key"),
+            also: aside(data).filter(|a| a.config == path && url.as_deref().is_some_and(is_hackatime)).map(|a| a.also),
+            api_url: url,
+            api_key: key,
             repointed: None,
         },
     };
     keep_original(data, current)?;
     save_state(data, &s)?;
+    if aside(data).is_some_and(|a| a.config == path) {
+        drop_aside(data)?;
+    }
     let text = set(&set(current, "api_url", Some(&api_url())), "api_key", Some(&s.key));
     write(path, &text)
 }
@@ -365,7 +495,8 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
 /// Puts Kairos back in a config it holds that something else changed: Hackatime's setup and its editor sign-in write
 /// their own `api_url` and `api_key`, and a plugin's api key command writes just the key. A new key becomes what heartbeats
 /// are passed on with, along with the url written next to it. Without one, where they went before stays: a saved key is
-/// never sent to a url it wasn't written with. `None` when nothing changed, Kairos holds no config, or it was emptied.
+/// never sent to a url it wasn't written with. Hackatime and one other tracker both keep getting them, see [`point`].
+/// `None` when nothing changed, Kairos holds no config, or it was emptied.
 pub fn repoint(data: &Path, now: f64) -> Result<Option<State>> {
     if state(data).is_none() {
         return Ok(None);
@@ -383,10 +514,7 @@ pub fn repoint(data: &Path, now: f64) -> Result<Option<State>> {
         return Ok(None);
     }
     if let Some(key) = key.filter(|k| *k != s.key) {
-        if !ours {
-            s.api_url = url;
-        }
-        s.api_key = Some(key);
+        written(data, &mut s, url, key);
     }
     s.repointed = Some(now);
     save_state(data, &s)?;
@@ -402,12 +530,32 @@ pub enum Released {
 }
 
 pub fn release(data: &Path) -> Result<Released> {
-    if state(data).is_none() && !parked(data) {
+    if state(data).is_none() && !parked(data) && aside(data).is_none() {
         return Ok(Released::NotTaken);
     }
     let _lock = lock(data)?;
     unmark_parked(data)?;
-    release_locked(data)
+    if state(data).is_some() {
+        release_locked(data, true)
+    } else {
+        release_aside(data)
+    }
+}
+
+/// Gives the second tracker back to a config Kairos isn't holding, while it still sends to Hackatime the way Kairos left it.
+fn release_aside(data: &Path) -> Result<Released> {
+    let Some(a) = aside(data) else {
+        return Ok(Released::NotTaken);
+    };
+    let text = read(&a.config)?.unwrap_or_default();
+    let released = if get(&text, "api_url").as_deref().is_some_and(is_hackatime) {
+        write(&a.config, &set(&set(&text, "api_url", a.also.url.as_deref()), "api_key", Some(&a.also.key)))?;
+        Released::Restored(a.config)
+    } else {
+        Released::NotTaken
+    };
+    drop_aside(data)?;
+    Ok(released)
 }
 
 const PARKED: &str = "wakatime-parked.json";
@@ -454,9 +602,12 @@ fn park_locked(data: &Path) -> Result<Option<Released>> {
     let Some(s) = state(data) else {
         return Ok(None);
     };
+    if let Some(also) = s.also {
+        save_json(data, ASIDE, &Aside { config: s.config.clone(), also })?;
+    }
     let text = serde_json::to_string(&Parked { config: s.config.clone() })?;
     write_private(&data.join(PARKED), text.as_bytes()).with_context(|| format!("writing {}", data.join(PARKED).display()))?;
-    release_locked(data).map(Some)
+    release_locked(data, false).map(Some)
 }
 
 /// Takes back a config [`park`] gave back. `None` when none was. The marker goes last, so the relay never sees a config
@@ -477,7 +628,8 @@ pub fn unpark(data: &Path) -> Result<Option<PathBuf>> {
     Ok(parked.map(|p| p.config))
 }
 
-fn release_locked(data: &Path) -> Result<Released> {
+/// `for_good` gives back what the person had before Kairos. Otherwise (for a while) heartbeats go on to Hackatime.
+fn release_locked(data: &Path, for_good: bool) -> Result<Released> {
     let Some(s) = state(data) else {
         return Ok(Released::NotTaken);
     };
@@ -485,7 +637,11 @@ fn release_locked(data: &Path) -> Result<Released> {
     let released = if get(&text, "api_url").as_deref() != Some(api_url().as_str()) {
         Released::Untouched(s.config.clone())
     } else {
-        let back = set(&set(&text, "api_url", s.api_url.as_deref()), "api_key", s.api_key.as_deref());
+        let (url, key) = match &s.also {
+            Some(t) if for_good => (t.url.as_deref(), Some(t.key.as_str())),
+            _ => (s.api_url.as_deref(), s.api_key.as_deref()),
+        };
+        let back = set(&set(&text, "api_url", url), "api_key", key);
         if !s.existed && is_empty(&back) {
             fs::remove_file(&s.config).with_context(|| format!("removing {}", s.config.display()))?;
         } else {
@@ -847,9 +1003,10 @@ mod tests {
         fs::write(&cfg, set(&set(&text, "api_url", Some(other)), "api_key", Some("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"))).unwrap();
         repoint(&data, 77.0).unwrap();
         let up = upstream(&data).unwrap();
+        assert_eq!((up.url.as_str(), up.key.as_str()), (hackatime, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"), "Hackatime keeps its place");
+        let up = second_upstream(&data).unwrap();
         assert_eq!((up.url.as_str(), up.key.as_str()), (other, "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"), "a new key comes with its url");
-        fs::write(&cfg, set(&set(&text, "api_url", Some(hackatime)), "api_key", Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"))).unwrap();
-        repoint(&data, 78.0).unwrap();
+        state_without_second(&data);
 
         fs::write(&cfg, "[settings]\ndebug = true\n").unwrap();
         assert_eq!(repoint(&data, 80.0).unwrap(), None, "emptied by hand");
@@ -906,6 +1063,202 @@ mod tests {
         assert_eq!(upstream_after(&format!("[settings]\napi_url = ftp://h.example/v1\napi_key = {key}\n")), None);
     }
 
+    const HACKATIME_KEY: &str = "11111111-2222-4333-8444-555555555555";
+    const NEWER_KEY: &str = "66666666-7777-4888-9999-000000000000";
+    const THEIR_KEY: &str = "99999999-8888-4777-8666-555555555555";
+    const SPLITTER: &str = "https://split.example/api/v1";
+
+    fn state_without_second(data: &Path) {
+        let mut s = state(data).unwrap();
+        s.also = None;
+        save_state(data, &s).unwrap();
+    }
+
+    fn config(url: Option<&str>, key: &str) -> String {
+        let text = set("", "api_key", Some(key));
+        set(&text, "api_url", url)
+    }
+
+    type Pair = Option<(String, String)>;
+
+    fn pair(u: Option<Upstream>) -> Pair {
+        u.map(|u| (u.url, u.key))
+    }
+
+    fn both(data: &Path) -> (Pair, Pair) {
+        (pair(upstream(data)), pair(second_upstream(data)))
+    }
+
+    fn to(url: &str, key: &str) -> Pair {
+        Some((url.to_string(), key.to_string()))
+    }
+
+    fn settings(cfg: &Path) -> (Option<String>, Option<String>) {
+        let text = fs::read_to_string(cfg).unwrap();
+        (get(&text, "api_url"), get(&text, "api_key"))
+    }
+
+    fn pair_of(url: Option<&str>, key: &str) -> (Option<String>, Option<String>) {
+        (url.map(String::from), Some(key.to_string()))
+    }
+
+    fn home(tag: &str) -> (Home, PathBuf, PathBuf) {
+        let home = Home::new(tag);
+        let (data, cfg) = (home.0.join("data"), home.0.join(".wakatime.cfg"));
+        (home, data, cfg)
+    }
+
+    #[test]
+    fn connecting_hackatime_keeps_the_tracker_the_person_had() {
+        for (tag, url, shown) in [("splitter", Some(SPLITTER), SPLITTER), ("wakatime-com", None, DEFAULT_API_URL)] {
+            let (_home, data, cfg) = home(tag);
+            fs::write(&cfg, config(url, THEIR_KEY)).unwrap();
+            take(&data, &cfg).unwrap();
+            connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+            assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(shown, THEIR_KEY)), "{tag}");
+            assert!(on_hackatime(&data, &cfg));
+
+            connect_hackatime(&data, &cfg, NEWER_KEY).unwrap();
+            take(&data, &cfg).unwrap();
+            assert_eq!(both(&data), (to(HACKATIME_API_URL, NEWER_KEY), to(shown, THEIR_KEY)), "{tag}: again changes only Hackatime's key");
+
+            assert_eq!(release(&data).unwrap(), Released::Restored(cfg.clone()));
+            assert_eq!(settings(&cfg), pair_of(url, THEIR_KEY), "{tag}: what they had before Kairos");
+        }
+    }
+
+    #[test]
+    fn a_tracker_replaced_in_the_config_before_kairos_takes_it_is_still_passed_on_to() {
+        let (_home, data, cfg) = home("later-take");
+        fs::write(&cfg, config(Some(SPLITTER), THEIR_KEY)).unwrap();
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+        assert_eq!(settings(&cfg), pair_of(Some(HACKATIME_API_URL), HACKATIME_KEY));
+        connect_hackatime(&data, &cfg, NEWER_KEY).unwrap();
+        assert!(has_second(&data));
+        take(&data, &cfg).unwrap();
+        assert_eq!(both(&data), (to(HACKATIME_API_URL, NEWER_KEY), to(SPLITTER, THEIR_KEY)));
+        assert!(!data.join(ASIDE).exists());
+        release(&data).unwrap();
+        assert_eq!(settings(&cfg), pair_of(Some(SPLITTER), THEIR_KEY));
+
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+        assert_eq!(release(&data).unwrap(), Released::Restored(cfg.clone()), "given back though it was never taken");
+        assert_eq!(settings(&cfg), pair_of(Some(SPLITTER), THEIR_KEY));
+        assert!(!has_second(&data));
+        assert_eq!(release(&data).unwrap(), Released::NotTaken);
+
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+        fs::write(&cfg, config(Some("https://third.example/v1"), NEWER_KEY)).unwrap();
+        assert_eq!(release(&data).unwrap(), Released::NotTaken, "changed by hand since");
+        assert_eq!(settings(&cfg), pair_of(Some("https://third.example/v1"), NEWER_KEY));
+    }
+
+    #[test]
+    fn only_a_real_tracker_is_kept_as_a_second_one() {
+        for (tag, url, key) in [
+            ("hackatime", Some(HACKATIME_API_URL.to_string()), Some(NEWER_KEY)),
+            ("old-hackatime", Some("https://waka.hackclub.com/api".to_string()), Some(NEWER_KEY)),
+            ("this-device", Some(api_url()), Some(NEWER_KEY)),
+            ("server", Some(format!("{DEFAULT_SERVER}/api/hackatime/v1")), Some(NEWER_KEY)),
+            ("no-key", Some(SPLITTER.to_string()), None),
+            ("not-http", Some("ftp://split.example".to_string()), Some(NEWER_KEY)),
+        ] {
+            let text = set(&set("", "api_url", url.as_deref()), "api_key", key);
+            for held in [true, false] {
+                let (_home, data, cfg) = home(&format!("not-second-{tag}-{held}"));
+                fs::write(&cfg, &text).unwrap();
+                if held {
+                    take(&data, &cfg).unwrap();
+                }
+                connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+                assert!(!has_second(&data), "{tag} {held}");
+                take(&data, &cfg).unwrap();
+                assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), None), "{tag} {held}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_stay_when_something_writes_over_the_config() {
+        let (_home, data, cfg) = home("written");
+        fs::write(&cfg, config(None, THEIR_KEY)).unwrap();
+        take(&data, &cfg).unwrap();
+        let ours = state(&data).unwrap().key;
+
+        fs::write(&cfg, config(Some(HACKATIME_API_URL), HACKATIME_KEY)).unwrap();
+        repoint(&data, 1.0).unwrap().unwrap();
+        assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(DEFAULT_API_URL, THEIR_KEY)), "Hackatime's setup script");
+
+        fs::write(&cfg, config(Some(SPLITTER), NEWER_KEY)).unwrap();
+        repoint(&data, 2.0).unwrap().unwrap();
+        assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(SPLITTER, NEWER_KEY)), "the newest tracker is the second");
+
+        fs::write(&cfg, config(Some(&api_url()), NEWER_KEY)).unwrap();
+        repoint(&data, 3.0).unwrap().unwrap();
+        assert_eq!(both(&data).0, to(HACKATIME_API_URL, HACKATIME_KEY), "the second one's key alone never goes to Hackatime");
+
+        fs::write(&cfg, config(Some(&format!("{DEFAULT_SERVER}/api/hackatime/v1")), "77777777-7777-4888-9999-000000000000")).unwrap();
+        repoint(&data, 4.0).unwrap().unwrap();
+        assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(SPLITTER, NEWER_KEY)), "an editor key for Kairos itself");
+        assert_eq!(settings(&cfg), pair_of(Some(&api_url()), &ours));
+        assert_eq!(hosts(&data), ["hackatime.hackclub.com", "split.example"]);
+    }
+
+    #[test]
+    fn taking_again_before_kairosd_pointed_a_changed_config_back_keeps_both() {
+        let (_home, data, cfg) = home("retake");
+        fs::write(&cfg, config(Some(SPLITTER), THEIR_KEY)).unwrap();
+        take(&data, &cfg).unwrap();
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+        let key = state(&data).unwrap().key;
+        fs::write(&cfg, config(Some(HACKATIME_API_URL), NEWER_KEY)).unwrap();
+        take(&data, &cfg).unwrap();
+        assert_eq!(state(&data).unwrap().key, key);
+        assert_eq!(both(&data), (to(HACKATIME_API_URL, NEWER_KEY), to(SPLITTER, THEIR_KEY)));
+        fs::write(&cfg, set(&fs::read_to_string(&cfg).unwrap(), "api_url", Some("https://third.example/v1"))).unwrap();
+        take(&data, &cfg).unwrap();
+        assert_eq!(both(&data), (to(HACKATIME_API_URL, NEWER_KEY), to(SPLITTER, THEIR_KEY)), "Kairos's own key goes nowhere");
+    }
+
+    #[test]
+    fn giving_back_for_a_while_sends_to_hackatime_and_taking_again_brings_the_second_back() {
+        let (_home, data, cfg) = home("park-second");
+        fs::write(&cfg, config(Some(SPLITTER), THEIR_KEY)).unwrap();
+        take(&data, &cfg).unwrap();
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+
+        park(&data).unwrap();
+        assert_eq!(settings(&cfg), pair_of(Some(HACKATIME_API_URL), HACKATIME_KEY));
+        assert!(has_second(&data));
+        unpark(&data).unwrap().unwrap();
+        assert_eq!(both(&data), (to(HACKATIME_API_URL, HACKATIME_KEY), to(SPLITTER, THEIR_KEY)));
+
+        drop(park_to_quit(&data).unwrap());
+        assert_eq!(settings(&cfg), pair_of(Some(HACKATIME_API_URL), HACKATIME_KEY));
+        take(&data, &cfg).unwrap();
+        assert_eq!(both(&data).1, to(SPLITTER, THEIR_KEY), "turned on again while quit");
+
+        drop(park_to_quit(&data).unwrap());
+        assert_eq!(release(&data).unwrap(), Released::Restored(cfg.clone()), "uninstalling stops kairosd first");
+        assert_eq!(settings(&cfg), pair_of(Some(SPLITTER), THEIR_KEY));
+        assert!(!has_second(&data) && !parked(&data));
+    }
+
+    #[test]
+    fn an_old_state_file_still_loads_and_keys_stay_out_of_debug_output() {
+        let (_home, data, cfg) = home("old-state");
+        fs::create_dir_all(&data).unwrap();
+        let old = serde_json::json!({ "key": NEWER_KEY, "config": cfg, "existed": true, "api_url": SPLITTER, "api_key": THEIR_KEY });
+        fs::write(data.join(STATE), old.to_string()).unwrap();
+        assert_eq!(both(&data), (to(SPLITTER, THEIR_KEY), None));
+
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+        let shown = format!("{:?} {:?}", state(&data).unwrap(), second_upstream(&data).unwrap());
+        for key in [HACKATIME_KEY, THEIR_KEY, NEWER_KEY] {
+            assert!(!shown.contains(key), "{shown}");
+        }
+    }
+
     #[test]
     fn api_urls_are_read_like_wakatime_cli() {
         for (given, wanted) in [
@@ -936,6 +1289,10 @@ mod tests {
             fs::write(relay_dir(&home.0).join(name), "x").unwrap();
         }
         assert_eq!(relay_waiting(&home.0), 2);
+        assert_eq!(second_waiting(&home.0), 0);
+        fs::create_dir_all(second_relay_dir(&home.0)).unwrap();
+        fs::write(second_relay_dir(&home.0).join("1.req"), "x").unwrap();
+        assert_eq!((relay_waiting(&home.0), second_waiting(&home.0)), (2, 1));
     }
 
     #[test]

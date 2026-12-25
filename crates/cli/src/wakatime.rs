@@ -45,8 +45,7 @@ pub fn describe() -> Result<String> {
     if parked && !crate::install::daemon_running() {
         return Ok("Kairos is off, so WakaTime plugins have their earlier settings back until it starts again.".into());
     }
-    let upstream = wakatime::upstream(&paths::data_dir());
-    let mut out = say(wakatime::points(&path)?, upstream.as_ref().map(|u| u.host()), &path);
+    let mut out = say(wakatime::points(&path)?, &wakatime::hosts(&paths::data_dir()), &path);
     if let Some(line) = repointed() {
         out = format!("{out}\n{line}");
     }
@@ -64,18 +63,26 @@ pub fn repointed() -> Option<String> {
     let data = paths::data_dir();
     let s = wakatime::state(&data)?;
     let when = DateTime::from_timestamp(s.repointed? as i64, 0)?.with_timezone(&Local).format("%b %-d, %H:%M").to_string();
-    Some(changed(&s.config, &when, wakatime::upstream(&data).as_ref().map(|u| u.host())))
+    Some(changed(&s.config, &when, &wakatime::hosts(&data)))
 }
 
-fn changed(config: &Path, when: &str, passed_on_to: Option<&str>) -> String {
-    let on = passed_on_to.map(|h| format!(" and passes heartbeats on to {h} with the new key")).unwrap_or_default();
+fn changed(config: &Path, when: &str, passed_on_to: &[String]) -> String {
+    let on = match passed_on_to {
+        [] => String::new(),
+        [host] => format!(" and passes heartbeats on to {host} with the new key"),
+        hosts => format!(" and passes heartbeats on to {}", hosts.join(" and ")),
+    };
     format!("{} was changed to send heartbeats elsewhere on {when}. Kairos pointed it back{on}.", config.display())
 }
 
-fn say(points: Points, passed_on_to: Option<&str>, path: &Path) -> String {
+fn say(points: Points, passed_on_to: &[String], path: &Path) -> String {
     match points {
         Points::Kairos => {
-            let passed_on = passed_on_to.map(|host| format!(", and Kairos passes them on to {host} like before")).unwrap_or_default();
+            let passed_on = match passed_on_to {
+                [] => String::new(),
+                [host] => format!(", and Kairos passes them on to {host} like before"),
+                hosts => format!(", and Kairos passes them on to {}", hosts.join(" and ")),
+            };
             format!("WakaTime editor plugins now send to Kairos{passed_on} ({}). kairos wakatime off puts your earlier settings back.", path.display())
         }
         Points::Elsewhere(url) => format!(
@@ -95,12 +102,17 @@ mod tests {
     fn says_when_the_config_was_pointed_back() {
         let path = Path::new("/home/a/.wakatime.cfg");
         assert_eq!(
-            changed(path, "Nov 22, 14:03", Some("hackatime.hackclub.com")),
+            changed(path, "Nov 22, 14:03", &["hackatime.hackclub.com".into()]),
             "/home/a/.wakatime.cfg was changed to send heartbeats elsewhere on Nov 22, 14:03. \
              Kairos pointed it back and passes heartbeats on to hackatime.hackclub.com with the new key."
         );
         assert_eq!(
-            changed(path, "Nov 22, 14:03", None),
+            changed(path, "Nov 22, 14:03", &["hackatime.hackclub.com".into(), "api.wakatime.com".into()]),
+            "/home/a/.wakatime.cfg was changed to send heartbeats elsewhere on Nov 22, 14:03. \
+             Kairos pointed it back and passes heartbeats on to hackatime.hackclub.com and api.wakatime.com."
+        );
+        assert_eq!(
+            changed(path, "Nov 22, 14:03", &[]),
             "/home/a/.wakatime.cfg was changed to send heartbeats elsewhere on Nov 22, 14:03. Kairos pointed it back."
         );
     }
@@ -109,12 +121,17 @@ mod tests {
     fn says_where_heartbeats_go_on_to() {
         let path = Path::new("/home/a/.wakatime.cfg");
         assert_eq!(
-            say(Points::Kairos, Some("hackatime.hackclub.com"), path),
+            say(Points::Kairos, &["hackatime.hackclub.com".into()], path),
             "WakaTime editor plugins now send to Kairos, and Kairos passes them on to hackatime.hackclub.com like before (/home/a/.wakatime.cfg). \
              kairos wakatime off puts your earlier settings back."
         );
         assert_eq!(
-            say(Points::Kairos, None, path),
+            say(Points::Kairos, &["hackatime.hackclub.com".into(), "api.wakatime.com".into()], path),
+            "WakaTime editor plugins now send to Kairos, and Kairos passes them on to hackatime.hackclub.com and api.wakatime.com \
+             (/home/a/.wakatime.cfg). kairos wakatime off puts your earlier settings back."
+        );
+        assert_eq!(
+            say(Points::Kairos, &[], path),
             "WakaTime editor plugins now send to Kairos (/home/a/.wakatime.cfg). kairos wakatime off puts your earlier settings back."
         );
     }

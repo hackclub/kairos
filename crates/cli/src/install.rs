@@ -1229,6 +1229,8 @@ pub fn uninstall(args: &[String]) -> Result<()> {
         println!("Could not take Kairos off your PATH ({e:#}).");
     }
     kairos_core::sources::amp::remove_plugin();
+    // A second tracker's key goes back into the config, so editor plugins still have one.
+    let had_second = kairos_core::wakatime::has_second(&paths::data_dir());
     let released = match crate::wakatime::release() {
         Ok(line) => {
             if let Some(line) = line {
@@ -1254,7 +1256,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     // Asked once the rest is done, so closing the window here leaves only the plugin (and Windows' kairos.exe), but
     // before remove_later, whose retries would run out while someone reads.
     let on_hackatime = kairos_core::wakatime::config_path().is_some_and(|p| kairos_core::wakatime::on_hackatime(&paths::data_dir(), &p));
-    crate::editors::remove_added(released && on_hackatime);
+    crate::editors::remove_added(released && (on_hackatime || had_second));
     if busy.is_empty() {
         let _ = fs::remove_dir(&dir);
     } else {
