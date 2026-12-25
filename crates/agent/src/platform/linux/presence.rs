@@ -1,7 +1,6 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -24,43 +23,6 @@ impl IdleState {
         }
         self.idle = now_idle;
         Some(if now_idle { Msg::Idled } else { Msg::Resumed })
-    }
-}
-
-/// The newest input something other than the desktop's idle source showed: when, as the bits of a unix time.
-static ELSEWHERE: AtomicU64 = AtomicU64::new(0);
-
-pub fn saw_elsewhere(at: f64) {
-    ELSEWHERE.store(at.to_bits(), Ordering::Relaxed);
-}
-
-pub fn take_elsewhere() -> Option<f64> {
-    Some(ELSEWHERE.swap(0, Ordering::Relaxed)).filter(|b| *b != 0).map(f64::from_bits)
-}
-
-/// Presence worked out from the inputs themselves, for a source that only reports those.
-pub struct Inputs {
-    tx: Sender<Msg>,
-    state: IdleState,
-    last: Instant,
-}
-
-impl Inputs {
-    pub fn new(tx: Sender<Msg>, threshold: Duration) -> Inputs {
-        Inputs { tx, state: IdleState { threshold, idle: false }, last: Instant::now() }
-    }
-
-    pub fn saw(&mut self, at: f64) {
-        let ago = Duration::from_secs_f64((now() - at).max(0.0));
-        self.last = self.last.max(Instant::now().checked_sub(ago).unwrap_or(self.last));
-        let _ = self.tx.send(Msg::Input(at));
-        self.tick();
-    }
-
-    pub fn tick(&mut self) {
-        if let Some(m) = self.state.observe(self.last.elapsed()) {
-            let _ = self.tx.send(m);
-        }
     }
 }
 
@@ -160,24 +122,6 @@ mod tests {
         assert!(s.observe(secs(300)).is_none());
         assert!(matches!(s.observe(secs(0)), Some(Msg::Resumed)));
         assert!(s.observe(secs(1)).is_none());
-    }
-
-    #[test]
-    fn inputs_alone_make_presence_and_an_old_one_does_not_bring_it_back() {
-        let (tx, rx) = mpsc::channel();
-        let mut inputs = Inputs::new(tx, secs(60));
-        inputs.tick();
-        assert!(rx.try_recv().is_err(), "whoever just started the desktop is there");
-        inputs.last = Instant::now().checked_sub(secs(61)).unwrap();
-        inputs.tick();
-        inputs.tick();
-        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [Msg::Idled]));
-        inputs.saw(now() - 61.0);
-        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [Msg::Input(_)]));
-        inputs.saw(now() - 1.0);
-        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [Msg::Input(_), Msg::Resumed]));
-        inputs.saw(now() - 30.0);
-        assert!(inputs.last.elapsed() < secs(2), "an input reported late doesn't take a newer one back");
     }
 
     #[test]

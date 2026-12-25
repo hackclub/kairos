@@ -51,7 +51,7 @@ pub fn godot_holds(dir: &Path) -> bool {
 pub fn spawn(mut sinks: Sinks) -> Backends {
     let _ = kairos_core::gnome_extension::refresh_gnome_extension();
     // No backend tells keys from other input.
-    let hooks = ttys::Hooks { scan: procs::ProcFs::scan, atime: procs::tty_atime, typed: |_| true, read: Some(presence::saw_elsewhere) };
+    let hooks = ttys::Hooks { scan: procs::ProcFs::scan, atime: procs::tty_atime, typed: |_| true };
     sinks.foreground = ttys::spawn(sinks.foreground, hooks);
     supervisor::spawn(sinks)
 }

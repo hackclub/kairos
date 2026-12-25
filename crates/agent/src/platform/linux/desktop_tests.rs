@@ -11,7 +11,7 @@ use zbus::interface;
 
 use super::backend::Running;
 use super::session::{self, SessionEnv};
-use super::{dbus_idle, gnome, kwin, presence, sway, toplevels, wayland_idle, x11};
+use super::{dbus_idle, gnome, kwin, sway, toplevels, wayland_idle, x11};
 use crate::platform::{Backends, Foreground, Sinks};
 use crate::Msg;
 
@@ -295,49 +295,6 @@ fn ext_idle_notify_reports_idle() {
     expect_msg(&rx, is_idled, "Idled");
 }
 
-/// Everything sent in the next `secs`.
-fn within(rx: &Receiver<Msg>, secs: u64) -> Vec<Msg> {
-    std::thread::sleep(Duration::from_secs(secs));
-    rx.try_iter().collect()
-}
-
-#[test]
-#[ignore = "needs Sway, see tests/linux-desktops"]
-fn a_playing_video_is_nobodys_input() {
-    let env = session_env();
-    let socket = env.sway_socket().expect("a Sway socket");
-    let sway = |c: &str| tool("swaymsg", &["-s", socket.to_str().unwrap(), c]);
-    let _window = Client::spawn("foot", &["-a", "video", "sleep", "600"]);
-    std::thread::sleep(Duration::from_secs(1));
-    let (tx, rx) = mpsc::channel();
-    let _run = wayland_idle::start(&env, tx, Duration::from_secs(3)).expect("ext-idle-notify backend");
-    within(&rx, 2);
-    tool("wtype", &["a"]);
-    expect_msg(&rx, |m| matches!(m, Msg::Input(_)), "Input");
-    while !matches!(rx.recv_timeout(Duration::from_millis(1500)), Err(_) | Ok(Msg::Idled)) {}
-    // What a video player asks for while it plays.
-    sway("[app_id=\"video\"] inhibit_idle open");
-    let got = within(&rx, 6);
-    assert!(matches!(got[..], [Msg::Idled]), "nobody touched anything");
-
-    if wayland_idle::hides_input(&env) {
-        presence::saw_elsewhere(crate::now());
-        let got = within(&rx, 3);
-        assert!(got.iter().any(is_resumed), "typing in a terminal shows while the desktop hides it");
-        expect_msg(&rx, is_idled, "Idled");
-    } else {
-        tool("wtype", &["a"]);
-        expect_msg(&rx, is_resumed, "Resumed");
-        expect_msg(&rx, is_idled, "Idled");
-    }
-    sway("[app_id=\"video\"] inhibit_idle none");
-    assert!(within(&rx, 2).is_empty(), "the end of the video is no input either");
-    presence::saw_elsewhere(crate::now());
-    assert!(within(&rx, 3).is_empty(), "the desktop would have shown it");
-    tool("wtype", &["a"]);
-    expect_msg(&rx, is_resumed, "Resumed");
-}
-
 #[test]
 #[ignore = "needs a graphical session found only through other processes, see tests/linux-desktops"]
 fn session_is_found_from_other_processes() {
@@ -455,13 +412,6 @@ fn dbus_kwin_service_receives_focus_and_notices_kwin_leaving() {
     assert_ne!(fg.window, 0);
     call("0", "", "", "");
     assert_eq!(rx.recv_timeout(WAIT).unwrap(), None);
-
-    let moved = |from: &Connection| {
-        from.call_method(Some("dev.obayy.Kairos"), "/Focus", Some("dev.obayy.Kairos.Focus"), "Moved", &()).unwrap();
-        presence::take_elsewhere().is_some()
-    };
-    assert!(moved(&kwin_conn));
-    assert!(!moved(&client), "only KWin knows where the pointer is");
 
     drop(kwin_conn);
     wait_dead(&run);
