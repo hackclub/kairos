@@ -909,6 +909,24 @@ fn v19_a_prompt_sent_long_after_it_was_written_is_typed() {
     }
 }
 
+#[test]
+fn v19_a_reply_can_be_read_after_the_next_prompt() {
+    // A 460 word reply at 1000 (2 min of words) and a prompt 10 s later, with the agent on that one until `done`. The person
+    // has input every second for `secs` from the prompt on.
+    let read = |class: Class, secs: u32, done: f64, credit: fn(&[Event], &[Vec<Event>]) -> Vec<Credit>| {
+        let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r")), prompt(100.0, 35, false), agent_start(101.0), reply(1000.0, 460)];
+        let inputs = [active(1000.0, 10), active(1010.0, secs)].concat();
+        events.extend((1..=10).map(|m| 1000.0 + 60.0 * f64::from(m)).filter(|t| *t <= 1060.0 + f64::from(secs)).map(|t| present_with(t, &input_bits(t, &inputs))));
+        events.extend([prompt(1010.0, 1, false), agent_start(1011.0), focus(1012.0, class, Some("o/r")), reply(done, 0)]);
+        secs_by(&credit(&events, &[]), CreditClass::Reading, Some("o/r")).round()
+    };
+    let agent = Class::AgentTerminal;
+    assert_eq!(read(agent, 300, 1900.0, credit_v18), 10.0);
+    assert_eq!(read(agent, 300, 1900.0, credit_v19), 120.0, "its words and no time to think");
+    assert_eq!(read(agent, 40, 1900.0, credit_v19), 50.0, "only seconds with input");
+    assert_eq!(read(Class::Other, 300, 1900.0, credit_v19), 12.0, "not somewhere else");
+}
+
 // An agent terminal in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a 35
 // word prompt for o/r whose log names no app, and a 230 word reply 100 s later read in the terminal.
 fn in_an_agent_terminal(t0: f64, shows: Option<&str>, typing: u32) -> Vec<Event> {

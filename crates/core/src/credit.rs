@@ -500,8 +500,9 @@ pub fn credit_v18_with(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Pa
     credit_with(all, params, true, true, true, true, true, true, true, true, true, true, Some(&typed_here), true, false)
 }
 
-/// credit_v18 where a prompt with a paste its harness marked is typed for the words outside it (see `typed_words`), and one
-/// sent long after it was written still finds its typing (see `DRAFT_SECS`).
+/// credit_v18 where a prompt with a paste its harness marked is typed for the words outside it (see `typed_words`), one sent long
+/// after it was written still finds its typing (see `DRAFT_SECS`), and a reply can be read after the next prompt too (see
+/// `late_reading`).
 pub fn credit_v19(events: &[Event], elsewhere: &[Vec<Event>]) -> Vec<Credit> {
     credit_v19_with(events, elsewhere, &V6Params::default())
 }
@@ -637,7 +638,7 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
     let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &named, &spans, &input, &typed, params, v7, v13, v18, v19), filled);
     let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &named, &spans, &presence, &typed, params, v7, v16), filled);
-    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &named, &spans, &presence, &typed, params, v7, v10, v14, v16), filled);
+    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &named, &spans, &presence, &typed, params, v7, v10, v14, v16, v19.then_some(&input)), filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
     let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
     let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
@@ -1355,6 +1356,10 @@ struct Reply<'a> {
     session: &'a str,
     from: f64,
     until: f64,
+    /// The next prompt came then, infinity when none did.
+    closed: f64,
+    /// The part of the budget its words take, without the time to think.
+    words: f64,
     budget: f64,
     project: Option<&'a str>,
     label: Option<&'a str>,
@@ -1372,8 +1377,9 @@ fn replies<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], named: &[Option<&'a
     let mut out = Vec::new();
     let mut unprompted: HashMap<&'a str, f64> = HashMap::new();
     let mut close = |session: &'a str, (from, reply_words, project, label, named, here, think): Pending<'a>, until: f64| {
-        let until = until.min(from + params.read_expiry_secs);
-        out.push(Reply { session, from, until, budget: (60.0 * reply_words as f64 / READ_WPM + think).min(cap), project, label, named, here });
+        let words = 60.0 * reply_words as f64 / READ_WPM;
+        let expiry = from + params.read_expiry_secs;
+        out.push(Reply { session, from, until: until.min(expiry), closed: until, words: words.min(cap), budget: (words + think).min(cap), project, label, named, here });
     };
     for (i, e) in ev.iter().enumerate() {
         match &e.kind {
@@ -1420,6 +1426,7 @@ fn reading_credits_v6<'a>(
     v10: bool,
     v14: bool,
     v16: bool,
+    late: Option<&[Interval]>,
 ) -> Labeled<'a> {
     let replies = replies(ev, labels, named, typed, params, v7, v10, v14, v16);
     let sends = t3_sends(ev, labels, typed, params.lookback_secs);
@@ -1470,6 +1477,60 @@ fn reading_credits_v6<'a>(
                     at += take;
                 }
                 x = stop;
+            }
+        }
+    }
+    if let Some(input) = late {
+        out.extend(late_reading(ev, spans, input, &replies, &left, &out, params, v7));
+    }
+    out
+}
+
+// credit_v19: the person can send the next prompt first and read the reply after. What is left for its words, without the
+// time to think, goes to seconds with input in the agent's window until the session's next reply. `read` is taken already.
+#[allow(clippy::too_many_arguments)]
+fn late_reading<'a>(ev: &[&'a Event], spans: &[Span], input: &[Interval], replies: &[Reply<'a>], left: &[f64], read: &Labeled<'a>, params: &V6Params, v7: bool) -> Labeled<'a> {
+    let mut done: HashMap<&str, Vec<f64>> = HashMap::new();
+    for e in ev {
+        if let Kind::ReplyDone { session, .. } = &e.kind {
+            done.entry(session).or_default().push(e.ts);
+        }
+    }
+    // (from, until, seconds left, reply)
+    let mut unread: Vec<(f64, f64, f64, &Reply)> = Vec::new();
+    for (r, left) in replies.iter().zip(left) {
+        let words = left - (r.budget - r.words);
+        let next = done.get(r.session).and_then(|d| d.get(d.partition_point(|t| *t <= r.closed))).copied().unwrap_or(f64::MAX);
+        let until = next.min(r.from + params.read_expiry_secs);
+        if words > EPS && r.closed < until {
+            unread.push((r.closed, until, words, r));
+        }
+    }
+    unread.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.3.session.cmp(b.3.session)));
+    let free = minus(input, &union(read.iter().map(|(c, _)| (c.start, c.end)).collect()));
+    let mut next = 0;
+    let mut live: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    for span in spans.iter().filter(|s| is_agent(s.class)) {
+        for (start, end) in within(&free, span.start, span.end) {
+            let mut x = start;
+            while x < end {
+                while next < unread.len() && unread[next].0 <= x {
+                    live.push(next);
+                    next += 1;
+                }
+                live.retain(|&i| unread[i].1 > x && unread[i].2 > EPS);
+                let upcoming = unread.get(next).map_or(f64::MAX, |u| u.0);
+                let stop = live.iter().map(|&i| unread[i].1).fold(end.min(upcoming), f64::min);
+                let Some(i) = live.iter().copied().rfind(|&i| fits(span, unread[i].3.project, unread[i].3.here, v7)) else {
+                    x = stop;
+                    continue;
+                };
+                let take = unread[i].2.min(stop - x);
+                let credit = Credit { start: x, end: x + take, project: unread[i].3.project.map(str::to_string), class: CreditClass::Reading };
+                out.push((credit, unread[i].3.named));
+                unread[i].2 -= take;
+                x += take;
             }
         }
     }
