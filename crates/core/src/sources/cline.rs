@@ -126,7 +126,9 @@ fn turns(msgs: &[Value], cwd: Option<&Path>) -> Vec<Turn> {
             }
         }
         if say == "text" || say == "completion_result" || ask == "completion_result" || ask == "followup" {
-            t.reply_words += words(s(m, "text"));
+            let n = words(s(m, "text"));
+            t.reply_words += n;
+            t.written.add(ts, n);
         }
         if WAITS.contains(&ask) || say == "completion_result" {
             t.files = files.len();
@@ -369,5 +371,11 @@ mod tests {
         assert_eq!(names(&out), ["prompt"]);
         assert_eq!(out[0].ts, t0 + 7150.0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_keeps_when_its_words_were_written() {
+        let ts = turns(&task(1_000.0), None);
+        assert_eq!(ts[0].written.list(1_060.0, 7), [(50, 3), (0, 4)]);
     }
 }

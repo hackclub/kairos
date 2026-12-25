@@ -5,7 +5,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
-use super::{snapshot, string_words, work, words, Found, Source};
+use super::{snapshot, string_words, work, words, Found, Source, Written};
 use crate::event::{Ask, Kind};
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
@@ -84,6 +84,7 @@ struct Turn {
     armed: bool,
     last_ts: f64,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<String>,
     calls: HashMap<String, Call>,
@@ -107,6 +108,7 @@ impl Turn {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: r.model.clone(),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -211,6 +213,7 @@ fn prompt(t: &mut Turn, r: &Row, out: &mut Vec<Found>) {
     t.open = true;
     t.last_ts = r.ts;
     t.reply_words = 0;
+    t.written.clear();
     t.tools = 0;
     t.files.clear();
     out.push(Found {
@@ -257,7 +260,9 @@ fn reply(t: &mut Turn, r: &Row, out: &mut Vec<Found>) {
         return;
     }
     t.last_ts = r.ts;
-    t.reply_words += words(&text(r.content.as_deref()).0);
+    let n = words(&text(r.content.as_deref()).0);
+    t.reply_words += n;
+    t.written.add(r.ts, n);
     if !calls.is_empty() && t.armed {
         t.armed = false;
         out.push(Found { ts: r.ts, cwd: r.cwd(), kind: Kind::AgentStart { session: r.session.clone() } });
@@ -869,5 +874,22 @@ mod tests {
             Kind::ReplyDone { reply_words, tools, files_changed, .. } => assert_eq!((*reply_words, *tools, *files_changed), (4, 2, 1)),
             k => panic!("{k:?}"),
         }
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written() {
+        let mut db = Db::new("wrote");
+        let mut src = started(&mut db, "cli");
+        let s = "20261124_153012_a1b2c3";
+        db.row(s, "user", Some("fix the typo"), &[("ts", "1795534212.0")]);
+        let read = call("call_01", "read_file", json!({ "path": "README.md" }));
+        db.row(s, "assistant", Some("Looking at it."), &[("ts", "1795534215.0"), ("calls", &read), ("finish", "tool_calls")]);
+        db.row(s, "assistant", Some("Fixed it in README.md."), &[("ts", "1795534270.0"), ("finish", "stop")]);
+        assert_eq!(wrote(&src.poll()), [(50, 3), (0, 4)]);
     }
 }

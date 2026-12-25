@@ -98,7 +98,9 @@ fn turns(doc: &Value) -> Vec<Turn> {
                 if let Some(model) = m.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     t.model = Some(model.to_string());
                 }
-                t.reply_words += words(&text_of(m.get("content")));
+                let n = words(&text_of(m.get("content")));
+                t.reply_words += n;
+                t.written.add(ts, n);
                 let calls: Vec<&Value> = m.get("toolCalls").and_then(Value::as_array).into_iter().flatten().collect();
                 for c in &calls {
                     let at = time(c.get("timestamp")).unwrap_or(ts);
@@ -492,5 +494,15 @@ mod tests {
             call("c7", "read_file", "success", 1_007.0, json!({ "file_path": "/w/p/a.rs" }), shown),
         ]);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_turn_keeps_when_its_words_were_written() {
+        let doc = json!({ "messages": [
+            user("u1", 1_000.0, "please fix it"),
+            gemini("g1", 1_003.0, "Looking at it.", edit(1_005.0)),
+            gemini("g2", 1_060.0, "Fixed it in a.rs.", json!([])),
+        ]});
+        assert_eq!(turns(&doc)[0].written.list(1_060.0, 7), [(50, 3), (0, 4)]);
     }
 }

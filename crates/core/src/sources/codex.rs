@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 use super::claude_history::appended;
 use super::t3code::{woke_thread, Accounts, T3Code};
 use super::tail::now;
-use super::{string_words, uri_path, work, words, Found, Source, Tail};
+use super::{string_words, uri_path, work, words, Found, Source, Tail, Written};
 use crate::event::{App, Ask, Kind, SKIPPED_KINDS};
 use crate::parse::timestamp;
 use crate::secret::{digest, prompt_hash};
@@ -61,6 +61,7 @@ struct Turn {
     open: bool,
     last_ts: f64,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<PathBuf>,
     done: VecDeque<String>,
@@ -132,7 +133,7 @@ impl Turn {
     fn save(&self) -> Value {
         json!({
             "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "armed": self.armed,
-            "last_ts": self.last_ts, "reply_words": self.reply_words, "tools": self.tools,
+            "last_ts": self.last_ts, "reply_words": self.reply_words, "written": self.written, "tools": self.tools,
             "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done, "texts": self.texts,
             "task": self.task, "prompted": self.prompted, "asked": self.asked, "open": self.open, "locked": self.locked, "left": self.left,
         })
@@ -152,6 +153,7 @@ impl Turn {
         t.left = v.get("left").and_then(Value::as_bool).unwrap_or(false);
         t.last_ts = v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0);
         t.reply_words = v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize;
+        t.written = v.get("written").and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default();
         t.tools = v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize;
         let strings = |k: &str| -> Vec<String> {
             v.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
@@ -237,6 +239,7 @@ impl Turn {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: self.model.clone(),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -304,6 +307,7 @@ impl Turn {
             self.armed = true;
             self.open = true;
             self.reply_words = 0;
+            self.written.clear();
             self.tools = 0;
             self.files.clear();
             self.texts.clear();
@@ -573,6 +577,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
     if t.left && ty == "response_item" && works {
         (t.open, t.left, t.locked) = (true, false, false);
         (t.reply_words, t.tools) = (0, 0);
+        t.written.clear();
         t.files.clear();
         out.push(Found { ts, cwd: t.cwd.clone(), kind: Kind::AgentStart { session: t.session.clone() } });
     }
@@ -630,7 +635,9 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
                 t.last_ts = ts;
                 for c in p.get("content").and_then(Value::as_array).into_iter().flatten() {
                     if c.get("type").and_then(Value::as_str) == Some("output_text") {
-                        t.reply_words += c.get("text").and_then(Value::as_str).map_or(0, words);
+                        let n = c.get("text").and_then(Value::as_str).map_or(0, words);
+                        t.reply_words += n;
+                        t.written.add(ts, n);
                     }
                 }
             }
@@ -1975,5 +1982,24 @@ mod tests {
         again.restore(&state);
         assert_eq!(prompts(&mut again), 1, "written while kairosd was off");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written_across_a_save() {
+        assert_eq!(wrote(&run(&[META, START, CTX, USER, SAY, FINAL, DONE])), [(50, 3), (0, 4)]);
+        let (mut t, mut t3, mut out) = (Turn::default(), T3Code::new(Vec::new()), Vec::new());
+        for l in [META, START, CTX, USER, SAY] {
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut t3, &History::default(), &mut out);
+        }
+        let mut t = Turn::load(Path::new("/x/s1.jsonl"), &t.save());
+        for l in [FINAL, DONE] {
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut t3, &History::default(), &mut out);
+        }
+        assert_eq!(wrote(&out), [(50, 3), (0, 4)]);
     }
 }

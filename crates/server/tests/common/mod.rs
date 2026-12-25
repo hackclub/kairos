@@ -306,7 +306,7 @@ impl Chain {
 
     /// Ends the turn `prompt` started, as the agent's reply does.
     pub fn reply(&mut self, ts: f64, project: Option<&str>, harness: &str) {
-        self.push_from(ts, project, harness, Kind::ReplyDone { session: "s1".into(), reply_words: 40, tools: 0, files_changed: 0, model: None });
+        self.push_from(ts, project, harness, Kind::ReplyDone { session: "s1".into(), reply_words: 40, tools: 0, files_changed: 0, model: None, wrote: Vec::new() });
     }
 
     pub fn push_from(&mut self, ts: f64, project: Option<&str>, harness: &str, kind: Kind) {

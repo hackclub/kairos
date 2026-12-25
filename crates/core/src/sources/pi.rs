@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::t3code::{woke_thread, T3Code};
-use super::{save_models, saved_models, snapshot, uri_path, work, words, Found, Source, Tail};
+use super::{save_models, saved_models, snapshot, uri_path, work, words, Found, Source, Tail, Written};
 use crate::event::Kind;
 use crate::parse::timestamp;
 use crate::secret::prompt_hash;
@@ -48,6 +48,7 @@ struct Turn {
     last_ts: f64,
     failed: Option<(String, f64)>,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<PathBuf>,
     calls: HashMap<String, Call>,
@@ -103,6 +104,7 @@ impl Turn {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: self.model.clone(),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -212,6 +214,7 @@ fn prompt(t: &mut Turn, m: &Value, ts: f64, t3: &mut T3Code, out: &mut Vec<Found
     t.open = true;
     t.last_ts = ts;
     t.reply_words = 0;
+    t.written.clear();
     t.tools = 0;
     t.files.clear();
     out.push(Found {
@@ -256,12 +259,14 @@ fn reply(t: &mut Turn, id: Option<&str>, m: &Value, ts: f64, out: &mut Vec<Found
     }
     t.failed = None;
     t.last_ts = ts;
-    t.reply_words += blocks(m)
+    let n = blocks(m)
         .iter()
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|b| b.get("text").and_then(Value::as_str))
         .map(words)
         .sum::<usize>();
+    t.reply_words += n;
+    t.written.add(ts, n);
     if !calls.is_empty() && t.armed {
         t.armed = false;
         out.push(Found { ts, cwd: t.cwd.clone(), kind: Kind::AgentStart { session: t.session.clone() } });
@@ -757,5 +762,19 @@ mod tests {
         std::fs::write(&other, format!("{header}\n{}\n{}\n", at(USER, 42), at(DONE, 46))).unwrap();
         assert_eq!(names(&again.poll()), ["prompt", "prompt", "reply_done", "reply_done"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written() {
+        let done = DONE.replace("10:15:56.951", "10:16:56.951");
+        let mut lines = session();
+        lines.pop();
+        lines.push(&done);
+        assert_eq!(wrote(&run(&lines)), [(60, 6), (0, 11)]);
     }
 }

@@ -15,7 +15,7 @@ async fn a_late_prompt_adds_time_only_while_it_is_approved() {
     // A month back, further than an upload may reach.
     let t = now() - 30.0 * 86_400.0;
     let mut chain = Chain::default();
-    chain.push_from(t, Some("ada/ship"), "claude-code", Kind::ReplyDone { session: "s1".into(), reply_words: 400, tools: 0, files_changed: 0, model: None });
+    chain.push_from(t, Some("ada/ship"), "claude-code", Kind::ReplyDone { session: "s1".into(), reply_words: 400, tools: 0, files_changed: 0, model: None, wrote: Vec::new() });
     let prompt = Kind::Prompt { words: 80, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
     chain.push_from(t + 1000.0, Some("ada/ship"), "claude-code", prompt);
     let late = |at: f64, session: &str| Kind::LatePrompt { at, session: session.into(), words: 80, pasted: false, sent: None, sent_from: SentFrom::Phone, reply_at: None, reply_words: None, done_at: None, done_words: None };

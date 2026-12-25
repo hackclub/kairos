@@ -77,6 +77,7 @@ fn handle() -> Option<()> {
                 tools: t.tools,
                 files_changed: t.files_changed,
                 model: t.model,
+                wrote: Vec::new(),
             }
         }
         _ => return None,

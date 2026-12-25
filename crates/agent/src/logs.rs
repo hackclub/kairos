@@ -625,7 +625,7 @@ mod tests {
             vec![
                 Kind::Prompt { words: 12, pasted: false, model: None, session: session(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None },
                 Kind::AgentStart { session: session() },
-                Kind::ReplyDone { session: session(), reply_words: 40, tools: 2, files_changed: 1, model: None },
+                Kind::ReplyDone { session: session(), reply_words: 40, tools: 2, files_changed: 1, model: None, wrote: Vec::new() },
                 Kind::AgentEdit { session: session(), path: file.to_string_lossy().into_owned(), added: 3, removed: 1 },
                 Kind::AgentCommit { session: session(), sha: Some("abc1234".into()) },
             ]

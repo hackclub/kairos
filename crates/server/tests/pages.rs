@@ -77,7 +77,7 @@ fn edit(c: &mut Chain, ts: f64, harness: &str, path: &str, added: u32, removed: 
 fn agent_run(c: &mut Chain, start: f64, end: f64, project: &str, harness: &str) {
     c.prompt(start, Some(project), harness);
     c.push_from(start + 5.0, Some(project), harness, Kind::AgentStart { session: "s1".into() });
-    c.push_from(end, Some(project), harness, Kind::ReplyDone { session: "s1".into(), reply_words: 40, tools: 3, files_changed: 1, model: None });
+    c.push_from(end, Some(project), harness, Kind::ReplyDone { session: "s1".into(), reply_words: 40, tools: 3, files_changed: 1, model: None, wrote: Vec::new() });
 }
 
 fn beat(c: &mut Chain, ts: f64, at: f64, path: &str) {
@@ -135,7 +135,7 @@ async fn june(app: &TestApp, ada: &mut Browser<'_>) {
     }
     c.editing("ada/site", local(1.0, 6.0, 0.0), local(1.0, 19.5, 0.0));
     c.push_from(local(2.0, 12.0, 0.0), Some("ada/site"), "claude-code", Kind::AgentStart { session: "s2".into() });
-    c.push_from(local(2.0, 12.0, 20.0), Some("ada/site"), "claude-code", Kind::ReplyDone { session: "s2".into(), reply_words: 40, tools: 3, files_changed: 1, model: None });
+    c.push_from(local(2.0, 12.0, 20.0), Some("ada/site"), "claude-code", Kind::ReplyDone { session: "s2".into(), reply_words: 40, tools: 3, files_changed: 1, model: None, wrote: Vec::new() });
     for i in 0..5 {
         beat(&mut c, local(1.0, 19.5, 1.0 + i as f64), local(1.0, 12.0, i as f64), "src/main.rs");
     }

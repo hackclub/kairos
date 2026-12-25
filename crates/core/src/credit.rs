@@ -720,7 +720,7 @@ pub fn with_late(events: &mut Vec<Event>, late: &[Event]) {
             known.entry((matches!(kind, Kind::Prompt { .. }), session.clone())).or_default().push((ts, events.len()));
             events.push(Event { harness: l.harness.clone(), ..Event::new(ts, l.project.clone(), kind) });
         };
-        let replied = |reply_words: usize| Kind::ReplyDone { session: session.clone(), reply_words, tools: 0, files_changed: 0, model: None };
+        let replied = |reply_words: usize| Kind::ReplyDone { session: session.clone(), reply_words, tools: 0, files_changed: 0, model: None, wrote: Vec::new() };
         if let Some((ts, words)) = reply {
             add(ts, replied(words));
         }

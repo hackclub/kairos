@@ -241,6 +241,7 @@ impl Composer {
             }
             let Some(t) = out.last_mut() else { continue };
             t.reply_words += b.words;
+            t.written.add(b.end.unwrap_or(b.ts).max(b.ts), b.words);
             if b.tool {
                 t.started.get_or_insert(b.ts);
                 t.tools += 1;
@@ -1097,5 +1098,23 @@ mod tests {
         let mut last = Cursor::new(vec![f.root.clone()]);
         last.restore(&again.state());
         assert!(sessions(&last.poll()).is_empty());
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written() {
+        let f = Fixture::new("wrote");
+        let mut src = Cursor::new(vec![f.root.clone()]);
+        assert!(src.poll().is_empty());
+        let t0 = now().ceil() + 1.0;
+        f.user("c1", "b1", t0, "please fix the failing parser test now");
+        for (bid, at, text) in [("b2", t0 + 3.0, "Looking at it."), ("b3", t0 + 60.0, "Fixed it in a.rs.")] {
+            f.put(&format!("bubbleId:c1:{bid}"), json!({ "_v": 3, "type": 2, "text": text, "createdAt": at * 1000.0 }));
+        }
+        f.put("composerData:c1", json!({ "composerId": "c1", "status": "completed" }));
+        src.poll();
+        settle(&mut src);
+        let out = src.poll();
+        let Some(Kind::ReplyDone { wrote, .. }) = out.last().map(|f| &f.kind) else { panic!("{out:?}") };
+        assert_eq!(wrote, &[(50, 3), (0, 4)]);
     }
 }

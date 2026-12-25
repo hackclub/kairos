@@ -255,6 +255,10 @@ pub enum Kind {
         files_changed: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// When `reply_words` were written: (whole seconds before `ts`, words written then), oldest first. Empty when
+        /// all of them were written at the end (only entries at 0 seconds) or the source has no time per message.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wrote: Vec<(u32, u32)>,
     },
     /// The event's `ts` is when the person answered, `asked` when the agent asked. `shown_words` is how much the agent put in front of the person
     /// and `answer_words` how much they typed back (0 for a choice), counts only like `reply_words`.
@@ -806,6 +810,7 @@ mod tests {
             r#"{"v":1,"ts":10.0,"kind":"focus","class":"editor"}"#,
             r#"{"v":1,"ts":10.0,"kind":"wakatime_setup","relay":false}"#,
             r#"{"v":1,"ts":10.0,"harness":"codex","kind":"reader","read":3,"unreadable":0}"#,
+            r#"{"v":1,"ts":10.0,"harness":"codex","kind":"reply_done","session":"s","reply_words":40,"tools":1,"files_changed":0}"#,
         ] {
             let mut e: Event = serde_json::from_str(line).unwrap();
             e.seal(GENESIS);

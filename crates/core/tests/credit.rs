@@ -29,7 +29,7 @@ fn reply(ts: f64, reply_words: usize) -> Event {
     ev(
         ts,
         Some("o/r"),
-        Kind::ReplyDone { session: "s".into(), reply_words, tools: 3, files_changed: 1, model: None },
+        Kind::ReplyDone { session: "s".into(), reply_words, tools: 3, files_changed: 1, model: None, wrote: Vec::new() },
     )
 }
 
@@ -286,7 +286,7 @@ fn reply_in(ts: f64, project: Option<&str>, reply_words: usize) -> Event {
     ev(
         ts,
         project,
-        Kind::ReplyDone { session: "n".into(), reply_words, tools: 0, files_changed: 0, model: None },
+        Kind::ReplyDone { session: "n".into(), reply_words, tools: 0, files_changed: 0, model: None, wrote: Vec::new() },
     )
 }
 
@@ -442,7 +442,7 @@ fn v4_docs_long_after_project_work_count_as_other() {
 #[test]
 fn v4_chats_outside_projects_count_as_other() {
     let mut events = vec![
-        ev(0.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None }),
+        ev(0.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None, wrote: Vec::new() }),
         ev(200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }),
     ];
     events.extend(presents(60.0, 240.0));
@@ -509,7 +509,7 @@ fn v5_matches_v4_on_typing_reading_editing_and_terminal() {
         focus(600.0, Class::AgentTerminal, Some("o/r")),
         reply(700.0, 230),
         prompt(900.0, 40, false),
-        ev(1000.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None }),
+        ev(1000.0, None, Kind::ReplyDone { session: "h".into(), reply_words: 230, tools: 0, files_changed: 0, model: None, wrote: Vec::new() }),
         ev(1200.0, None, Kind::Prompt { words: 35, pasted: false, model: None, session: "h".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }),
     ];
     events.extend(presents(60.0, 1300.0));
@@ -557,6 +557,7 @@ fn v4_two_agents_in_two_projects_at_once_are_credited_once_each() {
         tools: 2,
         files_changed: 1,
         model: None,
+        wrote: Vec::new(),
     };
     let mut events = vec![
         in_project(100.0, "a/a", prompt("sa")),
@@ -625,7 +626,7 @@ fn project_facts_change_no_credit_and_anchor_no_project() {
 fn unread_replies_in_parallel_sessions_split_the_same_way_every_time() {
     let mut events: Vec<Event> = [("a", "proj/a", 100.0), ("b", "proj/b", 110.0), ("c", "proj/c", 120.0)]
         .into_iter()
-        .map(|(s, p, t)| ev(t, Some(p), Kind::ReplyDone { session: s.into(), reply_words: 500, tools: 1, files_changed: 0, model: None }))
+        .map(|(s, p, t)| ev(t, Some(p), Kind::ReplyDone { session: s.into(), reply_words: 500, tools: 1, files_changed: 0, model: None, wrote: Vec::new() }))
         .collect();
     events.push(focus(130.0, Class::AgentTerminal, Some("proj/a")));
     events.extend(presents(180.0, 300.0));
@@ -1309,7 +1310,7 @@ fn present_with(ts: f64, bits: &str) -> Event {
 }
 
 fn reply_of(ts: f64, session: &str, project: Option<&str>, reply_words: usize) -> Event {
-    ev(ts, project, Kind::ReplyDone { session: session.into(), reply_words, tools: 0, files_changed: 0, model: None })
+    ev(ts, project, Kind::ReplyDone { session: session.into(), reply_words, tools: 0, files_changed: 0, model: None, wrote: Vec::new() })
 }
 
 #[test]
@@ -2075,7 +2076,7 @@ fn agent_time_of_an_unfinished_turn_reaches_its_last_event_within_turn_max() {
 fn agent_time_stays_with_the_project_its_turn_started_in() {
     let at = |ts: f64, project: Option<&str>, kind: Kind| ev(ts, project, kind);
     let start = |ts: f64, project: Option<&str>| at(ts, project, Kind::AgentStart { session: "s".into() });
-    let done = |ts: f64, project: Option<&str>| at(ts, project, Kind::ReplyDone { session: "s".into(), reply_words: 10, tools: 1, files_changed: 0, model: None });
+    let done = |ts: f64, project: Option<&str>| at(ts, project, Kind::ReplyDone { session: "s".into(), reply_words: 10, tools: 1, files_changed: 0, model: None, wrote: Vec::new() });
     let mut events = vec![start(0.0, Some("o/a")), done(600.0, Some("o/b")), start(900.0, Some("o/b")), start(1200.0, None), done(1500.0, None)];
     events.extend(presents(60.0, 3600.0));
     assert_eq!(agent_turns(&events), vec![((0.0, 600.0), Some("o/a")), ((900.0, 1200.0), Some("o/b")), ((1200.0, 1500.0), Some("o/b"))]);

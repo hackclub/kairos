@@ -262,7 +262,7 @@ impl Gen<'_> {
         };
         let reply_words = self.words() * 4;
         let tools = self.rng.below(12);
-        self.push(at, project, harness, Kind::ReplyDone { session: id, reply_words, tools, files_changed: tools / 3, model: None });
+        self.push(at, project, harness, Kind::ReplyDone { session: id, reply_words, tools, files_changed: tools / 3, model: None, wrote: Vec::new() });
     }
 
     fn flush_replies(&mut self) {

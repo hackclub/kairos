@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{save_models, saved_models, work, words, Found, Source, Tail};
+use super::{save_models, saved_models, work, words, Found, Source, Tail, Written};
 use crate::event::Kind;
 use crate::parse::timestamp;
 use crate::secret::prompt_hash;
@@ -81,6 +81,7 @@ struct Sess {
     marked: bool,
     last_ts: f64,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<String>,
     commands: HashMap<String, String>,
@@ -135,6 +136,7 @@ impl Sess {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: self.model.clone(),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -217,6 +219,7 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
             s.open = true;
             s.last_ts = ts;
             s.reply_words = 0;
+            s.written.clear();
             s.tools = 0;
             s.files.clear();
             out.push(Found {
@@ -240,7 +243,9 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
         _ if !s.open => {}
         "assistant.message" => {
             s.last_ts = ts;
-            s.reply_words += d.get("content").and_then(Value::as_str).map_or(0, words);
+            let n = d.get("content").and_then(Value::as_str).map_or(0, words);
+            s.reply_words += n;
+            s.written.add(ts, n);
             s.asked |= d.get("toolRequests").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
             // A reasoning model's response comes split into one message per reasoning boundary, and the turn only
             // ends after a response that asked for no tools. Versions before chunkIndex only say so at the call's end.
@@ -596,5 +601,15 @@ mod tests {
         assert!(run(&[&own, USER, ASK, TOOL, FINAL]).is_empty());
         let resumed = START.replace("session.start", "session.resume");
         assert_eq!(names(&run(&[&own, &resumed, USER])), ["prompt"]);
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written() {
+        assert_eq!(wrote(&run(&[START, USER, ASK, TOOL, DONE_TOOL, FINAL])), [(50, 3), (0, 4)]);
     }
 }

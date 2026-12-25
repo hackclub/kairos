@@ -105,6 +105,59 @@ fn saved_models(state: &Value) -> impl Iterator<Item = (PathBuf, Option<String>)
     state.get("models").and_then(Value::as_object).into_iter().flatten().map(|(p, m)| (PathBuf::from(p), m.as_str().map(str::to_string)))
 }
 
+const WROTE_STEP: f64 = 10.0;
+const WROTE_KEPT: usize = 120;
+
+/// The unix time of each message in a turn and its words, for `ReplyDone::wrote`.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Written(Vec<(f64, usize)>);
+
+impl Written {
+    pub fn add(&mut self, at: f64, words: usize) {
+        if words > 0 {
+            self.0.push((at, words));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Without the first `words`, which an earlier reply of the same turn counted.
+    pub fn after(&self, mut words: usize) -> Written {
+        let left = |&(at, n): &(f64, usize)| {
+            let taken = n.min(words);
+            words -= taken;
+            (n > taken).then(|| (at, n - taken))
+        };
+        Written(self.0.iter().filter_map(left).collect())
+    }
+
+    /// Empty too when the times don't account for all of `reply_words`, as after loading a state saved without them.
+    pub fn list(&self, end: f64, reply_words: usize) -> Vec<(u32, u32)> {
+        if self.0.iter().map(|w| w.1).sum::<usize>() != reply_words {
+            return Vec::new();
+        }
+        let mut step = WROTE_STEP;
+        loop {
+            let mut steps: BTreeMap<u32, u32> = BTreeMap::new();
+            for &(at, n) in &self.0 {
+                let before = (((end - at).max(0.0) / step).floor() * step) as u32;
+                let sum = steps.entry(before).or_default();
+                *sum = sum.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+            }
+            if steps.len() <= WROTE_KEPT {
+                if steps.keys().all(|&before| before == 0) {
+                    return Vec::new();
+                }
+                return steps.into_iter().rev().collect();
+            }
+            step *= 2.0;
+        }
+    }
+}
+
 pub(crate) fn words(s: &str) -> usize {
     s.split_whitespace().count()
 }
@@ -159,6 +212,39 @@ pub(crate) fn uri_path(s: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::Written;
+
+    fn written(of: &[(f64, usize)]) -> Written {
+        let mut w = Written::default();
+        of.iter().for_each(|&(at, n)| w.add(at, n));
+        w
+    }
+
+    #[test]
+    fn words_are_listed_by_how_long_before_the_end_they_came() {
+        let w = written(&[(1005.0, 2), (940.0, 3), (949.0, 4), (1000.0, 0), (999.0, 1)]);
+        assert_eq!(w.list(1000.0, 10), [(60, 3), (50, 4), (0, 3)], "oldest first, later than the end is at it");
+        assert!(w.list(1000.0, 11).is_empty(), "words with no time");
+        assert!(written(&[(995.0, 2), (1003.0, 5)]).list(1000.0, 7).is_empty(), "all at the end");
+        assert!(written(&[]).list(1000.0, 0).is_empty());
+    }
+
+    #[test]
+    fn a_long_turn_gets_wider_steps() {
+        let of: Vec<(f64, usize)> = (0..1000).map(|i| (i as f64 * 10.0, 2)).collect();
+        let list = written(&of).list(10_000.0, 2000);
+        assert!(list.len() <= 120 && list.len() > 60, "{}", list.len());
+        assert_eq!(list.iter().map(|w| w.1).sum::<u32>(), 2000);
+        assert!(list.windows(2).all(|p| p[0].0 > p[1].0 && p[0].0 % 160 == 0), "{list:?}");
+    }
+
+    #[test]
+    fn the_words_an_earlier_reply_counted_are_left_out() {
+        let w = written(&[(900.0, 3), (950.0, 4), (980.0, 2)]);
+        assert_eq!(w.after(5).list(1000.0, 4), [(50, 2), (20, 2)]);
+        assert!(w.after(9).list(1000.0, 0).is_empty());
+    }
+
     use super::*;
 
     #[test]

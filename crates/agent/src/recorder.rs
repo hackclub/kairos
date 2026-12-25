@@ -121,7 +121,7 @@ impl Turns {
     /// The end at `at` of the session's turn, if one was running then. What it says besides is from before `at`.
     fn end(&self, session: &str, at: f64) -> Option<Event> {
         let t = self.0.get(session).filter(|t| (0.0..TURN_MAX_SECS).contains(&(at - t.from)))?;
-        let kind = Kind::ReplyDone { session: session.into(), reply_words: 0, tools: 0, files_changed: 0, model: None };
+        let kind = Kind::ReplyDone { session: session.into(), reply_words: 0, tools: 0, files_changed: 0, model: None, wrote: Vec::new() };
         Some(Event { harness: t.harness.clone(), ..Event::new(at, t.project.clone(), kind) })
     }
 }
@@ -1047,7 +1047,7 @@ mod tests {
         let kind = match kind {
             "prompt" => Kind::Prompt { words: 7, pasted: false, model: None, session, shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None },
             "start" => Kind::AgentStart { session },
-            _ => Kind::ReplyDone { session, reply_words: 40, tools: 2, files_changed: 1, model: Some("m".into()) },
+            _ => Kind::ReplyDone { session, reply_words: 40, tools: 2, files_changed: 1, model: Some("m".into()), wrote: Vec::new() },
         };
         Event { harness: Some("codex".into()), ..Event::new(ts, Some("o/r".into()), kind) }
     }
@@ -1117,7 +1117,7 @@ mod tests {
         assert_eq!(names, ["reply_done", "resume"], "b was at work again, c was done before and new began in the pause");
         let end = &events[before];
         assert_eq!((end.ts, end.project.as_deref(), end.harness.as_deref()), (from, Some("o/r"), Some("codex")));
-        assert!(matches!(&end.kind, Kind::ReplyDone { session, reply_words: 0, tools: 0, files_changed: 0, model: None } if session == "a"));
+        assert!(matches!(&end.kind, Kind::ReplyDone { session, reply_words: 0, tools: 0, files_changed: 0, model: None, .. } if session == "a"));
         let ran: Vec<_> = kairos_core::credit::agent_turns(&events).into_iter().map(|t| t.0).collect();
         assert_eq!(ran, [(t - 59.0, from)]);
         assert!(events.windows(2).all(|w| w[1].prev == w[0].hash));

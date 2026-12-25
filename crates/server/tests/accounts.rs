@@ -47,6 +47,7 @@ async fn fill(app: &TestApp, b: &mut Browser<'_>) -> (String, String) {
         tools: 3,
         files_changed: 1,
         model: None,
+        wrote: Vec::new(),
     });
     let res = upload(app, &token, chain.take()).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);

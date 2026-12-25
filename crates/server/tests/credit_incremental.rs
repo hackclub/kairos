@@ -441,7 +441,7 @@ fn incremental_equals_full_for_a_long_turn_and_a_long_pause_uploaded_as_they_hap
             at(t0 + 20.0, p, Kind::AgentStart { session: "s1".into() }),
         ],
         vec![at(t0 + 2.0 * h, p, Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None })],
-        vec![at(t0 + 3.0 * h, p, Kind::ReplyDone { session: "s1".into(), reply_words: 40, tools: 3, files_changed: 1, model: None })],
+        vec![at(t0 + 3.0 * h, p, Kind::ReplyDone { session: "s1".into(), reply_words: 40, tools: 3, files_changed: 1, model: None, wrote: Vec::new() })],
         vec![
             at(t0 + 4.0 * h, None, Kind::Pause { until: t0 + 16.0 * h }),
             at(t0 + 4.0 * h + 60.0, None, Kind::Pause { until: t0 + 4.0 * h + 360.0 }),
@@ -522,7 +522,7 @@ fn agent_time_stays_with_the_turns_start_when_its_reply_names_another_project() 
     let h = 3600.0;
     let t0 = BASE + h;
     let at = |ts: f64, project: Option<&str>, kind: Kind| Event::new(ts, project.map(str::to_string), kind);
-    let done = |session: &str| Kind::ReplyDone { session: session.into(), reply_words: 40, tools: 3, files_changed: 1, model: None };
+    let done = |session: &str| Kind::ReplyDone { session: session.into(), reply_words: 40, tools: 3, files_changed: 1, model: None, wrote: Vec::new() };
     let mut all = vec![
         at(t0, None, Kind::AgentStart { session: "s1".into() }),
         at(t0 + 600.0, Some("ada/api"), done("s1")),
@@ -568,7 +568,7 @@ fn parent_folder_log(prompts: &[f64], edits: &[(f64, &str)], replies: &[f64]) ->
         events.extend([present(p - 60.0), present(p)]);
     }
     for &r in replies {
-        events.push(at(r, None, Kind::ReplyDone { session: "s1".into(), reply_words: 100, tools: 2, files_changed: 1, model: None }));
+        events.push(at(r, None, Kind::ReplyDone { session: "s1".into(), reply_words: 100, tools: 2, files_changed: 1, model: None, wrote: Vec::new() }));
         events.extend([present(r + 60.0), present(r + 120.0), present(r + 180.0)]);
     }
     for &(ts, project) in edits {
@@ -688,7 +688,7 @@ async fn a_late_edit_names_a_session_with_no_prompt_the_way_a_rebuild_does() {
     let mut first = vec![
         at(0.0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None, editor: None }),
         at(105.0, None, Kind::AgentStart { session: "s".into() }),
-        at(200.0, None, Kind::ReplyDone { session: "s".into(), reply_words: 100, tools: 0, files_changed: 0, model: None }),
+        at(200.0, None, Kind::ReplyDone { session: "s".into(), reply_words: 100, tools: 0, files_changed: 0, model: None, wrote: Vec::new() }),
     ];
     first.extend((1..=10).map(|m| at(60.0 * f64::from(m), None, Kind::Present { input: Some("f".repeat(15)), keys: None, injected: None })));
     first.sort_by(|a, b| a.ts.total_cmp(&b.ts));

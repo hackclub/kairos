@@ -77,7 +77,7 @@ pub fn synth(n: usize, projects: usize, seed: u64) -> Vec<Event> {
                     for k in 0..rng.below(4) {
                         out.push(ev(t + 20.0 + k as f64 * 15.0, &project, Kind::AgentEdit { session: session.clone(), path: format!("src/file{}.rs", rng.below(40)), added: 5, removed: 2 }));
                     }
-                    out.push(ev(t + 30.0 + rng.below(200) as f64, &project, Kind::ReplyDone { session, reply_words: 50 + rng.below(300), tools: 4, files_changed: 2, model: Some("claude-opus-5-5".into()) }));
+                    out.push(ev(t + 30.0 + rng.below(200) as f64, &project, Kind::ReplyDone { session, reply_words: 50 + rng.below(300), tools: 4, files_changed: 2, model: Some("claude-opus-5-5".into()), wrote: Vec::new() }));
                 }
                 5..=7 => {
                     out.push(ev(

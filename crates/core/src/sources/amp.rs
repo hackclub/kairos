@@ -142,6 +142,7 @@ fn facts(v: &Value) -> Vec<Found> {
                     tools: count("tools"),
                     files_changed: count("files"),
                     model: text("model").map(str::to_string),
+                    wrote: Vec::new(),
                 },
             });
         }
@@ -342,7 +343,7 @@ mod tests {
     #[test]
     fn the_end_of_a_turn() {
         let out = of(r#""ev":"end","reply":["I changed two files.","done"],"tools":4,"files":2,"model":"gpt-5.6-terra""#);
-        let [Found { kind: Kind::ReplyDone { session, reply_words, tools, files_changed, model }, .. }] = out.as_slice() else { panic!("{out:?}") };
+        let [Found { kind: Kind::ReplyDone { session, reply_words, tools, files_changed, model, .. }, .. }] = out.as_slice() else { panic!("{out:?}") };
         assert_eq!((session.as_str(), *reply_words, *tools, *files_changed, model.as_deref()), (THREAD, 5, 4, 2, Some("gpt-5.6-terra")));
     }
 

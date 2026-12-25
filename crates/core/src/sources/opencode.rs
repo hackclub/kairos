@@ -7,7 +7,7 @@ use rusqlite::{params, params_from_iter, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 use super::t3code::T3Code;
-use super::{string_words, work, words, Found, Source};
+use super::{string_words, work, words, Found, Source, Written};
 use crate::event::{App, Ask, Kind};
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
@@ -681,15 +681,19 @@ fn reply(unit: &[Msg], from: i64, after: Option<i64>, sid: &str, cwd: &Option<Pa
     let end = after.map_or(activity, |a| activity.min(a));
     // On Windows opencode 1 names a file with backslashes in the tool call and with slashes in its patch part.
     let files: BTreeSet<String> = unit.iter().flat_map(|m| &m.files).map(|f| f.replace('\\', "/")).collect();
+    let reply_words = unit.iter().map(|m| m.words).sum();
+    let mut written = Written::default();
+    unit.iter().for_each(|m| written.add(secs(m.completed.unwrap_or(m.created)), m.words));
     Found {
         ts: secs(end),
         cwd: cwd.clone(),
         kind: Kind::ReplyDone {
             session: sid.to_string(),
-            reply_words: unit.iter().map(|m| m.words).sum(),
+            reply_words,
             tools: unit.iter().map(|m| m.tools.len()).sum(),
             files_changed: files.len(),
             model: unit.iter().rev().find_map(|m| m.model.clone()),
+            wrote: written.list(secs(end), reply_words),
         },
     }
 }
@@ -1304,7 +1308,8 @@ mod tests {
         assert_eq!(names(&out), ["reply_done"]);
         assert_eq!(out[0].ts, 2060.0);
         match &out[0].kind {
-            Kind::ReplyDone { reply_words, tools, files_changed, model, session } => {
+            Kind::ReplyDone { reply_words, tools, files_changed, model, session, wrote } => {
+                assert_eq!(wrote, &[(50, 3), (0, 4)]);
                 assert_eq!((*reply_words, *tools, *files_changed), (7, 3, 1));
                 assert_eq!((model.as_deref(), session.as_str()), (Some("m-1"), "s1"));
             }

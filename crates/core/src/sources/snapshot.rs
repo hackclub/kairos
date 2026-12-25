@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use super::Found;
+use super::{Found, Written};
 use crate::event::Kind;
 use crate::secret::digest_hash;
 use crate::shape::Shape;
@@ -25,6 +25,8 @@ pub(crate) struct Turn {
     pub started: Option<f64>,
     pub done: Option<f64>,
     pub reply_words: usize,
+    /// Left empty by a store with no time per message.
+    pub written: Written,
     pub tools: usize,
     pub files: usize,
     /// When the store was last written, for the two below.
@@ -129,17 +131,18 @@ impl Snapshots {
                 st.started = true;
                 out.push(found(ts.max(st.closed), Kind::AgentStart { session: session.to_string() }));
             }
-            let reply = |sent: &mut [usize; 3]| {
+            let reply = |at: f64, sent: &mut [usize; 3]| {
                 let now = [t.reply_words, t.tools, t.files];
                 let [w, n, f] = [0, 1, 2].map(|i| now[i].saturating_sub(sent[i]));
+                let wrote = t.written.after(sent[0]).list(at, w);
                 *sent = now;
-                Kind::ReplyDone { session: session.to_string(), reply_words: w, tools: n, files_changed: f, model: t.model.clone() }
+                Kind::ReplyDone { session: session.to_string(), reply_words: w, tools: n, files_changed: f, model: t.model.clone(), wrote }
             };
             // A wait on the person ends the agent's run, and it runs again once they answer.
             if !st.done && t.done.is_none() {
                 if t.waiting && !st.paused {
                     st.paused = true;
-                    out.push(found(t.seen, reply(&mut st.sent)));
+                    out.push(found(t.seen, reply(t.seen, &mut st.sent)));
                 } else if !t.waiting && st.paused {
                     (st.paused, st.started) = (false, true);
                     out.push(found(t.seen, Kind::AgentStart { session: session.to_string() }));
@@ -154,7 +157,7 @@ impl Snapshots {
                     ts = ts.min(st.ran);
                 }
                 st.closed = ts;
-                out.push(found(ts, reply(&mut st.sent)));
+                out.push(found(ts, reply(ts, &mut st.sent)));
             }
         }
     }

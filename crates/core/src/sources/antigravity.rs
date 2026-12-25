@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 use super::t3code::{self, T3Code};
-use super::{uri_path, work, words, Found, Source, Tail};
+use super::{uri_path, work, words, Found, Source, Tail, Written};
 use crate::event::{App, Kind};
 use crate::parse::strip_reminders;
 use crate::secret::prompt_hash;
@@ -332,6 +332,7 @@ struct Conv {
     open: bool,
     last_ts: f64,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<String>,
     turn_model: Option<String>,
@@ -358,7 +359,7 @@ impl Conv {
     fn save(&self) -> Value {
         json!({
             "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
-            "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
+            "reply_words": self.reply_words, "written": self.written, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
             "writes": self.writes, "waiting": self.waiting, "t3_prompt": self.t3_prompt, "resumable": self.resumable, "woke": self.woke,
             "vouched": self.vouched, "app_sends": self.app_sends,
         })
@@ -375,6 +376,7 @@ impl Conv {
             open: v.get("open").and_then(Value::as_bool).unwrap_or(false),
             last_ts: v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0),
             reply_words: v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize,
+            written: v.get("written").and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default(),
             tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
             files: strings("files").into_iter().collect(),
             turn_model: v.get("turn_model").and_then(Value::as_str).map(str::to_string),
@@ -434,6 +436,7 @@ impl Conv {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: self.turn_model.clone().or_else(|| self.model.clone()),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -646,6 +649,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
         c.resumable = true;
         c.last_ts = ts;
         c.reply_words = 0;
+        c.written.clear();
         c.tools = 0;
         c.files.clear();
         c.turn_model = None;
@@ -693,6 +697,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
         let at = if created - at > STALE_WAKE { created } else { at };
         c.open = true;
         c.reply_words = 0;
+        c.written.clear();
         c.tools = 0;
         c.files.clear();
         c.turn_model = None;
@@ -705,7 +710,9 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
     if let Some(m) = e.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
         c.turn_model = Some(m.to_string());
     }
-    c.reply_words += e.get("content").and_then(Value::as_str).map_or(0, words);
+    let n = e.get("content").and_then(Value::as_str).map_or(0, words);
+    c.reply_words += n;
+    c.written.add(ts, n);
     let calls: Vec<&Value> = e.get("tool_calls").and_then(Value::as_array).into_iter().flatten().collect();
     let mut finished = calls.is_empty();
     for call in calls {
@@ -1830,5 +1837,25 @@ mod tests {
         assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
         assert_eq!(out[0].ts, t + 10.0);
         assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/home/ada/app")));
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written_across_a_save() {
+        assert_eq!(wrote(&run(&[USER, PLAN, VIEW, DONE])), [(50, 3), (0, 4)]);
+        let mut c = Conv { id: "c1".into(), ..Conv::default() };
+        let mut out = Vec::new();
+        for l in [USER, PLAN] {
+            feed(&mut c, &serde_json::from_str(l).unwrap(), None, false, &mut HashMap::new(), &mut out);
+        }
+        let mut c = Conv { id: "c1".into(), ..Conv::load(&c.save()) };
+        for l in [VIEW, DONE] {
+            feed(&mut c, &serde_json::from_str(l).unwrap(), None, false, &mut HashMap::new(), &mut out);
+        }
+        assert_eq!(wrote(&out), [(50, 3), (0, 4)]);
     }
 }

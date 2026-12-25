@@ -83,6 +83,7 @@ impl Tape {
                 tools: 3,
                 files_changed: 1,
                 model: Some("sim-model".into()),
+                wrote: Vec::new(),
             },
         });
     }

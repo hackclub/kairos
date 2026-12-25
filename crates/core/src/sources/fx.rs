@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{work, words, Found, Source, Tail};
+use super::{work, words, Found, Source, Tail, Written};
 use crate::event::{Ask, Kind};
 use crate::secret::prompt_hash;
 use crate::{prompt_shape, prompt_stats};
@@ -86,6 +86,7 @@ struct Log {
     last_text: u64,
     last_ts: f64,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<String>,
     calls: HashMap<String, Call>,
@@ -224,6 +225,7 @@ impl Log {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: self.model.clone(),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -239,6 +241,7 @@ impl Log {
             self.armed = true;
             self.yielded = false;
             self.reply_words = 0;
+            self.written.clear();
             self.tools = 0;
             self.files.clear();
         }
@@ -481,7 +484,11 @@ fn feed(t: &mut Log, log: &Path, e: &Value, version: &mut Option<String>, out: &
                     let image = d.get("images").and_then(Value::as_array).is_some_and(|i| !i.is_empty());
                     t.held = Some(Held { steering: ty == "steering", ts, text, image });
                 }
-                "assistant" if t.open => t.reply_words += d.get("text").and_then(Value::as_str).map_or(0, words),
+                "assistant" if t.open => {
+                    let n = d.get("text").and_then(Value::as_str).map_or(0, words);
+                    t.reply_words += n;
+                    t.written.add(ts, n);
+                }
                 "model_call" => {
                     if let Some(m) = d.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
                         t.model = Some(m.to_string());
@@ -1219,5 +1226,25 @@ mod tests {
         }
         assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/home/user/proj")));
         let _ = std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap());
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written() {
+        let out = run(&[
+            TERMINAL[0],
+            r#"{"seq":5,"ts":1797122364000,"kind":"input_accepted","id":1}"#,
+            r#"{"seq":6,"ts":1797122364000,"kind":"turn_started"}"#,
+            r#"{"seq":7,"ts":1797122364000,"kind":"item","type":"user","data":{"text":"make a hello file"}}"#,
+            r#"{"seq":7,"ts":1797122364000,"kind":"input_delivered","id":1}"#,
+            r#"{"seq":8,"ts":1797122367000,"kind":"item","type":"assistant","data":{"text":"Looking at it."}}"#,
+            r#"{"seq":9,"ts":1797122424000,"kind":"item","type":"assistant","data":{"text":"Made hello.txt for you."}}"#,
+            r#"{"seq":10,"ts":1797122424000,"kind":"turn_committed"}"#,
+        ]);
+        assert_eq!(wrote(&out), [(50, 3), (0, 4)]);
     }
 }

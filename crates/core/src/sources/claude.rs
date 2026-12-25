@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use super::claude_history::History;
 use super::t3code::{woke_thread, Accounts, T3Code};
 use super::wsl::windows_path;
-use super::{string_words, work, words, Found, Source, Tail};
+use super::{string_words, work, words, Found, Source, Tail, Written};
 use crate::event::{App, Ask, Kind, Permissions, SentFrom};
 use crate::parse::{timestamp, unwrap_pastes, user_line, UserLine};
 use crate::project::project_of;
@@ -134,6 +134,7 @@ struct Turn {
     open: bool,
     last_ts: f64,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<String>,
     model: Option<String>,
@@ -163,7 +164,7 @@ impl Turn {
     fn save(&self) -> Value {
         json!({
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
-            "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
+            "reply_words": self.reply_words, "written": self.written, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
             "errored": self.errored,
             "t3_prompt": self.t3_prompt, "open": self.open, "resumable": self.resumable, "woke": self.woke,
             "remote": self.remote, "asks": self.asks,
@@ -182,6 +183,7 @@ impl Turn {
             asks: v.get("asks").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default(),
             last_ts: v.get("last_ts").and_then(Value::as_f64).unwrap_or(0.0),
             reply_words: v.get("reply_words").and_then(Value::as_u64).unwrap_or(0) as usize,
+            written: v.get("written").and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default(),
             tools: v.get("tools").and_then(Value::as_u64).unwrap_or(0) as usize,
             files: v.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
             model: v.get("model").and_then(Value::as_str).map(str::to_string),
@@ -232,6 +234,7 @@ impl Turn {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: self.model.clone(),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -663,7 +666,9 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
                         }
                     }
                     Some("text") => {
-                        turn.reply_words += b.get("text").and_then(Value::as_str).map_or(0, words);
+                        let n = b.get("text").and_then(Value::as_str).map_or(0, words);
+                        turn.reply_words += n;
+                        turn.written.add(ts, n);
                     }
                     _ => {}
                 }
@@ -2174,5 +2179,31 @@ mod tests {
         again.restore(&state);
         assert_eq!(prompts(&mut again), 1, "written while kairosd was off");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written_across_a_save() {
+        let say = r#"{"type":"assistant","timestamp":"2026-11-19T10:00:03Z","message":{"model":"claude-opus-5-5","stop_reason":"tool_use","content":[{"type":"text","text":"Looking at it."}]}}"#;
+        assert_eq!(wrote(&run(&[P, say, TOOL, RES, DONE])), [(50, 3), (0, 4)]);
+        let after = |saved: fn(Value) -> Value| {
+            let (mut t, mut t3, mut out) = (Turn::default(), T3Code::new(Vec::new()), Vec::new());
+            for l in [P, say] {
+                feed(&mut t, &serde_json::from_str(l).unwrap(), false, &mut t3, &mut out);
+            }
+            let mut t = Turn::load(Path::new("/x/s1.jsonl"), &saved(t.save()));
+            feed(&mut t, &serde_json::from_str(DONE).unwrap(), false, &mut t3, &mut out);
+            wrote(&out)
+        };
+        assert_eq!(after(|v| v), [(50, 3), (0, 4)]);
+        let older = |mut v: Value| {
+            v.as_object_mut().unwrap().remove("written");
+            v
+        };
+        assert!(after(older).is_empty(), "saved by a version that kept no times");
     }
 }

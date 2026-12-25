@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{save_models, saved_models, work, words, Found, Source, Tail};
+use super::{save_models, saved_models, work, words, Found, Source, Tail, Written};
 use crate::event::Kind;
 use crate::parse::timestamp;
 use crate::secret::prompt_hash;
@@ -36,6 +36,7 @@ struct Turn {
     open: bool,
     last_ts: f64,
     reply_words: usize,
+    written: Written,
     tools: usize,
     files: BTreeSet<PathBuf>,
     calls: HashMap<String, Call>,
@@ -62,6 +63,7 @@ impl Turn {
                 tools: self.tools,
                 files_changed: self.files.len(),
                 model: self.model.clone(),
+                wrote: self.written.list(ts, self.reply_words),
             },
         });
     }
@@ -179,6 +181,7 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
             t.open = true;
             t.last_ts = ts;
             t.reply_words = 0;
+            t.written.clear();
             t.tools = 0;
             t.files.clear();
             out.push(Found {
@@ -201,7 +204,9 @@ fn feed(t: &mut Turn, e: &Value, out: &mut Vec<Found>) {
         }
         Some("assistant") if t.open => {
             t.last_ts = ts;
-            t.reply_words += words(&text(&ps));
+            let n = words(&text(&ps));
+            t.reply_words += n;
+            t.written.add(ts, n);
             let calls: Vec<&Value> = ps.iter().filter_map(|p| p.get("functionCall")).collect();
             for c in &calls {
                 if t.armed {
@@ -313,7 +318,7 @@ mod tests {
         assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
         assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/w/p")));
         match &out[2].kind {
-            Kind::ReplyDone { reply_words, tools, files_changed, model, session } => {
+            Kind::ReplyDone { reply_words, tools, files_changed, model, session, .. } => {
                 assert_eq!((*reply_words, *tools, *files_changed), (7, 1, 1));
                 assert_eq!((model.as_deref(), session.as_str()), (Some("qwen3-coder"), "q1"));
             }
@@ -472,5 +477,15 @@ mod tests {
             k => panic!("{k:?}"),
         }
         assert_eq!(unmarked(&format!("{typed}\n<clipboard-paste>\n{pasted}\n</clipboard-paste>\nand more\n{note}")).split_whitespace().count(), 16);
+    }
+
+    fn wrote(out: &[Found]) -> Vec<(u32, u32)> {
+        let Some(Kind::ReplyDone { wrote, .. }) = out.iter().rev().map(|f| &f.kind).find(|k| k.name() == "reply_done") else { panic!("{out:?}") };
+        wrote.clone()
+    }
+
+    #[test]
+    fn a_reply_says_when_its_words_were_written() {
+        assert_eq!(wrote(&run(&[USER, CALL, RESULT, DONE])), [(50, 3), (0, 4)]);
     }
 }
