@@ -106,10 +106,14 @@
         <div></div>
       {% endif %}
     </section>
-    {% if !languages.is_empty() %}
+    {% if !languages.is_empty() || !files.is_empty() %}
       <section class="grid2">
         {% call m::rows("Languages", languages) %}{% endcall %}
-        <div></div>
+        {% if !files.is_empty() %}
+          {% call m::rows("Files", files) %}{% endcall %}
+        {% else %}
+          <div></div>
+        {% endif %}
       </section>
     {% endif %}
     {% if let Some(t) = tokens %}

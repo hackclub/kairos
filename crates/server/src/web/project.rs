@@ -12,7 +12,7 @@ use super::pages::{ago, kind, picked, picker, project_path, rows, spoken, tool_n
 use super::{avatar, render, Base, Ctx};
 use crate::aliases::{self, canon_commits, canon_projects};
 use crate::api::events::repo_url;
-use crate::api::stats::{languages, load_spans, user_by_name};
+use crate::api::stats::{files, languages, load_spans, user_by_name};
 use crate::credit::{day_start, local_day};
 use crate::hackatime_sync;
 use crate::live::{self, Bar};
@@ -75,6 +75,8 @@ struct Page {
     picker: Picker,
     classes: Vec<Row>,
     languages: Vec<Row>,
+    /// Only for the owner: a public page doesn't name files.
+    files: Vec<Row>,
     tools: Option<Vec<Row>>,
     tokens: Option<ProjectView>,
     commits: Vec<Commit>,
@@ -210,6 +212,7 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
     let spans = load_spans(&st, u.id, lo, hi).await?;
     let credited = union(spans.iter().filter(|s| s.project.as_deref() == Some(project.as_str())).map(|s| (s.start, s.end)).collect());
     let langs = languages(&st, u.id, &credited, lo, hi).await?;
+    let files = if own { files(&st, u.id, &project, &credited, lo, hi).await? } else { Vec::new() };
     let c = st.pool.get().await?;
 
     let mut class_list: Vec<(String, f64)> = classes.into_iter().filter(|r| r.1 > 0.0).collect();
@@ -223,6 +226,7 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
         |_| None,
     );
     let languages = rows(langs, |_| None, |_| None);
+    let files = rows(files, |_| None, |_| None);
 
     let tools = if u.show_ai_tools || own {
         let list: Vec<(String, f64)> = c
@@ -344,6 +348,7 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
         picker,
         classes,
         languages,
+        files,
         tools,
         tokens: token_view,
         commits,

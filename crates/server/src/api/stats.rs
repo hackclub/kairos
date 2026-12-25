@@ -6,10 +6,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
+use kairos_core::credit::HEARTBEAT_LAG_SECS;
 use kairos_core::{total_secs, union, Interval};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+use tokio_postgres::Row;
 
 use crate::{accounts, aliases};
 use crate::auth::{User, USER_COLUMNS};
@@ -421,18 +423,43 @@ pub async fn languages(st: &St, user_id: i64, credited: &[Interval], start: f64,
             &[&user_id, &(start - HEARTBEAT_SPAN), &end],
         )
         .await?;
-    let mut langs: HashMap<String, f64> = HashMap::new();
+    Ok(labelled(&hb, credited))
+}
+
+/// Credited time on each of the project's files, by the editor heartbeats that name them. One in another project ends a file's time.
+pub async fn files(st: &St, user_id: i64, project: &str, credited: &[Interval], start: f64, end: f64) -> Res<Vec<(String, f64)>> {
+    let c = st.pool.get().await?;
+    // No upper bound on ts: heartbeats the editor queued offline arrive long after `at`.
+    let hb = c
+        .query(
+            "SELECT at, path FROM (
+                 SELECT CASE WHEN jsonb_typeof(e.body->'at') = 'number' THEN (e.body->>'at')::float8 END AS at,
+                        CASE WHEN COALESCE(a.canonical, e.project) = $2 THEN NULLIF(e.body->>'path', '') END AS path
+                 FROM events e JOIN devices d ON d.id = e.device_id
+                 LEFT JOIN project_aliases a ON a.user_id = d.user_id AND a.alias = e.project
+                 WHERE d.user_id = $1 AND e.kind = 'heartbeat' AND e.ts >= $3) h
+             WHERE at >= $4 AND at < $5 ORDER BY at",
+            &[&user_id, &project, &(start - HEARTBEAT_SPAN - HEARTBEAT_LAG_SECS), &(start - HEARTBEAT_SPAN), &end],
+        )
+        .await?;
+    Ok(labelled(&hb, credited))
+}
+
+/// `hb` is (time, label) in order. Each label gets the credited time up to the next heartbeat, at most HEARTBEAT_SPAN.
+fn labelled(hb: &[Row], credited: &[Interval]) -> Vec<(String, f64)> {
+    let mut labels: HashMap<String, f64> = HashMap::new();
     for (i, r) in hb.iter().enumerate() {
+        let Some(label) = r.get::<_, Option<String>>(1) else { continue };
         let t: f64 = r.get(0);
         let next = hb.get(i + 1).map_or(t + HEARTBEAT_SPAN, |n| n.get::<_, f64>(0));
         let secs = overlap(credited, t, next.min(t + HEARTBEAT_SPAN));
         if secs > 0.0 {
-            *langs.entry(r.get(1)).or_default() += secs;
+            *labels.entry(label).or_default() += secs;
         }
     }
-    let mut out: Vec<(String, f64)> = langs.into_iter().collect();
+    let mut out: Vec<(String, f64)> = labels.into_iter().collect();
     out.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Ok(out)
+    out
 }
 
 pub struct Summary {
