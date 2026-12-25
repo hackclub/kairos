@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -17,6 +17,7 @@ use reqwest::redirect::Policy;
 use serde_json::{json, Value};
 
 use crate::diag::diag;
+use crate::http::Fresh;
 use crate::now;
 
 const RECHECK: Duration = Duration::from_secs(30);
@@ -262,7 +263,7 @@ const MAX_TODAY_BODY: u64 = 64 * 1024;
 /// most once a minute, failures included, so a server that hangs can't keep the API's workers busy.
 #[derive(Default)]
 pub struct Today {
-    client: OnceLock<Option<Client>>,
+    client: Mutex<Option<Fresh>>,
     last: Mutex<Option<(Instant, Upstream, Option<Value>)>>,
 }
 
@@ -288,18 +289,15 @@ impl Today {
     }
 
     fn fetch(&self, to: &Upstream, user_agent: Option<&str>, timezone: Option<&str>) -> Result<Value, String> {
-        let client = self.client.get_or_init(|| {
-            Client::builder()
-                .timeout(Duration::from_secs(10))
-                .redirect(Policy::none())
-                .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .ok()
-        });
-        let client = client.as_ref().ok_or("has no http client")?;
+        let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Fresh::new(today_client).ok();
+        }
+        let fresh = slot.as_mut().ok_or("has no http client")?;
         let mut auth = HeaderValue::from_str(&format!("Basic {}", BASE64.encode(&to.key))).map_err(|_| "the saved api key can't be used")?;
         auth.set_sensitive(true);
-        let mut request = client
+        let mut request = fresh
+            .get()
             .get(format!("{}/users/current/statusbar/today", to.url))
             .header(AUTHORIZATION, auth)
             .header(ACCEPT, "application/json");
@@ -308,7 +306,12 @@ impl Today {
                 request = request.header(name, value);
             }
         }
-        let res = request.send().map_err(|e| e.without_url().to_string())?;
+        let res = request.send().map_err(|e| {
+            if e.is_connect() || e.is_timeout() {
+                fresh.mark();
+            }
+            e.without_url().to_string()
+        })?;
         if !res.status().is_success() {
             return Err(format!("answered {}", res.status()));
         }
@@ -319,6 +322,14 @@ impl Today {
         }
         serde_json::from_slice::<Value>(&body).ok().filter(Value::is_object).ok_or_else(|| "answered something other than json".into())
     }
+}
+
+fn today_client() -> reqwest::Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(Policy::none())
+        .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
+        .build()
 }
 
 #[cfg(test)]
@@ -338,6 +349,37 @@ mod tests {
 
     fn kinds(events: &[Event]) -> Vec<(Option<&str>, &Kind)> {
         events.iter().map(|e| (e.project.as_deref(), &e.kind)).collect()
+    }
+
+    #[test]
+    fn the_status_bar_reads_the_proxy_setting_again_after_a_dead_one() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+            }
+        });
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // The system proxy as it is each time a client is built: left on with nothing behind it, then turned off.
+        let on = AtomicBool::new(true);
+        let fresh = Fresh::new(move || {
+            let direct = Client::builder().no_proxy();
+            match on.swap(false, Ordering::Relaxed) {
+                true => direct.proxy(reqwest::Proxy::all(format!("http://{dead}"))?).build(),
+                false => direct.build(),
+            }
+        });
+        let today = Today { client: Mutex::new(fresh.ok()), ..Today::default() };
+        let to = Upstream { url, key: "k".into() };
+        assert_eq!(today.ask(&to, None, None), None);
+        // A minute later.
+        *today.last.lock().unwrap() = None;
+        assert_eq!(today.ask(&to, None, None), Some(json!({})));
     }
 
     #[test]
