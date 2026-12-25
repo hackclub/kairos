@@ -1,4 +1,4 @@
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -19,6 +19,30 @@ const RECHECK: Duration = Duration::from_secs(15);
 // and a desktop agent can switch projects in the same window.
 const RECHECK_HOST: Duration = Duration::from_secs(3);
 const RECHECK_LOOKING: Duration = Duration::from_millis(500);
+/// How long a window's processes and project may take to look up on Windows, where a WSL distro's share can hang.
+const LOOK_LIMIT: Duration = Duration::from_secs(3);
+
+/// Looks windows up on threads of their own, so one that hangs doesn't keep the windows after it from being seen.
+struct Looks<T> {
+    stuck: Vec<(Foreground, Receiver<T>)>,
+}
+
+impl<T: Send + 'static> Looks<T> {
+    /// None when it takes longer than `limit`, or an earlier look at the same window still hangs.
+    fn look(&mut self, fg: &Foreground, limit: Duration, run: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        self.stuck.retain(|(_, answer)| matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+        if self.stuck.iter().any(|(f, _)| f == fg) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(run()));
+        let got = rx.recv_timeout(limit).ok();
+        if got.is_none() {
+            self.stuck.push((fg.clone(), rx));
+        }
+        got
+    }
+}
 
 pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: Sender<Watch>, browser: Arc<BrowserState>, excluded: Arc<Excluded>, godot: godot::Handle) {
     thread::spawn(move || run(&reports, &events, &watch, &browser, &excluded, godot));
@@ -28,6 +52,8 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
     let mut current: Option<Foreground> = None;
     let mut last: Option<(Class, Option<String>, Option<App>, Option<Testing>)> = None;
     let mut recheck = RECHECK;
+    let mut looks = Looks { stuck: Vec::new() };
+    let mut looked: Option<Foreground> = None;
     loop {
         match reports.recv_timeout(recheck) {
             Ok(report) => {
@@ -40,15 +66,32 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
             Err(RecvTimeoutError::Disconnected) => return,
         }
         recheck = RECHECK;
-        let state = match &current {
-            None => {
+        let got = current.as_ref().and_then(|fg| {
+            let (own, ex) = (fg.clone(), excluded.current());
+            let look = move || {
+                let mut c = platform::classify(&own, &ex);
+                let file = frames::file_of(&mut c, &own, &ex);
+                (c, file)
+            };
+            if cfg!(windows) { looks.look(fg, LOOK_LIMIT, look) } else { Some(look()) }
+        });
+        let state = match (&current, got) {
+            // Still in front, so it stays what it was until it can be looked up again.
+            (Some(fg), None) if looked.as_ref() == Some(fg) => {
+                recheck = RECHECK_HOST;
+                continue;
+            }
+            (front, None) => {
+                if front.is_some() {
+                    recheck = RECHECK_HOST;
+                }
+                looked = None;
                 frames::set_target(None);
                 (Class::Other, None, None, None)
             }
-            Some(fg) => {
-                let ex = excluded.current();
-                let mut c = platform::classify(fg, &ex);
-                let file = frames::file_of(&mut c, fg, &ex);
+            (None, Some(_)) => unreachable!(),
+            (Some(fg), Some((c, file))) => {
+                looked = Some(fg.clone());
                 if file == Place::Looking || crate::wsl::looking() {
                     recheck = RECHECK_LOOKING;
                 }
@@ -93,5 +136,30 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
             }
             last = Some(state);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_whose_look_hangs_does_not_hold_up_the_next_one() {
+        let fg = |pid: u32| Foreground { pid, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: 0 };
+        let mut looks = Looks { stuck: Vec::new() };
+        let (hang, hung) = mpsc::channel::<()>();
+        let limit = Duration::from_millis(50);
+        let stuck = move || {
+            let _ = hung.recv();
+            1
+        };
+        assert_eq!(looks.look(&fg(1), limit, stuck), None);
+        assert_eq!(looks.look(&fg(2), Duration::from_secs(10), || 2), Some(2));
+        assert_eq!(looks.look(&fg(1), limit, || panic!("looked again while it hangs")), None);
+        drop(hang);
+        while looks.stuck[0].1.try_recv().is_err_and(|e| e == TryRecvError::Empty) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(looks.look(&fg(1), Duration::from_secs(10), || 3), Some(3));
     }
 }

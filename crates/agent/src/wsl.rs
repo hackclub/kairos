@@ -7,8 +7,9 @@ use std::fs;
 #[cfg(windows)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 #[cfg(windows)]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(windows)]
 use std::sync::mpsc;
@@ -441,16 +442,17 @@ fn distro_id_flag(args: &[String]) -> Option<&str> {
     None
 }
 
+/// `wsl.exe -d` starts a distro that isn't running, so this is only for one `held_distros` names.
+pub fn command() -> Command {
+    let mut cmd = Command::new("wsl.exe");
+    cmd.env("WSL_UTF8", "1").env_remove("WT_SESSION").env_remove("WSLENV");
+    cmd
+}
+
 #[cfg(windows)]
 fn run_wsl(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("wsl.exe");
-    cmd.args(args)
-        .env("WSL_UTF8", "1")
-        .env_remove("WT_SESSION")
-        .env_remove("WSLENV")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let mut cmd = command();
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let Ok(mut child) = cmd.spawn() else { return None };
     let Some(mut out) = child.stdout.take() else {
@@ -492,6 +494,9 @@ fn held(d: &Distros, procs: &[Process], running: impl FnOnce() -> Vec<String>) -
         let name = if p.host {
             // The wslhost.exe that comes with Windows takes the id without a flag.
             distro_id_flag(&p.args).and_then(|id| d.by_id(id)).or_else(|| p.args.iter().skip(1).find_map(|a| d.by_id(a)))
+        } else if p.args.iter().any(|a| a == "--debug-shell") {
+            // A shell beside the distros, open while none runs.
+            None
         } else {
             parse_wsl_args(&p.args).and_then(|a| match a.distro {
                 Some(n) => d.by_name(&n).or_else(|| d.by_id(&n)),
@@ -527,15 +532,25 @@ fn running(d: &Distros) -> Vec<String> {
     if let Some((_, names)) = last.as_ref().filter(|(at, _)| at.elapsed() < LIST_EVERY) {
         return names.clone();
     }
-    let out = run_wsl(&["--list", "--running", "--quiet"], LIST_TIMEOUT).unwrap_or_default();
-    let names: Vec<String> = parse_list(&out).iter().filter_map(|n| d.by_name(n).map(String::from)).collect();
+    let names = list_running(d);
     *last = Some((Instant::now(), names.clone()));
     names
+}
+
+#[cfg(windows)]
+fn list_running(d: &Distros) -> Vec<String> {
+    let out = run_wsl(&["--list", "--running", "--quiet"], LIST_TIMEOUT).unwrap_or_default();
+    parse_list(&out).iter().filter_map(|n| d.by_name(n).map(String::from)).collect()
 }
 
 #[cfg(not(windows))]
 fn running(_: &Distros) -> Vec<String> {
     let _ = (LIST_TIMEOUT, LIST_EVERY);
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+fn list_running(_: &Distros) -> Vec<String> {
     Vec::new()
 }
 
@@ -548,6 +563,11 @@ pub fn held_distros() -> Vec<String> {
 }
 
 pub fn path_distro(path: &Path) -> Option<String> {
+    linux_path(path).map(|(distro, _)| distro)
+}
+
+/// The distro a Windows path is in, and the Linux path it is there.
+pub fn linux_path(path: &Path) -> Option<(String, String)> {
     let raw = path.to_string_lossy();
     let norm = raw.replace('/', "\\");
     let rest = norm.strip_prefix(r"\\?\UNC\").or_else(|| norm.strip_prefix(r"\\"))?;
@@ -555,8 +575,9 @@ pub fn path_distro(path: &Path) -> Option<String> {
     if !host.eq_ignore_ascii_case("wsl$") && !host.eq_ignore_ascii_case("wsl.localhost") {
         return None;
     }
-    let distro = tail.split('\\').next().filter(|d| !d.is_empty())?;
-    Some(distro.to_string())
+    let mut parts = tail.split('\\').filter(|p| !p.is_empty());
+    let distro = parts.next()?;
+    Some((distro.to_string(), format!("/{}", parts.collect::<Vec<_>>().join("/"))))
 }
 
 /// Only called when a live wslhost.exe for `target.distro` is in the foreground window, so the
@@ -638,6 +659,7 @@ pub struct Readers {
     homes_at: HashMap<String, Instant>,
     since: HashMap<String, f64>,
     checked: Option<Instant>,
+    up: fn() -> Vec<String>,
 }
 
 impl Readers {
@@ -651,10 +673,11 @@ impl Readers {
             homes_at: HashMap::new(),
             since: HashMap::new(),
             checked: None,
+            up: || list_running(&installed()),
         }
     }
 
-    /// Which distros are held open (plus two draining passes after they aren't), and readers for homes not seen before, picking up from `saved`.
+    /// Which distros are held open (plus two draining passes after they aren't, if they still run), and readers for homes not seen before, picking up from `saved`.
     pub fn refresh(&mut self, saved: &Value) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let held = held_distros();
@@ -680,6 +703,11 @@ impl Readers {
                 polling.push(distro.clone());
             }
             self.tail.insert(distro.clone(), TAIL_PASSES);
+        }
+        // Reading the share would start one that was shut down.
+        if self.tail.keys().any(|d| !held.contains(d)) {
+            let up = (self.up)();
+            self.tail.retain(|d, _| held.contains(d) || up.contains(d));
         }
         self.tail.retain(|distro, left| {
             if polling.contains(distro) {
@@ -808,6 +836,7 @@ mod tests {
         assert_eq!(held(&d, &[wsl("wsl.exe ~ -d Ubuntu-24.04")], none), ["Ubuntu-24.04"], "not the default one");
         assert_eq!(held(&d, &[wsl("wsl.exe")], none), ["Debian"], "the default distro");
         assert!(held(&d, &[wsl("wsl.exe --list --running"), wsl("wsl.exe --shutdown")], none).is_empty());
+        assert!(held(&d, &[wsl("wsl.exe --debug-shell")], none).is_empty());
 
         // Neither can be read: as before, what's running counts.
         let unread = [Process { host: true, args: Vec::new() }, Process { host: false, args: Vec::new() }];
@@ -845,6 +874,9 @@ mod tests {
         assert_eq!(path_distro(Path::new(r"C:\Users\ada\proj")), None);
         assert_eq!(path_distro(Path::new(r"\\server\share\repo")), None);
         assert_eq!(path_distro(Path::new("/home/ada/proj")), None);
+        let linux = |p: &str| linux_path(Path::new(p)).map(|(_, l)| l);
+        assert_eq!(linux(r"\\?\UNC\wsl$\Ubuntu-24.04\home\ada\my proj").as_deref(), Some("/home/ada/my proj"));
+        assert_eq!(linux(r"\\wsl$\Ubuntu-24.04").as_deref(), Some("/"));
     }
 
     #[test]
@@ -937,6 +969,7 @@ mod tests {
         let polls = Arc::new(AtomicU32::new(0));
         let mut homes_calls = 0u32;
         let mut readers = Readers::new(PathBuf::from("/k/wsl"));
+        readers.up = || vec!["Ubuntu".into()];
         let t0 = Instant::now();
         let make = |p: &Arc<AtomicU32>| {
             let p = p.clone();
@@ -991,6 +1024,11 @@ mod tests {
         }
         assert_eq!(polls.load(Ordering::Relaxed), 5);
         assert_eq!(readers.all().next().unwrap().state()["offset"], 90);
+
+        // `wsl --terminate` with a terminal open: a last look would start it again.
+        readers.up = Vec::new;
+        readers.refresh_with(&saved, t0 + Duration::from_secs(43), 143.0, &[], |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        assert_eq!(readers.running().count(), 0, "shut down, not just let go");
     }
 
     #[test]

@@ -616,6 +616,28 @@ fn editor_project<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<Project> {
         .or_else(|| p.tree().descendants(pid).into_iter().find_map(|(d, _)| p.cwd(d).and_then(|c| g.project(&c))))
 }
 
+/// The project of an editor's window. One whose folder is somewhere else gets none from where the editor was started.
+fn window_project<P: Procs>(p: &P, pid: u32, title: &str, g: &Guard) -> Option<Project> {
+    let machine = window_machine(title);
+    let project = titled_project(p, pid, title, g);
+    match machine {
+        None => project.or_else(|| editor_project(p, pid, g)),
+        // Its folder is usually one here, so a name that matches is it.
+        Some(DEV_CONTAINER) => project,
+        Some(_) => None,
+    }
+}
+
+const DEV_CONTAINER: &str = "Dev Container";
+
+/// What VS Code and the editors built on it name after the folder when it's on another machine or in WSL: "proj [WSL:
+/// Ubuntu-24.04]".
+fn window_machine(title: &str) -> Option<&'static str> {
+    let title = title.replace(" \u{2014} ", " - ");
+    let label = title.split(" - ").find_map(|part| part.trim().strip_suffix(']')?.rsplit_once(" [")?.1.split_once(": "))?.0;
+    ["WSL", "SSH", "Tunnel", "Codespaces", DEV_CONTAINER].into_iter().find(|kind| *kind == label)
+}
+
 // One editor process can show several folders, a window each, and the process only says where it started. A window's title
 // names its folder, so of the folders the editor, its arguments and the processes it started (terminals, language servers)
 // are in, the project the title names, if exactly one, is the window's. A title naming an excluded folder makes the
@@ -864,7 +886,9 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     let mut desc = terminal_tree(p, pid, console);
     desc.retain(|(c, _)| {
         let name = p.name(*c);
-        !is_console_host(&name) && !is_one_of(CONEMU_SERVERS, &name) && !is_kitty_helper(p, *c)
+        // A node just started has no command line yet and could be an agent. Until the next look the shell under it counts.
+        let starting = matches!(name.as_str(), "node" | "bun") && p.cmdline(*c).is_empty();
+        !is_console_host(&name) && !is_one_of(CONEMU_SERVERS, &name) && !is_kitty_helper(p, *c) && !starting
     });
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
@@ -1078,7 +1102,7 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
         return (Class::AgentApp, titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g)));
     }
     if is_editor(p, name, &wclass, pid) {
-        return (Class::Editor, titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g)));
+        return (Class::Editor, window_project(p, pid, title, g));
     }
     match process_project(p, pid, g) {
         Some(proj) => (Class::Testing, Some(proj)),
@@ -1976,6 +2000,10 @@ mod tests {
         assert_eq!(look("env", &["/usr/bin/env", "node", "/opt/homebrew/bin/npm"]), (Class::Testing, Some(Testing::Folder)));
         assert_eq!(look("env", &["/usr/bin/env", "python3", "./pi"]), (Class::Testing, Some(Testing::Folder)));
         assert_eq!(look("env", &["env", "PORT=3000", "./server"]), (Class::Testing, Some(Testing::Folder)));
+        assert_eq!(look("node", &[]), (Class::Terminal, None), "no command line yet, so it can't be told from an agent");
+        assert_eq!(look("bun", &[]), (Class::Terminal, None));
+        assert_eq!(look("node", &["node", "/opt/homebrew/bin/codex"]), (Class::AgentTerminal, None));
+        assert_eq!(look("node", &["node", "server.js"]), (Class::Testing, Some(Testing::Runtime)));
     }
 
     #[test]
@@ -2096,8 +2124,21 @@ mod tests {
         assert_eq!(project("main.rs - web - Visual Studio Code", &none), (Class::Editor, Some(launched.clone())), "two folders named web");
         assert_eq!(project("", &none), (Class::Editor, Some(launched.clone())), "no title (macOS)");
 
+        for title in [
+            "main.rs - proj [WSL: Ubuntu-24.04] - Visual Studio Code",
+            "\u{25cf} main.rs - launched [WSL: Ubuntu-24.04] - Visual Studio Code [Administrator]",
+            "main.rs \u{2014} shown [SSH: ada@box] \u{2014} Visual Studio Code",
+            "launched [Codespaces: fuzzy adventure] - Visual Studio Code",
+            "proj [Dev Container: Node.js] - Visual Studio Code",
+        ] {
+            assert_eq!(project(title, &none), (Class::Editor, None), "{title}: its folder isn't one here");
+        }
+        assert_eq!(project("main.rs - shown [Dev Container: Node.js] - Visual Studio Code", &none), (Class::Editor, Some(shown.clone())));
+        assert_eq!(project("a [b: c].rs - shown - Visual Studio Code [Administrator]", &none), (Class::Editor, Some(shown.clone())));
+
         let ex = excluding(&base, &[shown.clone()]);
         assert_eq!(project("main.rs - shown - Visual Studio Code", &ex), (Class::Other, None));
+        assert_eq!(project("main.rs - shown [WSL: Ubuntu-24.04] - Visual Studio Code", &ex), (Class::Other, None));
         assert_eq!(project("main.rs - launched - Visual Studio Code", &ex), (Class::Editor, Some(launched.clone())));
         let _ = std::fs::remove_dir_all(&base);
     }
