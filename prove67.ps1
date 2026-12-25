@@ -87,12 +87,13 @@ if ($Case -eq 'hung') {
     # A folder not looked at before, so its lookup has to go to the share.
     [System.Windows.Forms.SendKeys]::SendWait('cd ~/two{ENTER}')
     Start-Sleep 8
+    # Started in the checkout, so it's told apart from the tab: testing there, not other.
     Start-Process notepad.exe
     $n = 0; while ($n -lt 50 -and (Title) -notmatch 'Notepad') { Start-Sleep -Milliseconds 100; $n++ }
     $from = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000
     Write-Host "in front: $(Title)"
     $seen = $null; $n = 0
-    while ($n -lt 60 -and -not $seen) { Start-Sleep -Milliseconds 500; $n++; $seen = @(Events 'focus') | Where-Object { $_.class -eq 'other' -and $_.ts -ge $from - 3 } | Select-Object -First 1 }
+    while ($n -lt 60 -and -not $seen) { Start-Sleep -Milliseconds 500; $n++; $seen = @(Events 'focus') | Where-Object { $_.class -eq 'testing' -and $_.ts -ge $from - 3 } | Select-Object -First 1 }
     Focus | ForEach-Object { Write-Host "  $_" }
     $late = if ($seen) { "$([math]::Round($seen.ts - $from, 1))s after it came up" } else { 'not within 30s' }
     Write-Host "RESULT $Label hung: notepad seen $late"

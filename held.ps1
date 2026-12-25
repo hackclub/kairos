@@ -17,6 +17,10 @@ function Show-Wsl([string]$When) {
     Write-Host "--- wsl processes $When"
     Get-CimInstance Win32_Process -Filter "name='wsl.exe' or name='wslhost.exe'" | ForEach-Object { Write-Host "  $($_.ProcessId) <- $($_.ParentProcessId) $($_.CommandLine)" }
 }
+Add-Type -Namespace K -Name W -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
+'@
 function Running { @(& wsl.exe --list --running --quiet 2>$null | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ }) }
 function Codex([string]$Id, [string]$Words) {
     $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -113,6 +117,13 @@ switch ($Case) {
         & $code --user-data-dir $user --extensions-dir $ext --install-extension ms-vscode-remote.remote-wsl
         Start-Kairos
         & $code --user-data-dir $user --extensions-dir $ext --folder-uri "vscode-remote://wsl+$D/home/tester/proj"
+        # The titles the window goes through while it opens.
+        $was = $null; $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt 60) {
+            $b = [Text.StringBuilder]::new(512); [K.W]::GetWindowTextW([K.W]::GetForegroundWindow(), $b, 512) | Out-Null
+            if ("$b" -ne $was) { $was = "$b"; Write-Host "RESULT title $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000) [$was]" }
+            Start-Sleep -Milliseconds 50
+        }
         $n = 0
         while ($n -lt 36 -and -not (Get-CimInstance Win32_Process -Filter "name='wsl.exe'" | Where-Object { $_.CommandLine -match 'server|sh ' })) { Start-Sleep 5; $n++ }
         Start-Sleep 40
@@ -151,6 +162,7 @@ if ($Case -eq 'share') {
 Get-Process kairosd -ErrorAction SilentlyContinue | Stop-Process -Force
 if ($Case -eq 'vscode') {
     $ed = @($focus | Where-Object class -eq 'editor')
+    $focus | ForEach-Object { Write-Host "RESULT focus $($_.ts) $($_.class):$($_.project)" }
     Write-Host "RESULT $Label editor: windows=$($ed.Count) with a project=$(@($ed | Where-Object project).Count)"
     if ($Label -eq 'after' -and ($ed.Count -eq 0 -or @($ed | Where-Object project).Count)) { exit 1 }
 }

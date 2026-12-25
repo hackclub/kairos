@@ -14,18 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { case: commit, label: before }
-          - { case: commit, label: after }
           - { case: vscode, label: before }
           - { case: vscode, label: after }
           - { case: hung, label: before }
           - { case: hung, label: after }
-          - { case: elevated, label: after }
-          - { case: piped, label: after }
-          - { case: awake, label: after, try: 1 }
-          - { case: awake, label: after, try: 2 }
-          - { case: awake, label: after, try: 3 }
-          - { case: flags, label: after }
+          - { case: awake, label: before }
     steps:
       - uses: actions/checkout@v4
       - env:
