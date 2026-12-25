@@ -1492,6 +1492,23 @@ mod tests {
         assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt", "agent_start", "reply_done"], "a prompt that starts its own task is a new turn");
     }
 
+    #[test]
+    fn a_prompt_steered_after_a_restart_keeps_the_turn_going() {
+        let dir = rollouts("steer-restart");
+        let f = dir.join(ROLLOUT);
+        let mut src = Codex::without_t3(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        let start = format!("{META}\n{START}\n{CTX}\n{USER}\n{TOOL}\n");
+        std::fs::write(&f, &start).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+        let mut again = Codex::without_t3(vec![dir.join("sessions")]);
+        again.restore(&src.state());
+        let steer = USER.replace("please fix the failing parser test now", "also add a docstring").replace("10:00:01", "10:00:50");
+        std::fs::write(&f, format!("{start}{steer}\n{DONE}\n")).unwrap();
+        assert_eq!(names(&again.poll()), ["prompt", "reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // What Codex 0.169 writes for a subagent forked from a thread: its own session_meta, then the parent's history copied
     // in at the fork time (the parent's session_meta first), then its own lines from subagent_history_start_ordinal.
     #[test]
