@@ -134,6 +134,14 @@ fn daemon_line(status: &Value, now: f64) -> String {
     parts.join(", ")
 }
 
+fn not_running(data: &Path) -> &'static str {
+    if data.join(paths::QUIT_MARKER).exists() {
+        "You quit Kairos. Run kairos start."
+    } else {
+        "not running"
+    }
+}
+
 /// Lines (or messages) each harness reader went through since kairosd started, and the ones it couldn't read.
 fn readers_line(status: &Value) -> Option<String> {
     let readers = status["readers"].as_object().filter(|r| !r.is_empty())?;
@@ -246,7 +254,7 @@ pub fn doctor() -> Result<()> {
             (Ok(status), pid, _) => format!("{}{}", daemon_line(&status, chrono::Utc::now().timestamp() as f64), pid.map(|p| format!(", pid {p}")).unwrap_or_default()),
             (Err(_), Some(pid), _) => format!("running (pid {pid}), local API not answering"),
             (Err(_), None, true) => "running, local API not answering".into(),
-            (Err(_), None, false) => "not running".into(),
+            (Err(_), None, false) => not_running(&data).into(),
         },
     );
     if let Some(r) = readers {
@@ -318,6 +326,17 @@ mod tests {
         assert_eq!(readers_line(&v).as_deref(), Some("since kairosd started: claude-code 1200, opencode 40 (1 unreadable)"));
         assert_eq!(readers_line(&serde_json::json!({ "readers": {} })), None);
         assert_eq!(readers_line(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_quit_is_told_apart_from_kairosd_not_running() {
+        let dir = std::env::temp_dir().join(format!("kairos-doctor-quit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(not_running(&dir), "not running");
+        fs::write(dir.join(paths::QUIT_MARKER), "").unwrap();
+        assert_eq!(not_running(&dir), "You quit Kairos. Run kairos start.");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

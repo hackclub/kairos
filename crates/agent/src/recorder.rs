@@ -521,13 +521,26 @@ impl Recorder {
             Msg::Resume => self.resume(true),
             Msg::Backends(b) => self.set_backends(&b),
             Msg::Stop(done) => {
-                self.stop();
-                // The readers won't come back to these.
-                self.write_ended();
-                let _ = self.flush();
+                self.wind_down();
+                let _ = done.send(());
+            }
+            Msg::Quit(done) => {
+                self.wind_down();
+                // Not through `write`, as with `write_ended`.
+                self.append(Event::new(now(), None, Kind::Quit {}));
+                if let Err(err) = self.log.sync() {
+                    diag!("kairosd: could not save the quit to disk: {err}");
+                }
                 let _ = done.send(());
             }
         }
+    }
+
+    fn wind_down(&mut self) {
+        self.stop();
+        // The readers won't come back to these.
+        self.write_ended();
+        let _ = self.flush();
     }
 
     fn stop_input(&mut self) {
@@ -1033,6 +1046,22 @@ mod tests {
 
     fn paused_at(events: &[Event]) -> f64 {
         events.iter().find(|e| matches!(e.kind, Kind::Pause { .. })).unwrap().ts
+    }
+
+    #[test]
+    fn quitting_is_written_last_even_in_a_pause_and_a_plain_stop_writes_none() {
+        let (mut rec, dir) = recorder("quit");
+        let quits = || logged(&dir).iter().filter(|e| e.kind == Kind::Quit {}).count();
+        let (tx, rx) = std::sync::mpsc::channel();
+        rec.handle(Msg::Stop(tx));
+        rx.try_recv().unwrap();
+        assert_eq!(quits(), 0, "a signal, an update or a shutdown");
+        rec.handle(Msg::Pause(now() + 1000.0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        rec.handle(Msg::Quit(tx));
+        rx.try_recv().unwrap();
+        assert_eq!(logged(&dir).last().unwrap().kind, Kind::Quit {});
+        assert_eq!(quits(), 1);
     }
 
     #[test]

@@ -365,6 +365,8 @@ pub enum Kind {
         until: f64,
     },
     Resume {},
+    /// The person chose Quit in the tray menu. Never credited.
+    Quit {},
     /// The server's time from the reply to an accepted upload, as the server sent it.
     Receipt {
         token: String,
@@ -508,6 +510,7 @@ impl Kind {
             Kind::ProjectRepo { .. } => "project_repo",
             Kind::Pause { .. } => "pause",
             Kind::Resume {} => "resume",
+            Kind::Quit {} => "quit",
             Kind::Receipt { .. } => "receipt",
             Kind::Slept { .. } => "slept",
             Kind::Screen { .. } => "screen",

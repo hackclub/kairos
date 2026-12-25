@@ -89,6 +89,10 @@ impl Log {
         Ok(written)
     }
 
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.open.as_ref().map_or(Ok(()), |(_, file)| file.sync_data())
+    }
+
     /// Writes `e` to local-<day>.jsonl, which stays on this computer: it is outside the chain and never uploaded.
     pub fn keep_local(&self, e: &Event) -> Result<()> {
         let day = Local::now().format("%Y-%m-%d");

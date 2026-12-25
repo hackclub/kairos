@@ -25,9 +25,13 @@ pub fn init(tx: Sender<Msg>) {
 
 /// Returns once the recorder has written it, or after two seconds.
 pub fn flush() {
+    ask(Msg::Stop);
+}
+
+fn ask(msg: fn(Sender<()>) -> Msg) {
     let Some(tx) = RECORDER.get() else { return };
     let (ack, done) = mpsc::channel();
-    let sent = tx.lock().is_ok_and(|tx| tx.send(Msg::Stop(ack)).is_ok());
+    let sent = tx.lock().is_ok_and(|tx| tx.send(msg(ack)).is_ok());
     if sent {
         let _ = done.recv_timeout(WAIT);
     }
@@ -49,7 +53,8 @@ fn prepare_quit(dir: &Path) -> Option<fs::File> {
     if let Some(install_dir) = update::running_installed() {
         update::was_quit(&install_dir);
     }
-    flush();
+    // It goes out with the next start's upload: quitting doesn't wait for the network.
+    ask(Msg::Quit);
     wakatime::park_to_quit(dir).inspect_err(|e| diag!("kairosd: could not give back the WakaTime config: {e:#}")).ok()
 }
 
@@ -170,6 +175,7 @@ fn on_quit() {}
 mod tests {
     use super::*;
 
+    // The only test that may set RECORDER, which is for the whole process.
     #[test]
     fn quitting_leaves_the_marker_and_gives_plugins_their_settings_back() {
         let dir = std::env::temp_dir().join(format!("kairos-quit-{}", std::process::id()));
@@ -179,7 +185,14 @@ mod tests {
         let before = "[settings]\napi_url = https://hackatime.hackclub.com/api/hackatime/v1\napi_key = theirs\n";
         fs::write(&cfg, before).unwrap();
         wakatime::take(&dir, &cfg).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let recorder = crate::recorder::Recorder::open(&dir, crate::status::shared(), false).unwrap();
+        thread::spawn(move || recorder.run(crate::platform::Backends::NONE, rx));
+        assert!(RECORDER.set(Mutex::new(tx)).is_ok());
         drop(prepare_quit(&dir));
+        let log: String = kairos_core::event::log_files(&dir).iter().map(|f| fs::read_to_string(f).unwrap()).collect();
+        kairos_core::event::verify_chain(log.lines(), Some(kairos_core::event::GENESIS)).unwrap();
+        assert!(log.lines().last().unwrap().contains("\"kind\":\"quit\""), "written before kairosd exits: {log}");
         assert!(dir.join(paths::QUIT_MARKER).exists());
         assert_eq!(fs::read_to_string(&cfg).unwrap(), before);
         assert_eq!(wakatime::unpark(&dir).unwrap(), Some(cfg), "the next start takes it again");

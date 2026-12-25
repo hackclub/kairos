@@ -81,6 +81,8 @@ pub enum Msg {
     Backends(Backends),
     /// kairosd is about to stop: write what the minute so far holds, then answer.
     Stop(mpsc::Sender<()>),
+    /// The person quit from the tray: like `Stop`, and the log says so.
+    Quit(mpsc::Sender<()>),
 }
 
 impl Msg {
@@ -95,6 +97,7 @@ impl Msg {
             Msg::Pause(_) => "pause",
             Msg::Backends(_) => "backends",
             Msg::Stop(_) => "stop",
+            Msg::Quit(_) => "quit",
         }
     }
 }
