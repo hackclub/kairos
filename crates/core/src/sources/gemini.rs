@@ -36,11 +36,13 @@ fn time(v: Option<&Value>) -> Option<f64> {
 }
 
 // .jsonl sessions: one message per line (upserted by id), `$set` for session fields, `$rewindTo` to cut history.
-fn replay(text: &str) -> Value {
+fn replay(text: &str) -> Option<Value> {
     let mut doc = Map::new();
     let mut msgs: Vec<Value> = Vec::new();
+    let mut known = false;
     for line in text.lines() {
         let Ok(Value::Object(op)) = serde_json::from_str::<Value>(line) else { continue };
+        known |= ["sessionId", "$set", "$rewindTo", "id"].iter().any(|k| op.contains_key(*k));
         if let Some(Value::Object(set)) = op.get("$set") {
             for (k, v) in set {
                 if k == "messages" {
@@ -62,7 +64,7 @@ fn replay(text: &str) -> Value {
         }
     }
     doc.insert("messages".into(), Value::Array(msgs));
-    Value::Object(doc)
+    known.then_some(Value::Object(doc))
 }
 
 fn turns(doc: &Value) -> Vec<Turn> {
@@ -183,11 +185,12 @@ fn screen_text(rd: &Value) -> Option<String> {
 pub struct Gemini {
     root: PathBuf,
     snaps: Snapshots,
+    health: super::Health,
 }
 
 impl Gemini {
     pub fn new(root: PathBuf) -> Gemini {
-        Gemini { root, snaps: Snapshots::default() }
+        Gemini { root, snaps: Snapshots::default(), health: super::Health::default() }
     }
 
     // tmp/<slug>/chats/session-*.json[l]; subagent sessions sit one folder deeper and are skipped.
@@ -242,15 +245,20 @@ impl Source for Gemini {
             }
             let Ok(text) = fs::read_to_string(&path) else { continue };
             let jsonl = path.extension().is_some_and(|e| e == "jsonl");
+            if text.trim().is_empty() {
+                continue;
+            }
             let doc = if jsonl {
                 replay(&text)
             } else {
-                match serde_json::from_str::<Value>(&text) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                }
+                serde_json::from_str::<Value>(&text).ok().filter(|d| d.get("messages").is_some_and(Value::is_array))
             };
             drop(text);
+            self.health.read += 1;
+            let Some(doc) = doc else {
+                self.health.unreadable += 1;
+                continue;
+            };
             // A .jsonl file names its session in a header line, and again in a `$set` only once it's resumed, so the
             // file name is the key that stays the same.
             let session = doc
@@ -267,6 +275,10 @@ impl Source for Gemini {
         self.snaps.finish(started);
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
+    }
+
+    fn health(&mut self) -> super::Health {
+        std::mem::take(&mut self.health)
     }
 
     fn state(&self) -> Value {
@@ -304,6 +316,26 @@ mod tests {
     fn edit(t: f64) -> Value {
         json!([{ "id": "c1", "name": "replace", "status": "success", "timestamp": iso(t), "args": { "file_path": "/w/p/a.rs" } },
                { "id": "c2", "name": "read_file", "status": "success", "timestamp": iso(t + 1.0), "args": { "file_path": "/w/p/b.rs" } }])
+    }
+
+    #[test]
+    fn health_counts_chat_files_it_could_and_could_not_read() {
+        let dir = std::env::temp_dir().join(format!("kairos-gemini-health-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let chats = dir.join("tmp/slug1/chats");
+        fs::create_dir_all(&chats).unwrap();
+        let mut src = Gemini::new(dir.clone());
+        assert!(src.poll().is_empty());
+        fs::write(chats.join("session-1.json"), json!({ "sessionId": "g1", "messages": [] }).to_string()).unwrap();
+        fs::write(chats.join("session-2.jsonl"), format!("{}\n", json!({ "sessionId": "g2", "kind": "main" }))).unwrap();
+        src.poll();
+        assert_eq!(src.health(), super::super::Health { read: 2, unreadable: 0 });
+        fs::write(chats.join("session-3.json"), "{}").unwrap();
+        fs::write(chats.join("session-4.json"), "not json").unwrap();
+        fs::write(chats.join("session-5.jsonl"), "a format from the future\n").unwrap();
+        src.poll();
+        assert_eq!(src.health(), super::super::Health { read: 3, unreadable: 3 });
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
