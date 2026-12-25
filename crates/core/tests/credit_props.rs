@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use kairos_core::credit::{agent_runtime, Credit, CreditClass, Rule, V6Params, HEARTBEAT_LAG_SECS, PAUSE_MAX_SECS, TURN_MAX_SECS};
-use kairos_core::event::{Class, Event, Kind};
+use kairos_core::credit::{agent_runtime, Credit, CreditClass, Renames, Rule, V6Params, HEARTBEAT_LAG_SECS, PAUSE_MAX_SECS, TURN_MAX_SECS};
+use kairos_core::event::{App, Class, Event, Kind};
 use propgen::{describe, distinct_ts, measure, meet, minus, norm, run_cases, Iv, Profile, Rng};
 
 const READ_WPM: f64 = 230.0;
@@ -1067,4 +1067,47 @@ fn credit_v16_never_panics_or_hangs() {
             panic!("{e}");
         }
     }
+}
+
+#[test]
+fn renames_move_no_second_and_keep_every_name() {
+    let renames = Renames::from([("ada/site".to_string(), "ada/api".to_string())]);
+    let mut named = 0.0;
+    let p = Profile { parent_folder: true, ..Profile::CLEAN };
+    let r = run_cases("renames", 600, 200, p, |ev, seed| {
+        let mut ev = ev.to_vec();
+        // Every other case in T3 Code windows that name no project, where the name of a turn helps pick a reply.
+        if seed % 2 == 0 {
+            for (i, e) in ev.iter_mut().enumerate() {
+                match &mut e.kind {
+                    Kind::Focus { class: class @ (Class::AgentTerminal | Class::AgentApp), app, .. } => {
+                        (*class, *app) = (Class::AgentApp, Some(App::T3Code));
+                        e.project = e.project.take().filter(|_| i % 4 == 0);
+                    }
+                    Kind::Prompt { via, .. } => *via = Some(App::T3Code),
+                    _ => {}
+                }
+            }
+        }
+        let (old, new) = (Rule::CURRENT.apply(&ev), Rule::CURRENT.apply_renamed(&ev, &[], &renames));
+        let of = |c: &[Credit], class: CreditClass, project: Option<Option<&str>>| {
+            norm(c.iter().filter(|c| c.class == class && project.is_none_or(|p| c.project.as_deref() == p)).map(|c| (c.start, c.end)).collect())
+        };
+        for c in old.iter().chain(&new) {
+            let (a, b) = (of(&old, c.class, None), of(&new, c.class, None));
+            if measure(&minus(&a, &b)) + measure(&minus(&b, &a)) > 1e-6 {
+                return Err(format!("{:?} seconds moved", c.class));
+            }
+            if let Some(name) = c.project.as_deref() {
+                if measure(&minus(&of(&old, c.class, Some(Some(name))), &of(&new, c.class, Some(Some(name))))) > 1e-6 {
+                    return Err(format!("{:?} lost the name {name}", c.class));
+                }
+            }
+        }
+        let unnamed = |c: &[Credit]| c.iter().filter(|c| c.project.is_none()).map(|c| c.end - c.start).sum::<f64>();
+        named += unnamed(&old) - unnamed(&new);
+        Ok(())
+    });
+    r.unwrap();
+    assert!(named > 0.0, "no case had a turn under both ids");
 }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use axum::http::{Method, StatusCode};
 use common::{day_seconds, upload, user_id, Browser, Chain, TestApp};
-use kairos_core::event::{Kind, Via};
+use kairos_core::event::{Class, Event, Kind, Via};
 use kairos_server::util::now;
 
 const SHA_A: &str = "abc1234def5678abc1234def5678abc1234def56";
@@ -62,6 +62,73 @@ async fn a_device_alias_moves_the_rollups_to_the_new_id() {
     assert!(app.count("SELECT count(*) FROM spans WHERE user_id = $1 AND project = 'ai-tracking'", uid).await > 0, "spans keep the id they were recorded with");
     assert!(app.count("SELECT count(*) FROM events e JOIN devices d ON d.id = e.device_id WHERE d.user_id = $1 AND e.project = 'ai-tracking'", uid).await > 0);
     assert_eq!(app.count("SELECT count(*) FROM project_links WHERE user_id = $1 AND source = 'device'", uid).await, 1);
+    app.finish().await;
+}
+
+// A prompt typed in a folder that is no project, whose turn edits a repo before and after it gets a remote.
+fn renamed_mid_turn(t: f64) -> Chain {
+    let mut chain = Chain::default();
+    let edit = |path: &str| Kind::AgentEdit { session: "s1".into(), path: path.into(), added: 1, removed: 0 };
+    let present = |chain: &mut Chain, minute: i32| chain.push(t + 60.0 * f64::from(minute), None, Kind::Present { input: Some("f".repeat(15)), keys: None, injected: None });
+    chain.push(t, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None });
+    present(&mut chain, 1);
+    chain.push_from(t + 100.0, None, "claude-code", Kind::Prompt { words: 20, pasted: false, model: None, session: "s1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None });
+    chain.push_from(t + 105.0, None, "claude-code", Kind::AgentStart { session: "s1".into() });
+    present(&mut chain, 2);
+    chain.push(t + 130.0, Some("snake"), edit("a.rs"));
+    chain.push(t + 160.0, Some("ada/snake"), edit("b.rs"));
+    present(&mut chain, 3);
+    chain.reply(t + 200.0, None, "claude-code");
+    (4..=6).for_each(|m| present(&mut chain, m));
+    chain
+}
+
+async fn span_secs(app: &TestApp, uid: i64, table: &str, project: Option<&str>) -> f64 {
+    let c = app.st.pool.get().await.unwrap();
+    let sql = format!("SELECT COALESCE(sum(end_ts - start_ts), 0) FROM {table} WHERE user_id = $1 AND project IS NOT DISTINCT FROM $2");
+    c.query_one(&sql, &[&uid, &project]).await.unwrap().get(0)
+}
+
+async fn named_snake_throughout(app: &TestApp, uid: i64, secs: f64) {
+    for stage in ["upload", "rebuild"] {
+        assert_eq!(span_secs(app, uid, "spans", None).await, 0.0, "{stage}");
+        assert!((span_secs(app, uid, "spans", Some("snake")).await - secs).abs() < 1e-3, "{stage}");
+        assert_eq!(span_secs(app, uid, "agent_spans", None).await, 0.0, "{stage}");
+        assert_eq!(by_project(app, uid).await.keys().collect::<Vec<_>>(), ["ada/snake"], "{stage}");
+        assert_eq!(app.count("SELECT count(*) FROM user_tool_days WHERE user_id = $1 AND project = 'ada/snake'", uid).await, 1, "{stage}");
+        kairos_server::credit::rebuild_user(&app.st.pool, uid).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_turn_edited_under_both_ids_is_named_in_the_batch_that_brings_the_alias() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    let (token, uid) = ada(&app, &mut b).await;
+    let t = now() - 7200.0;
+    let mut chain = renamed_mid_turn(t);
+    chain.push(t + 361.0, Some("ada/snake"), alias("snake"));
+    let events: Vec<Event> = chain.events.iter().map(|v| serde_json::from_value(v.clone()).unwrap()).collect();
+    let secs = kairos_core::credit::total_credit_secs(&kairos_core::credit::Rule::CURRENT.apply(&events));
+    assert!(secs > 0.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    named_snake_throughout(&app, uid, secs).await;
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn a_later_alias_names_the_turn_and_moves_no_second() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    let (token, uid) = ada(&app, &mut b).await;
+    let t = now() - 7200.0;
+    let mut chain = renamed_mid_turn(t);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    let secs = span_secs(&app, uid, "spans", None).await;
+    assert!(secs > 0.0);
+    chain.push(t + 361.0, Some("ada/snake"), alias("snake"));
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    named_snake_throughout(&app, uid, secs).await;
     app.finish().await;
 }
 

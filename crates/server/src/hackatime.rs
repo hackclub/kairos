@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -23,6 +24,7 @@ pub const TOKEN_HEADER: &str = "hackatime-token";
 const TTL: Duration = Duration::from_secs(300);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CACHED: usize = 4096;
+const MAX_CACHED_BYTES: usize = 32 << 20;
 const ME: &str = "/api/v1/authenticated/me";
 // Hackatime counts at most two minutes after a heartbeat, so a heartbeat Kairos has accounts for that long.
 const HEARTBEAT_REACH: f64 = 120.0;
@@ -36,15 +38,43 @@ pub struct Answer {
 }
 
 #[derive(Default)]
-pub struct Cache(Mutex<HashMap<String, (Instant, u16, Value)>>);
+pub struct Cache(Mutex<Kept>);
+
+/// Answers as the text that came, so `bytes` is what they really take.
+#[derive(Default)]
+struct Kept {
+    answers: HashMap<String, (Instant, u16, Bytes)>,
+    bytes: usize,
+}
+
+impl Kept {
+    fn put(&mut self, key: String, status: u16, body: Bytes) {
+        if let Some((_, _, old)) = self.answers.remove(&key) {
+            self.bytes -= key.len() + old.len();
+        }
+        let size = key.len() + body.len();
+        if size > MAX_CACHED_BYTES {
+            return;
+        }
+        if self.answers.len() >= MAX_CACHED || self.bytes + size > MAX_CACHED_BYTES {
+            self.answers.retain(|_, (at, ..)| at.elapsed() < TTL);
+            self.bytes = self.answers.iter().map(|(k, a)| k.len() + a.2.len()).sum();
+            if self.answers.len() >= MAX_CACHED || self.bytes + size > MAX_CACHED_BYTES {
+                self.answers.clear();
+                self.bytes = 0;
+            }
+        }
+        self.bytes += size;
+        self.answers.insert(key, (Instant::now(), status, body));
+    }
+}
 
 /// Hackatime's answer to a GET, or None when it couldn't be reached, was busy or failed.
 async fn get(st: &St, token: Option<&str>, path: &str) -> Option<Answer> {
     let key = format!("{}\0{path}", token.map_or_else(String::new, |t| blake3::hash(t.as_bytes()).to_hex().to_string()));
-    if let Some((at, status, body)) = st.hackatime.0.lock().await.get(&key) {
-        if at.elapsed() < TTL {
-            return Some(Answer { status: StatusCode::from_u16(*status).ok()?, body: body.clone() });
-        }
+    let kept = st.hackatime.0.lock().await.answers.get(&key).filter(|a| a.0.elapsed() < TTL).map(|a| (a.1, a.2.clone()));
+    if let Some((status, body)) = kept {
+        return Some(Answer { status: StatusCode::from_u16(status).ok()?, body: serde_json::from_slice(&body).ok()? });
     }
     let mut req = st.http.get(format!("{}{path}", st.config.hackatime_url)).timeout(TIMEOUT).header(header::ACCEPT, "application/json");
     if let Some(t) = token {
@@ -55,19 +85,14 @@ async fn get(st: &St, token: Option<&str>, path: &str) -> Option<Answer> {
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         return None;
     }
-    let mut body: Value = res.json().await.ok()?;
+    let mut raw = res.bytes().await.ok()?;
+    let mut body: Value = serde_json::from_slice(&raw).ok()?;
     if path == ME {
         // Who the token belongs to is all Kairos needs; the rest of the profile (emails) is never kept.
         body = json!({ "slack_id": body.get("slack_id") });
+        raw = body.to_string().into();
     }
-    let mut cache = st.hackatime.0.lock().await;
-    if cache.len() >= MAX_CACHED {
-        cache.retain(|_, (at, ..)| at.elapsed() < TTL);
-        if cache.len() >= MAX_CACHED {
-            cache.clear();
-        }
-    }
-    cache.insert(key, (Instant::now(), status.as_u16(), body.clone()));
+    st.hackatime.0.lock().await.put(key, status.as_u16(), raw);
     Some(Answer { status, body })
 }
 
@@ -350,6 +375,21 @@ pub async fn unseen_by_project(st: &St, user_id: i64, p: &Person, win: (f64, f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_stays_within_its_bytes() {
+        let mut kept = Kept::default();
+        let body = Bytes::from(vec![b'1'; MAX_CACHED_BYTES / 8]);
+        for i in 0..100 {
+            kept.put(format!("path {i}"), 200, body.clone());
+            assert!(kept.answers.values().map(|a| a.2.len()).sum::<usize>() <= MAX_CACHED_BYTES);
+            assert!(kept.answers.contains_key(&format!("path {i}")), "the newest answer is kept");
+        }
+        kept.put("path 99".into(), 200, Bytes::from_static(b"{}"));
+        assert_eq!(kept.bytes, kept.answers.iter().map(|(k, a)| k.len() + a.2.len()).sum::<usize>());
+        kept.put("huge".into(), 200, Bytes::from(vec![b'1'; MAX_CACHED_BYTES + 1]));
+        assert!(!kept.answers.contains_key("huge"));
+    }
 
     #[test]
     fn minus_cuts_holes_out() {

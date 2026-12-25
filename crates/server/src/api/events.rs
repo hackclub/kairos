@@ -277,11 +277,6 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     store_frames(&tx, &dev, &up.events, &rows).await?;
     phases.mark("side_tables");
 
-    credit::recompute_device(&tx, dev.id, dev.user_id, from, hi).await?;
-    if let Some(at) = later {
-        tx.execute("UPDATE devices SET recount_from = LEAST(COALESCE(recount_from, $2), $2) WHERE id = $1", &[&dev.id, &at]).await?;
-    }
-    phases.mark("credit");
     let moves: Vec<(String, String, f64)> = up
         .events
         .iter()
@@ -297,13 +292,23 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     };
     // A device sending thousands of moves is broken or hostile, and every refresh reads all of a user's links.
     let moves = &moves[..moves.len().min((aliases::MAX_LINKS - have).max(0) as usize)];
+    // Before credit, which names a turn by these.
+    let mut renamed = None;
     if !moves.is_empty() {
+        let tz = credit::lock_user(&tx, dev.user_id).await?;
         aliases::link(&tx, dev.user_id, moves, "device").await?;
         if aliases::refresh(&tx, dev.user_id).await? {
-            let tz = credit::lock_user(&tx, dev.user_id).await?;
-            credit::rebuild_all(&tx, dev.user_id, tz).await?;
+            renamed = Some(tz);
         }
     }
+    credit::recompute_device(&tx, dev.id, dev.user_id, from, hi).await?;
+    if let Some(at) = later {
+        tx.execute("UPDATE devices SET recount_from = LEAST(COALESCE(recount_from, $2), $2) WHERE id = $1", &[&dev.id, &at]).await?;
+    }
+    if let Some(tz) = renamed {
+        credit::rebuild_all(&tx, dev.user_id, tz).await?;
+    }
+    phases.mark("credit");
     tx.commit().await?;
     phases.mark("commit");
     if let Some(ms) = phases.slow() {
