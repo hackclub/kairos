@@ -558,6 +558,14 @@ fn created(c: &mut Conv, rest: &str, ts: f64, out: &mut Vec<Found>) {
     }
 }
 
+// "The subagent <role> subagent (<type>) with id \"<id>\" encountered an error and has either stopped or failed to start
+// execution: <why>"
+fn failed_subagent(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once(" content=The subagent ")?;
+    let (id, rest) = rest.split_once(" with id \"")?.1.split_once('"')?;
+    rest.starts_with(" encountered an error and has either stopped").then_some(id)
+}
+
 fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mut HashMap<i64, bool>, out: &mut Vec<Found>) {
     let Some(created) = ts(e) else { return };
     let source = e.get("source").and_then(Value::as_str).unwrap_or("");
@@ -642,6 +650,12 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
             if sender == "system" {
                 if let Some((id, _)) = message.split_once(" content=Subagent ").and_then(|(_, s)| s.split_once(" has gone idle.")) {
                     c.waiting.remove(id);
+                }
+                if let Some(id) = failed_subagent(message) {
+                    c.waiting.remove(id);
+                }
+                if message.contains(" content=[Notice] All your subagents and background tasks have been stopped") {
+                    c.waiting.clear();
                 }
             } else {
                 c.waiting.remove(sender);
@@ -1566,6 +1580,23 @@ mod tests {
         assert_eq!(ends(&one), [done]);
         let two = step(3, "GENERIC", "DONE", &format!("{STAMP}Created the following subagents:\n[{{\"conversationId\":  \"sub-1\"}}, {{\"conversationId\": \"sub-2\"}}]"));
         assert_eq!(ends(&two), [done]);
+    }
+
+    #[test]
+    fn a_subagent_that_failed_or_was_stopped_holds_nothing_up() {
+        let created = step(3, "GENERIC", "DONE", &format!("{STAMP}Created the following subagent:\n{{\n  \"conversationId\": \"sub-1\"\n}}"));
+        let waits = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:00:10Z","content":"Waiting for it."}"#;
+        let system = |content: &str| {
+            let message = format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T10:00:40Z sender=system priority=MESSAGE_PRIORITY_HIGH content={content}\n</SYSTEM_MESSAGE>");
+            json!({ "step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-11-19T10:00:40Z", "content": message }).to_string()
+        };
+        let ends = |message: &str| -> usize { run(&[USER, &created, waits, message, DONE]).iter().filter(|f| f.kind.name() == "reply_done").count() };
+        let failed = |id: &str| system(&format!(r#"The subagent Reviewer subagent (code_reviewer) with id "{id}" encountered an error and has either stopped or failed to start execution: RESOURCE_EXHAUSTED (code 429): Individual quota reached."#));
+        assert_eq!(ends(&failed("sub-1")), 1);
+        assert_eq!(ends(&failed("sub-2")), 0);
+        let stopped = system("[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message.");
+        assert_eq!(ends(&stopped), 1);
+        assert_eq!(ends(&system("Reminder about your subagents.")), 0);
     }
 
     #[test]
