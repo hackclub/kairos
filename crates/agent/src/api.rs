@@ -59,6 +59,8 @@ pub struct Ctx {
     upstream: UpstreamOf,
     today: wakatime::Today,
     extension_seen: Mutex<Option<Instant>>,
+    // A distro's share can hang for good, so its heartbeats take one worker at a time and the rest wait in the distro.
+    reading_share: Mutex<()>,
     frames: Option<crate::frames::page::Page>,
 }
 
@@ -124,6 +126,7 @@ impl Ctx {
             upstream: waka.upstream,
             today: wakatime::Today::default(),
             extension_seen: Mutex::new(None),
+            reading_share: Mutex::new(()),
             frames: None,
         }
     }
@@ -603,8 +606,13 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let share = req.wsl.filter(|_| via == Via::Relay).and_then(wsl_editor::share);
+    let _one = match share.as_ref().map(|_| ctx.reading_share.try_lock()) {
+        Some(Err(std::sync::TryLockError::WouldBlock)) => return Resp::error(503, "still reading this distro's files"),
+        held => held,
+    };
     // What goes on to Hackatime stays as the distro wrote it.
-    let beats = match req.wsl.filter(|_| via == Via::Relay).and_then(wsl_editor::share) {
+    let beats = match share {
         Some(root) => wsl_editor::local(&beats, &root),
         None => beats,
     };
@@ -1360,6 +1368,14 @@ mod tests {
             assert_eq!(filed(&plain), (true, Some("a.rs".into())));
         }
         assert_eq!(queued.lock().unwrap()[0].body, beat.as_bytes());
+
+        let stuck = ctx.reading_share.lock().unwrap();
+        let passed_on = queued.lock().unwrap().len();
+        assert_eq!(handle(&ctx, &Req { wsl: Some("Debian"), ..plain }, beat.as_bytes()).status, 503);
+        assert_eq!(queued.lock().unwrap().len(), passed_on, "the distro sends it again");
+        filed(&plain);
+        drop(stuck);
+        filed(&Req { wsl: Some("Debian"), ..plain });
         let _ = std::fs::remove_dir_all(&repo);
     }
 

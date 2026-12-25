@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn the_install_script_carries_every_file() {
         let script = install_script();
-        for part in ["server-env-setup", "wsl-relay on", "server.listen(24818, '127.0.0.1')", "rm -rf .kairos-wsl", "--install-extension hackatime.hackatime-time-tracker"] {
+        for part in ["server-env-setup", "ask on", "server.listen(24818, '127.0.0.1')", "rm -rf .kairos-wsl", "--install-extension hackatime.hackatime-time-tracker"] {
             assert!(script.contains(part), "{part}");
         }
         assert!(!script.contains("@PORT@") && !script.contains("@ENV@") && !script.contains("@REMOVE@") && !script.contains("@FORWARD"), "{script}");
@@ -374,6 +374,10 @@ true"#;
         d.program("c/Kairos/kairos.exe", "exit 1");
         assert_eq!(d.env(), [""; 0]);
         assert!(d.path(EXT).exists(), "a relay that only failed leaves it");
+        d.program("c/Kairos/kairos.exe", "exec sleep 60");
+        let asked = Instant::now();
+        assert_eq!(d.env(), [""; 0]);
+        assert!(asked.elapsed() < Duration::from_secs(20), "VS Code waits for it");
         d.program("c/Kairos/kairos.exe", "exit 3");
         assert_eq!(d.env(), [""; 0]);
         assert!(!d.path(EXT).exists() && d.path("home/.kairos-wsl").exists());
