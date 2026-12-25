@@ -1,10 +1,11 @@
 use kairos_core::credit::{
     agent_runtime, agent_turns, agent_turns_renamed, filled_projects_renamed, Renames, credit_v1, credit_v3, credit_v4, credit_v5, credit_v6, credit_v6_with, credit_v7, credit_v7_with, credit_v8, credit_v8_with,
-    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, credit_v18, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, with_late, Credit, CreditClass, Rule,
+    credit_v9, credit_v9_with, credit_v10, credit_v11, credit_v12, credit_v13, credit_v14, credit_v15, credit_v16, credit_v17, credit_v18, credit_v19, filled_projects, total_credit_secs, unattributed_ai_secs, unsettled_labels, with_late, Credit, CreditClass, Rule,
     V6Params, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, SentFrom, GENESIS};
 use kairos_core::project::{normalize_remote, origin_url};
+use kairos_core::shape::{Marked, Shape};
 use kairos_core::{human_credits, last_turn, prompt_stats, total_secs, Turn};
 use serde_json::json;
 
@@ -870,7 +871,27 @@ fn a_paused_kairos_estimates_nothing() {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v18_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (18, "699d0adafb25a9f90ffcd6737e0d3ff7e166468a49f03ed9191676bb221582a4".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (19, "699d0adafb25a9f90ffcd6737e0d3ff7e166468a49f03ed9191676bb221582a4".to_string()), "{out}");
+}
+
+#[test]
+fn v19_a_marked_paste_is_not_typed_and_the_words_around_it_are() {
+    // Ten minutes of input in the agent's window, then the prompt.
+    let typed = |words, pasted, marked: Option<(u32, u32)>, credit: fn(&[Event], &[Vec<Event>]) -> Vec<Credit>| {
+        let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r"))];
+        let inputs = active(0.0, 600);
+        events.extend((1..=10).map(|m| 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
+        let shape = marked.map(|(pastes, words)| Shape { marked: Some(Marked { pastes, words }), ..Shape::default() });
+        events.push(ev(600.0, Some("o/r"), Kind::Prompt { words, pasted, model: None, session: "s".into(), shape, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None }));
+        secs_by(&credit(&events, &[]), CreditClass::Typing, Some("o/r")).round()
+    };
+    let missed = |credit| typed(280, false, Some((1, 245)), credit);
+    assert_eq!((missed(credit_v18), missed(credit_v19)), (480.0, 103.0), "a paste nothing else gave away");
+    let around = |credit| typed(385, true, Some((1, 245)), credit);
+    assert_eq!((around(credit_v18), around(credit_v19)), (103.0, 240.0), "140 words typed around one");
+    for (words, pasted, marked) in [(140, false, None), (140, false, Some((0, 0))), (385, true, None), (385, true, Some((0, 0))), (35, false, Some((1, 30)))] {
+        assert_eq!(typed(words, pasted, marked, credit_v19), typed(words, pasted, marked, credit_v18), "{words} {pasted} {marked:?}");
+    }
 }
 
 // An agent terminal in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a 35
@@ -894,7 +915,7 @@ fn v16_a_prompt_typed_in_an_agent_terminal_that_shows_no_project_fits_it() {
     assert_eq!(typed_and_read(&credit_v15(&events)), (0.0, 0.0));
     let v16 = credit_v16(&events);
     assert_eq!(typed_and_read(&v16), (60.0, 180.0), "35 words at 35 wpm; 230 words at 230 wpm and 120 s to think");
-    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 18));
+    assert_eq!((Rule::parse("v16"), Rule::V16.name(), REVISION), (Some(Rule::V16), "credit_v16", 19));
     assert_eq!(Rule::V16.apply(&events), v16);
 }
 
@@ -1238,7 +1259,7 @@ fn v9_is_the_live_rule() {
     assert_eq!(Rule::V8.name(), "credit_v8");
     assert_eq!(Rule::parse("v9"), Some(Rule::V9));
     assert_eq!(Rule::V9.name(), "credit_v9");
-    assert_eq!(Rule::CURRENT, Rule::V18);
+    assert_eq!(Rule::CURRENT, Rule::V19);
     let events = vec![focus(0.0, Class::Editor, Some("o/r")), present(60.0), present(120.0)];
     assert_eq!(Rule::V6.apply(&events), credit_v6(&events));
     assert_eq!(credit_v6_with(&events, &V6Params::default()), credit_v6(&events));
