@@ -70,7 +70,13 @@ pub fn remove_all() {
     // Nobody without WSL gets a wsl.exe run at them.
     #[cfg(windows)]
     if paths::data_dir().join(wsl_editor::TOKEN_FILE).is_file() {
-        remove_from_running();
+        // A distro that hangs mustn't hold up the uninstall.
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            remove_from_running();
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(Duration::from_secs(45));
     }
 }
 

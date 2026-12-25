@@ -21,4 +21,4 @@ if [ ! -f ".kairos-wsl/added$data" ] &&
     "$cli" --install-extension hackatime.hackatime-time-tracker && : > ".kairos-wsl/added$data"
   done </dev/null >/dev/null 2>&1 &)
 fi
-exec "./${server}node" .kairos-wsl/forward.js "$kairos" "$token"
+exec "./${server}node" .kairos-wsl/forward.js "$kairos" "$kairos_token"

@@ -1,10 +1,10 @@
 kairos=$(wslpath -u "$1") || exit 1
-win=$(wslpath -u 'C:\') || exit 1
+kairos_win=$(wslpath -u 'C:\') || exit 1
 cd "$HOME" || exit 1
 mkdir -p .kairos-wsl && chmod 700 .kairos-wsl || exit 1
 put() { cat > ".kairos-wsl/$1.new" && mv -f ".kairos-wsl/$1.new" ".kairos-wsl/$1"; }
 q() { printf "'"; printf %s "$1" | sed "s/'/'\\\\''/g"; printf "'"; }
-printf 'kairos=%s\nwin=%s\ntoken=%s\n' "$(q "$kairos")" "$(q "$win")" "$(q "$2")" | put config || exit 1
+printf 'kairos=%s\nkairos_win=%s\nkairos_token=%s\n' "$(q "$kairos")" "$(q "$kairos_win")" "$(q "$2")" | put config || exit 1
 put env.sh <<'KAIROS_FILE' || exit 1
 @ENV@
 KAIROS_FILE

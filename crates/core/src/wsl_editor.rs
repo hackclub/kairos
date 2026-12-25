@@ -321,9 +321,12 @@ true"#;
         cfg(&format!("{hackatime}proxy = http://10.0.0.1:3128\n"));
         assert_eq!(d.env(), [""; 0]);
         std::fs::remove_file(d.path("home/.wakatime.cfg")).unwrap();
-        d.kairos("");
-        assert_eq!(d.env(), [""; 0], "kairos wakatime off");
+        d.kairos("on");
+        let own = r#"export WAKATIME_API_KEY=mine token=t; . "$HOME/.vscode-server/server-env-setup"; echo "$WAKATIME_API_KEY $token $WAKATIME_API_URL""#;
+        assert_eq!(d.sh(own, &[]).1, "mine t \n", "a key from their shell's setup");
         assert!(d.path("home/.kairos-wsl").exists() && d.path(EXT).exists());
+        d.program("c/Kairos/kairos.exe", "exit 3");
+        assert_eq!(d.env(), [""; 0], "kairos wakatime off");
     }
 
     #[cfg(target_os = "linux")]
@@ -392,11 +395,12 @@ true"#;
         d.start();
         assert!(d.path(EXT).exists());
         d.program("c/Kairos/kairos.exe", "exit 1");
-        assert_eq!(d.env(), [""; 0]);
-        assert!(d.path(EXT).exists(), "a relay that only failed leaves it");
+        let kept = d.env();
+        assert_eq!((kept.len(), kept.last().map(String::as_str)), (3, Some(URL)), "Kairos was quit, so the plugin keeps its heartbeats");
+        assert!(d.path(EXT).exists());
         d.program("c/Kairos/kairos.exe", "exec sleep 60");
         let asked = Instant::now();
-        assert_eq!(d.env(), [""; 0]);
+        assert_eq!(d.env().len(), 3);
         assert!(asked.elapsed() < Duration::from_secs(20), "VS Code waits for it");
         d.program("c/Kairos/kairos.exe", "exit 3");
         assert_eq!(d.env(), [""; 0]);
@@ -417,7 +421,7 @@ true"#;
         // An update swaps kairos.exe while kairosd.exe stays.
         std::fs::write(d.path("c/Kairos/kairosd.exe"), "").unwrap();
         std::fs::remove_file(d.path("c/Kairos/kairos.exe")).unwrap();
-        assert_eq!(d.env(), [""; 0]);
+        assert_eq!(d.env().len(), 3);
         assert!(d.path("home/.kairos-wsl").exists());
         std::fs::remove_file(d.path("c/Kairos/kairosd.exe")).unwrap();
         assert_eq!(d.env(), [""; 0]);
