@@ -90,8 +90,10 @@ fn fail(dir: &Path, at: f64) -> Failing {
 fn settle(dir: &Path) -> Option<Failing> {
     let mut state = State::load(dir);
     let f = state.failing.take()?;
+    // Only reported once it's cleared, or every sync after this one would report it again.
     if let Err(e) = state.save(dir) {
         diag!("kairosd: could not clear the upload failure count: {e}");
+        return None;
     }
     Some(f)
 }
@@ -435,6 +437,19 @@ mod tests {
         assert_eq!(settle(&dir), None);
         assert_eq!(State::load(&dir).last_hash.as_deref(), Some(ev[2].hash.as_str()));
         assert_eq!(fail(&dir, 1200.0), Failing { failed: 1, since: 1200.0 });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failure_count_that_cant_be_cleared_is_reported_once_it_can() {
+        let dir = tmp("unclearable");
+        fail(&dir, 500.0);
+        fs::create_dir(dir.join("upload.json.tmp")).unwrap();
+        assert_eq!(settle(&dir), None);
+        assert_eq!(settle(&dir), None);
+        fs::remove_dir(dir.join("upload.json.tmp")).unwrap();
+        assert_eq!(settle(&dir), Some(Failing { failed: 1, since: 500.0 }));
+        assert_eq!(settle(&dir), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
