@@ -23,6 +23,7 @@ const HISTORY_SLACK: f64 = 3.0;
 // Steps wait this long before they are read, so the prompt history and subagent markers that are
 // written just after a transcript line are there when it is classified.
 const SETTLE: f64 = 5.0;
+const STALE_WAKE: f64 = 300.0;
 // Set on a line that showed up while the reader was already watching its file, to when it was read.
 const SEEN: &str = "_kairos_seen";
 const OFFSET: &str = "_kairos_offset";
@@ -671,6 +672,8 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
     }
     if !c.open {
         let Some(at) = c.woke.take() else { return };
+        // The agent answers a wake-up within seconds, so a step long after one it never answered wasn't woken by it.
+        let at = if created - at > STALE_WAKE { created } else { at };
         c.open = true;
         c.reply_words = 0;
         c.tools = 0;
@@ -1597,6 +1600,17 @@ mod tests {
         let stopped = system("[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message.");
         assert_eq!(ends(&stopped), 1);
         assert_eq!(ends(&system("Reminder about your subagents.")), 0);
+    }
+
+    #[test]
+    fn a_step_long_after_an_unanswered_wake_starts_when_it_began() {
+        let waits = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:00:10Z","content":"I will check back."}"#;
+        let wake = r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-19T10:00:40Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T10:00:40Z sender=c1/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished.\n</SYSTEM_MESSAGE>"}"#;
+        let late = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:30:00Z","content":"Back now."}"#;
+        let at = |l: &str| ts(&serde_json::from_str(l).unwrap()).unwrap();
+        let out = run(&[USER, waits, wake, late]);
+        assert_eq!(names(&out), ["prompt", "reply_done", "agent_start", "reply_done"]);
+        assert_eq!(out[2].ts, at(late));
     }
 
     #[test]
