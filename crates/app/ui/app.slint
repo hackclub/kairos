@@ -1,0 +1,438 @@
+import "../fonts/FunnelDisplay-Bold.ttf";
+import "../fonts/FunnelDisplay-SemiBold.ttf";
+import "../fonts/FunnelSans-Regular.ttf";
+import "../fonts/FunnelSans-SemiBold.ttf";
+import "../fonts/IBMPlexMono-Regular.ttf";
+import { ScrollView } from "std-widgets.slint";
+
+export struct Part { share: float, color: color }
+export struct KindRow { label: string, time: string, color: color }
+export struct SessionRow {
+    gap: string,
+    from: string,
+    to: string,
+    project: string,
+    tools: string,
+    facts: string,
+    total: string,
+    live: bool,
+    strip: image,
+    strip-width: length,
+}
+export struct ProjectRow { name: string, tools: string, total: string, share: float, parts: [Part], days: [float] }
+export struct Column { label: string, now: bool, cells: [color] }
+export struct ToolRow { name: string, note: string }
+
+global Look {
+    out property <color> paper: #f5f5f8;
+    out property <color> card: #ffffff;
+    out property <color> line: #e2e1ea;
+    out property <color> tint: #ecebf3;
+    out property <color> ink: #1d1633;
+    out property <color> soft: #57536b;
+    out property <color> field: #3a33a3;
+    out property <color> field-soft: #d3d0f5;
+    out property <color> agent: #a297f5;
+    out property <string> head: "Funnel Display";
+    out property <string> mono: "IBM Plex Mono";
+}
+
+component Press inherits Rectangle {
+    in property <string> text;
+    in property <bool> main;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+    background: touch.has-hover ? Look.tint : transparent;
+    height: 48px;
+    Text { text: root.text; font-weight: 600; font-size: 15px; color: root.main ? Look.field : Look.ink; }
+    if keys.has-focus: Rectangle { width: parent.width - 6px; height: parent.height - 6px; border-width: 2px; border-color: Look.field; }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component Stack inherits HorizontalLayout {
+    in property <[Part]> parts;
+    spacing: 2px;
+    for p in root.parts: Rectangle { height: 8px; min-width: 1px; preferred-width: 0px; horizontal-stretch: p.share; background: p.color; }
+}
+
+component Kinds inherits VerticalLayout {
+    in property <[KindRow]> kinds;
+    for k in root.kinds: HorizontalLayout {
+        height: root.kinds.length > 6 ? 27px : 32px;
+        spacing: 11px;
+        VerticalLayout { alignment: center; Rectangle { width: 11px; height: 11px; background: k.color; } }
+        Text { text: k.label; color: white; font-size: 16px; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: k.time; color: white; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+    }
+}
+
+component Live inherits HorizontalLayout {
+    in property <color> color: Look.field;
+    VerticalLayout { alignment: center; Rectangle { width: 9px; height: 9px; background: root.color; } }
+}
+
+export component Panel inherits Window {
+    in property <string> total: "0m";
+    in property <image> dial;
+    in property <string> now-project;
+    in property <string> now-tool;
+    in property <bool> tracking;
+    in property <bool> paused;
+    in property <bool> offline;
+    in property <[ProjectRow]> projects;
+    in property <string> agents;
+    private property <bool> choosing;
+    callback pause(int);
+    callback resume;
+    callback open;
+    callback dismiss;
+
+    title: "Kairos";
+    no-frame: true;
+    always-on-top: true;
+    width: 352px;
+    height: body.preferred-height;
+    background: Look.card;
+    default-font-family: "Funnel Sans";
+    default-font-size: 15px;
+    forward-focus: scope;
+
+    scope := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.dismiss(); return accept; }
+            return reject;
+        }
+        body := VerticalLayout {
+            Rectangle {
+                background: Look.field;
+                height: 152px;
+                Text { x: 20px; y: 46px; text: root.total; color: white; font-family: Look.head; font-weight: 700; font-size: 44px; letter-spacing: -1px; }
+                Text { x: 20px; y: 98px; text: "focus time today"; color: Look.field-soft; }
+                Image { x: parent.width - self.width - 20px; width: 112px; height: 112px; source: root.dial; opacity: root.paused ? 0.55 : 1; }
+            }
+            Rectangle {
+                background: Look.tint;
+                height: 46px;
+                HorizontalLayout {
+                    padding-left: 20px; padding-right: 20px; spacing: 10px;
+                    Live { color: root.tracking ? Look.field : #9a96ae; }
+                    Text { text: root.now-project; font-weight: 600; color: Look.ink; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    Text { text: root.now-tool; color: Look.soft; vertical-alignment: center; }
+                }
+            }
+            VerticalLayout {
+                padding: 18px; padding-left: 20px; padding-right: 20px; spacing: 16px;
+                for p in root.projects: VerticalLayout {
+                    spacing: 7px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: p.name; color: Look.ink; overflow: elide; horizontal-stretch: 1; }
+                        Text { text: p.total; color: Look.ink; font-weight: 600; }
+                    }
+                    HorizontalLayout {
+                        Stack { parts: p.parts; width: 312px * max(p.share, 0.03); }
+                        Rectangle { }
+                    }
+                }
+                if root.agents != "": HorizontalLayout {
+                    spacing: 9px;
+                    VerticalLayout { alignment: center; Rectangle { width: 9px; height: 3px; background: Look.agent; } }
+                    Text { text: "Your agents ran"; color: Look.soft; font-size: 14px; }
+                    Text { text: root.agents; color: Look.ink; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
+                }
+            }
+            Rectangle { height: 1px; background: Look.line; }
+            HorizontalLayout {
+                if root.choosing: Press { text: "30 minutes"; clicked => { root.choosing = false; root.pause(30); } }
+                if root.choosing: Press { text: "1 hour"; clicked => { root.choosing = false; root.pause(60); } }
+                if root.choosing: Press { text: "Until tomorrow"; clicked => { root.choosing = false; root.pause(0); } }
+                if !root.choosing && !root.offline: Press { text: root.paused ? "Resume" : "Pause"; clicked => { if (root.paused) { root.resume(); } else { root.choosing = true; } } }
+                if !root.choosing && !root.offline: Rectangle { width: 1px; background: Look.line; }
+                if !root.choosing: Press { text: "Open Kairos"; main: true; clicked => { root.open(); } }
+            }
+        }
+    }
+}
+
+component Tab inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    callback clicked;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    background: root.current ? #e6e4f0 : transparent;
+    height: 34px;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 12px;
+        Text { text: root.text; vertical-alignment: center; font-weight: root.current ? 600 : 400; color: root.current || touch.has-hover ? Look.ink : Look.soft; }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component Step inherits Rectangle {
+    in property <bool> back;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+    width: 32px; height: 32px;
+    background: touch.has-hover && root.enabled ? Look.tint : Look.card;
+    // The same pixel arrow as on the dashboard.
+    for i in 5: Rectangle {
+        width: 2px; height: 2px;
+        x: 13px + (root.back ? abs(i - 2) : 2 - abs(i - 2)) * 2px;
+        y: 11px + i * 2px;
+        background: Look.ink;
+        opacity: root.enabled ? 1 : 0.3;
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; clicked => { root.clicked(); } }
+}
+
+component Head inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> steps;
+    in property <bool> has-next;
+    in property <string> unit;
+    callback step(int);
+    height: 32px;
+    spacing: 6px;
+    Text { text: root.text; font-family: Look.head; font-weight: 600; font-size: 26px; color: Look.ink; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+    if root.steps: Step { back: true; label: "Previous " + root.unit; clicked => { root.step(-1); } }
+    if root.steps: Step { enabled: root.has-next; label: "Next " + root.unit; clicked => { root.step(1); } }
+}
+
+component SessionView inherits VerticalLayout {
+    in property <SessionRow> item;
+    callback hover(bool);
+    if root.item.gap != "": HorizontalLayout { height: 32px; padding-left: 102px; Text { text: root.item.gap; font-size: 13px; color: Look.soft; vertical-alignment: center; } }
+    if root.item.gap == "": Rectangle { height: 8px; }
+    Rectangle {
+        background: Look.card;
+        Rectangle { x: 0; width: 4px; background: touch.has-hover ? Look.field : transparent; }
+        HorizontalLayout {
+            padding: 16px; padding-left: 20px; padding-right: 20px; spacing: 16px;
+            VerticalLayout {
+                width: 66px; alignment: start; spacing: 3px;
+                Text { text: root.item.from; font-family: Look.mono; font-size: 14px; color: Look.ink; }
+                Text { text: root.item.to; font-family: Look.mono; font-size: 14px; color: Look.soft; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1; spacing: 9px; alignment: start;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: root.item.project; font-size: 17px; font-weight: 600; color: Look.ink; overflow: elide; max-width: self.preferred-width; }
+                    Text { text: root.item.tools; font-size: 14px; color: Look.soft; vertical-alignment: bottom; overflow: elide; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { Image { source: root.item.strip; width: root.item.strip-width; height: 18px; image-rendering: pixelated; } Rectangle { } }
+                if root.item.facts != "": Text { text: root.item.facts; font-size: 14px; color: Look.soft; overflow: elide; }
+            }
+            VerticalLayout {
+                alignment: start; spacing: 5px;
+                Text { text: root.item.total; font-family: Look.head; font-weight: 600; font-size: 20px; color: Look.ink; horizontal-alignment: right; }
+                if root.item.live: HorizontalLayout { alignment: end; spacing: 7px; Live { } Text { text: "Tracking"; font-size: 14px; color: Look.field; } }
+            }
+        }
+        touch := TouchArea { changed has-hover => { root.hover(self.has-hover); } }
+    }
+}
+
+component ToolList inherits VerticalLayout {
+    in property <string> title;
+    in property <[ToolRow]> tools;
+    spacing: 2px;
+    Text { text: root.title; font-weight: 600; color: Look.soft; height: 30px; }
+    for t in root.tools: Rectangle {
+        background: Look.card;
+        height: 54px;
+        HorizontalLayout {
+            padding-left: 20px; padding-right: 20px; spacing: 18px;
+            Live { color: #2fbf9a; }
+            Text { text: t.name; font-size: 16px; font-weight: 600; color: Look.ink; vertical-alignment: center; horizontal-stretch: 1; }
+            Text { text: t.note; font-size: 14px; color: Look.soft; vertical-alignment: center; }
+        }
+    }
+}
+
+export component App inherits Window {
+    in-out property <int> tab;
+    in property <image> mark;
+    in property <image> dial;
+    in property <string> total: "0m";
+    in property <string> caption: "focus time today";
+    in property <[KindRow]> kinds;
+    in property <string> agents: "0m";
+    in property <string> day;
+    in property <bool> day-next;
+    in property <[SessionRow]> sessions;
+    in property <string> empty;
+    in property <string> week-total: "0m";
+    in property <string> week-caption;
+    in property <string> week;
+    in property <bool> week-next;
+    in property <[KindRow]> week-kinds;
+    in property <[Column]> columns;
+    in property <[ProjectRow]> projects;
+    in property <string> device;
+    in property <int> found;
+    in property <[ToolRow]> ai-tools;
+    in property <[ToolRow]> editors;
+    callback hover(int);
+    callback step-day(int);
+    callback step-week(int);
+
+    title: "Kairos";
+    icon: root.mark;
+    preferred-width: 1120px;
+    preferred-height: 740px;
+    min-width: 960px;
+    min-height: 640px;
+    background: Look.paper;
+    default-font-family: "Funnel Sans";
+    default-font-size: 15px;
+
+    HorizontalLayout {
+        Rectangle {
+            width: 384px;
+            background: Look.field;
+            VerticalLayout {
+                padding: 32px; padding-top: 24px; padding-bottom: 24px;
+                HorizontalLayout {
+                    height: 22px; spacing: 10px;
+                    VerticalLayout { alignment: center; Image { source: root.mark; width: 18px; height: 18px; } }
+                    Text { text: "Kairos"; font-family: Look.head; font-weight: 700; font-size: 19px; color: white; vertical-alignment: center; }
+                }
+                if root.tab == 0: VerticalLayout {
+                    padding-top: 24px;
+                    Rectangle {
+                        height: 300px;
+                        Image { width: 300px; height: 300px; source: root.dial; accessible-role: image; accessible-label: "The day as a pixel clock. Colored cells are focus time, by kind of work."; }
+                        for t in [{ s: "00", x: 0, y: -91 }, { s: "06", x: 91, y: 0 }, { s: "12", x: 0, y: 91 }, { s: "18", x: -91, y: 0 }]: Text {
+                            x: (parent.width - self.width) / 2 + t.x * 1px;
+                            y: (parent.height - self.height) / 2 + t.y * 1px;
+                            text: t.s; font-family: Look.mono; font-size: 12px; color: #8a82b8;
+                        }
+                        VerticalLayout {
+                            alignment: center; spacing: 4px;
+                            Text { text: root.total; color: white; font-family: Look.head; font-weight: 700; font-size: 40px; letter-spacing: -1px; horizontal-alignment: center; }
+                            Text { text: root.caption; color: #c9c4ea; font-size: 14px; horizontal-alignment: center; }
+                        }
+                    }
+                    Rectangle { height: 22px; }
+                    Kinds { kinds: root.kinds; }
+                    Rectangle { height: 10px; }
+                    Rectangle { height: 1px; background: #5a53bd; }
+                    HorizontalLayout {
+                        height: 44px; spacing: 11px;
+                        VerticalLayout { alignment: center; Rectangle { width: 11px; height: 4px; background: Look.agent; } }
+                        Text { text: "Agents ran"; font-size: 16px; color: #dcd9f8; vertical-alignment: center; horizontal-stretch: 1; }
+                        Text { text: root.agents; font-size: 16px; font-weight: 600; color: #dcd9f8; vertical-alignment: center; }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+                if root.tab == 1: VerticalLayout {
+                    padding-top: 30px;
+                    Text { text: root.week-total; color: white; font-family: Look.head; font-weight: 700; font-size: 54px; letter-spacing: -1.5px; }
+                    Text { text: root.week-caption; color: Look.field-soft; font-size: 16px; }
+                    Rectangle { height: 22px; }
+                    HorizontalLayout {
+                        height: 256px; spacing: 10px;
+                        for c in root.columns: VerticalLayout {
+                            alignment: end; width: (320px - 60px) / 7; spacing: 2px;
+                            for cell in c.cells: Rectangle { height: 10px; background: cell; }
+                            if c.cells.length == 0: Rectangle { height: 3px; background: #6a63c9; }
+                            Text { height: 28px; min-width: 0px; text: c.label; horizontal-alignment: center; vertical-alignment: bottom; font-size: 13px; font-weight: c.now ? 600 : 400; color: c.now ? white : #c9c4ea; }
+                        }
+                    }
+                    Rectangle { height: 18px; }
+                    Kinds { kinds: root.week-kinds; }
+                    Rectangle { vertical-stretch: 1; }
+                }
+                if root.tab == 2: VerticalLayout {
+                    alignment: center;
+                    if root.found > 0: Text { text: root.found; color: white; font-family: Look.head; font-weight: 700; font-size: 150px; letter-spacing: -6px; }
+                    Text { text: root.found == 0 ? "No AI tools here yet" : root.found == 1 ? "tool found on this device" : "tools found on this device"; color: white; font-family: Look.head; font-weight: 600; font-size: 30px; wrap: word-wrap; }
+                    Rectangle { height: 18px; }
+                    Text { text: "Build like you normally do. Your first session shows up in a minute or so."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 58px; padding-left: 28px; spacing: 4px; padding-top: 16px; padding-bottom: 8px;
+                Tab { text: "Today"; current: root.tab == 0; clicked => { root.tab = 0; } }
+                Tab { text: "Week"; current: root.tab == 1; clicked => { root.tab = 1; } }
+                Tab { text: "This device"; current: root.tab == 2; clicked => { root.tab = 2; } }
+                Rectangle { }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start;
+                    padding: 40px; padding-top: 16px; padding-bottom: 24px;
+                    if root.tab == 0: VerticalLayout {
+                        Head { text: root.day; steps: true; has-next: root.day-next; unit: "day"; step(n) => { root.step-day(n); } }
+                        Rectangle { height: 8px; }
+                        for s[i] in root.sessions: SessionView { item: s; hover(on) => { root.hover(on ? i : -1); } }
+                        if root.sessions.length == 0: Text { height: 60px; text: root.empty; color: Look.soft; font-size: 16px; vertical-alignment: center; }
+                    }
+                    if root.tab == 1: VerticalLayout {
+                        Head { text: root.week; steps: true; has-next: root.week-next; unit: "week"; step(n) => { root.step-week(n); } }
+                        Rectangle { height: 16px; }
+                        VerticalLayout {
+                            spacing: 10px;
+                            for p in root.projects: Rectangle {
+                                background: Look.card;
+                                VerticalLayout {
+                                    padding: 20px; spacing: 16px;
+                                    HorizontalLayout {
+                                        spacing: 28px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; alignment: center; spacing: 4px;
+                                            Text { text: p.name; font-size: 17px; font-weight: 600; color: Look.ink; overflow: elide; }
+                                            if p.tools != "": Text { text: p.tools; font-size: 14px; color: Look.soft; overflow: elide; }
+                                        }
+                                        HorizontalLayout {
+                                            height: 39px; spacing: 4px;
+                                            for d in p.days: VerticalLayout {
+                                                width: 12px; alignment: end;
+                                                Rectangle { height: d <= 0 ? 0px : max(3px, 38px * d); background: Look.field; }
+                                                Rectangle { height: 1px; background: Look.line; }
+                                            }
+                                        }
+                                        Text { width: 92px; text: p.total; font-family: Look.head; font-weight: 600; font-size: 20px; color: Look.ink; horizontal-alignment: right; vertical-alignment: center; }
+                                    }
+                                    Stack { parts: p.parts; }
+                                }
+                            }
+                        }
+                        if root.projects.length == 0: Text { height: 60px; text: "No focus time this week yet."; color: Look.soft; font-size: 16px; vertical-alignment: center; }
+                    }
+                    if root.tab == 2: VerticalLayout {
+                        Head { text: root.device; }
+                        Rectangle { height: 14px; }
+                        if root.ai-tools.length > 0: ToolList { title: "AI tools"; tools: root.ai-tools; }
+                        if root.editors.length > 0: Rectangle { height: 18px; }
+                        if root.editors.length > 0: ToolList { title: "Editors"; tools: root.editors; }
+                        Text { height: 60px; text: root.found == 0 ? "Install one and Kairos picks it up on its own." : "Install another tool later and Kairos picks it up on its own."; color: Look.soft; font-size: 14px; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+}

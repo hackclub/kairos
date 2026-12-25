@@ -44,6 +44,10 @@ pub fn classify(fg: &Foreground, ex: &Exclusions) -> Classified {
     classify_with(&snap, fg.pid, &fg.wclass, &fg.title, terminal, ex)
 }
 
+pub fn display_env() -> std::collections::BTreeMap<&'static str, String> {
+    session::discover().map(session::SessionEnv::into_vars).unwrap_or_default()
+}
+
 pub fn godot_holds(dir: &Path) -> bool {
     crate::classify::godot_holds(&procs::ProcFs::scan(), dir)
 }

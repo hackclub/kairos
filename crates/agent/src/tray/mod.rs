@@ -12,6 +12,7 @@ use crate::status::{self, Shared, Signin};
 use crate::{now, Msg};
 use menu::{is_paused, menu_model, tooltip, Action, Item};
 
+mod app;
 #[cfg(any(windows, target_os = "macos"))]
 mod desktop;
 mod icon;
@@ -56,12 +57,14 @@ impl Controller {
     pub fn view(&self) -> View {
         let mut s = self.status.read().map(|g| g.clone()).unwrap_or_default();
         s.frames = crate::frames::page_url(&self.dir).is_some();
+        s.app = app::path().is_some();
         let now = now();
         View { items: menu_model(&s, now), tooltip: tooltip(&s), paused: is_paused(&s, now) }
     }
 
     pub fn act(self: &Arc<Self>, action: Action) {
         match action {
+            Action::OpenApp => app::window(),
             Action::OpenDashboard => open::url(&format!("{}/me", self.server())),
             Action::OpenFrames => {
                 if let Some(u) = crate::frames::page::url() {

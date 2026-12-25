@@ -64,7 +64,7 @@ pub fn default_server() -> String {
     std::env::var("KAIROS_SERVER").unwrap_or_else(|_| DEFAULT_SERVER.to_string())
 }
 
-fn hostname() -> String {
+pub fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()

@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use super::app;
 use super::icon;
 use super::menu::{Action, Item};
 use super::{Controller, View};
@@ -12,6 +13,8 @@ use crate::diag::diag;
 struct Tray {
     icon: TrayIcon,
     shown: View,
+    #[cfg(windows)]
+    light: bool,
 }
 
 /// `&` marks a mnemonic in menu text; `&&` shows one.
@@ -40,27 +43,54 @@ fn image(paused: bool) -> Result<Icon> {
         s if s > 0 => s as u32,
         _ => 32,
     };
-    let img = icon::on_field(paused, size);
+    let img = icon::mark(if light_taskbar() { icon::ON_LIGHT } else { icon::ON_DARK }, paused, size);
     Ok(Icon::from_rgba(img.rgba, img.size, img.size)?)
+}
+
+/// Windows 10 and 11 keep the taskbar's color apart from the apps'. Dark when it can't be read, as on older versions.
+#[cfg(windows)]
+fn light_taskbar() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("SystemUsesLightTheme"));
+    let (mut value, mut len) = (0u32, 4u32);
+    // SAFETY: both strings are NUL-terminated, and `value` has the 4 bytes `len` says.
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&raw mut value).cast(), &mut len)
+    };
+    read == 0 && value == 1
 }
 
 #[cfg(target_os = "macos")]
 fn image(paused: bool) -> Result<Icon> {
-    let img = icon::template(paused, 64);
+    let img = icon::mark(icon::TEMPLATE, paused, 63);
     Ok(Icon::from_rgba(img.rgba, img.size, img.size)?)
 }
 
 impl Tray {
     fn new(view: View) -> Result<Tray> {
-        let builder = TrayIconBuilder::new().with_menu(Box::new(build_menu(&view.items)?)).with_tooltip(&view.tooltip);
+        let builder = TrayIconBuilder::new().with_menu(Box::new(build_menu(&view.items)?)).with_tooltip(&view.tooltip).with_menu_on_left_click(app::path().is_none());
         #[cfg(windows)]
         let builder = builder.with_icon(image(view.paused)?);
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(image(view.paused)?);
-        Ok(Tray { icon: builder.build()?, shown: view })
+        Ok(Tray {
+            icon: builder.build()?,
+            shown: view,
+            #[cfg(windows)]
+            light: light_taskbar(),
+        })
     }
 
     fn refresh(&mut self, ctrl: &Controller) {
+        #[cfg(windows)]
+        if light_taskbar() != self.light {
+            self.light = !self.light;
+            if let Err(e) = image(self.shown.paused).and_then(|i| Ok(self.icon.set_icon(Some(i))?)) {
+                diag!("kairosd: tray icon update failed: {e:#}");
+            }
+        }
         let view = ctrl.view();
         if view == self.shown {
             return;
@@ -98,8 +128,11 @@ fn route_events(ctrl: &Arc<Controller>) {
         Some(action) => ctrl.act(action),
         None => diag!("kairosd: unknown tray menu id {:?}", e.id.as_ref()),
     }));
-    // Without a handler these pile up in a channel nobody reads.
-    TrayIconEvent::set_event_handler(Some(|_| {}));
+    TrayIconEvent::set_event_handler(Some(|e| {
+        if let TrayIconEvent::Click { rect, button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            app::panel([rect.position.x as i32, rect.position.y as i32, rect.size.width as i32, rect.size.height as i32]);
+        }
+    }));
 }
 
 #[cfg(windows)]

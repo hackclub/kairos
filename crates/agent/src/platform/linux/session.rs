@@ -57,6 +57,11 @@ impl SessionEnv {
         e
     }
 
+    /// For a program that opens windows, which needs the same variables.
+    pub fn into_vars(self) -> BTreeMap<&'static str, String> {
+        self.vars
+    }
+
     pub fn runtime_dir(&self) -> Option<PathBuf> {
         self.get(XDG_RUNTIME_DIR).map(PathBuf::from)
     }

@@ -44,6 +44,9 @@ pub struct Status {
     /// The tray offers the frames page while frames are on.
     #[serde(skip)]
     pub frames: bool,
+    /// kairos-app is installed next to kairosd.
+    #[serde(skip)]
+    pub app: bool,
 }
 
 pub type Shared = Arc<RwLock<Status>>;

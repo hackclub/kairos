@@ -1,0 +1,38 @@
+# On its own, so nothing else that builds in this repo pulls in a window toolkit.
+[workspace]
+
+[package]
+name = "kairos-app"
+version = "0.1.66"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[[bin]]
+name = "kairos-app"
+path = "src/main.rs"
+
+[dependencies]
+kairos-core = { path = "../core", features = ["client"] }
+anyhow = "=1.0.104"
+chrono = { version = "=0.4.45", default-features = false, features = ["std", "clock"] }
+dirs = "=6.0.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
