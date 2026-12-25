@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use kairos_core::credit::{Credit, Rule, BRIDGE_MAX_SECS, BRIDGE_WAIT_SECS, TRIP_MAX_SECS};
+use kairos_core::credit::{Credit, Rule, BRIDGE_MAX_SECS, BRIDGE_WAIT_SECS, TRIP_CHANGED_SECS, TRIP_MAX_SECS};
 use kairos_core::event::{Event, Kind};
 
 use crate::person::Person;
@@ -122,7 +122,8 @@ pub fn check_windows(kd: &Path, shown: &[Shown], person: &Person) -> Result<(Vec
             owed.push((p, (from + LOOKS, to), format!("{p}'s window in front at +{:.0} s", from - first)));
         }
     }
-    // A trip: the windows between two stretches of a project's, for at most TRIP_MAX in all. Kairos sees each switch
+    // A trip: the windows between two stretches of a project's, for at most TRIP_MAX in all, or
+    // TRIP_CHANGED when its code changed in the minutes before. Kairos sees each switch
     // up to LOOKS late, so a trip near the limit may go either way.
     let projects: Vec<&str> = may.keys().copied().collect();
     for p in projects {
@@ -133,7 +134,12 @@ pub fn check_windows(kd: &Path, shown: &[Shown], person: &Person) -> Result<(Vec
             let Some(j) = (start..n).find(|&k| shown[k].2 != Some(p)) else { break };
             let Some(end) = (j..n).find(|&k| shown[k].2 == Some(p)) else { break };
             let (from, to) = (shown[j].0, shown[end].0);
-            if to - from <= TRIP_MAX_SECS + LOOKS {
+            let changed = events.iter().any(|e| {
+                matches!(e.kind, Kind::AgentEdit { .. } | Kind::AgentCommit { .. } | Kind::Commit { .. } | Kind::FileSave { .. } | Kind::Heartbeat { write: true, .. })
+                    && e.project.as_deref() == Some(p)
+                    && (from - BRIDGE_MAX_SECS..=from + LOOKS).contains(&e.ts)
+            });
+            if to - from <= if changed { TRIP_CHANGED_SECS } else { TRIP_MAX_SECS } + LOOKS {
                 may.entry(p).or_default().push((from, to + LOOKS));
             }
             if to - from <= TRIP_MAX_SECS - LOOKS {

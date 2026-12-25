@@ -117,7 +117,7 @@ fn drive(h: &Harness, term: &mut Term, model: &Model, a: &Scenario, second: Seco
     secs(2);
     person.busy(true);
     desk.switch(false)?;
-    secs(40);
+    secs(55);
     desk.switch(true)?;
     person.busy(false);
     answer(h, term, &mut hands, model, 1)?;
