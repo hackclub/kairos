@@ -194,6 +194,10 @@ pub struct Target {
 }
 
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
+// The file name of the last window `namesake` named, and when it was in front. For the frames page only: a name never
+// goes into an event, the log or an upload.
+static SKIPPED: Mutex<Option<(String, f64)>> = Mutex::new(None);
+const TELL_SKIPPED: f64 = 600.0;
 static INPUT: AtomicU64 = AtomicU64::new(0);
 static APPS_ON: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
@@ -202,14 +206,36 @@ static APPS_ON: Mutex<Option<Vec<String>>> = Mutex::new(None);
 pub fn set_target(t: Option<Target>) {
     let mut held = TARGET.lock().unwrap_or_else(|e| e.into_inner());
     let t = t.map(|mut t| {
-        if let Some(old) = held.as_ref().filter(|o| o.window == t.window && o.pid == t.pid && o.file != Place::Excluded) {
+        if let Some(old) = held.as_ref().filter(|o| o.window == t.window && o.pid == t.pid && !o.file.kept_out()) {
             if old.class == t.class || old.file == Place::Looking || t.file == Place::Looking {
                 t.since = old.since;
             }
         }
         t
     });
+    // The one that was in front until now, then the one in front.
+    let extra = apps_on().unwrap_or_default();
+    for name in [held.as_ref(), t.as_ref()].into_iter().flatten().filter_map(|t| namesake(t, &extra)) {
+        *SKIPPED.lock().unwrap_or_else(|e| e.into_inner()) = Some((name.to_string(), now()));
+    }
     *held = t;
+}
+
+/// The file name of a window that gets no frames only because a folder kept out holds a file of the same name.
+fn namesake<'a>(t: &'a Target, extra: &[String]) -> Option<&'a str> {
+    let Place::Namesake(name) = &t.file else { return None };
+    let else_taken = match t.class {
+        // A making app stays Other while its file is kept out.
+        Class::Other => !t.terminal && listed(&t.name, &t.wclass, extra).is_some(),
+        _ => pick(&Target { file: Place::Unknown, ..t.clone() }, extra).is_some(),
+    };
+    else_taken.then_some(name)
+}
+
+/// The file the frames page says got no frames, if its window was in front in the last ten minutes.
+fn skipped(at: f64) -> Option<String> {
+    let held = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().filter(|(_, seen)| at - seen <= TELL_SKIPPED).map(|(name, _)| name.clone())
 }
 
 fn target() -> Option<Target> {
@@ -245,12 +271,12 @@ pub fn file_of(c: &mut Classified, fg: &Foreground, ex: &Exclusions) -> Place {
         return Place::Unknown;
     }
     let file = match of_title(&fg.title, ex) {
-        Place::Unknown if c.excluded => Place::Excluded,
+        Place::Unknown | Place::Namesake(_) if c.excluded => Place::Excluded,
         file => file,
     };
     if making {
         match &file {
-            Place::Excluded | Place::Looking => {}
+            Place::Excluded | Place::Namesake(_) | Place::Looking => {}
             Place::Project(p) => (c.class, c.project) = (Class::Making, Some(p.clone())),
             Place::Unknown => c.class = Class::Making,
         }
@@ -267,7 +293,7 @@ fn making_app(name: &str, wclass: &str) -> Option<String> {
 /// list entry when it has one, else its program name). Own means its file is in the project or a runtime started there
 /// runs it, so a player or editor merely started from the project's folder gets no frames.
 pub fn pick(t: &Target, extra: &[String]) -> Option<String> {
-    if matches!(t.file, Place::Excluded | Place::Looking) {
+    if t.file.kept_out() || t.file == Place::Looking {
         return None;
     }
     match t.class {
@@ -701,8 +727,49 @@ mod tests {
         assert_eq!(see(Class::Other, false, inside.clone()), (Class::Other, Place::Excluded));
         assert_eq!(see(Class::Other, true, "Krita".into()), (Class::Other, Place::Excluded), "started in an excluded folder, with a title that names no file");
         assert_eq!(see(Class::Testing, false, inside.clone()), (Class::Testing, Place::Excluded), "started from a project");
+        fs::write(private.join("diary.kra"), "x").unwrap();
+        let settle = |excluded| loop {
+            match see(Class::Other, excluded, "diary.kra - Krita".into()) {
+                (_, Place::Looking) => std::thread::sleep(Duration::from_millis(10)),
+                seen => break seen,
+            }
+        };
+        assert_eq!(settle(false), (Class::Other, Place::Namesake("diary.kra".into())));
+        assert_eq!(settle(true), (Class::Other, Place::Excluded), "started there, so it is that file");
         set(&dir, None);
         assert_eq!(see(Class::Testing, false, inside), (Class::Testing, Place::Unknown), "off");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_kept_out_for_its_files_name_is_told_to_the_frames_page_for_ten_minutes() {
+        let _g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("kairos-frames-namesake-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        set(&dir, Some(Settings::default()));
+        set_target(None);
+        *SKIPPED.lock().unwrap() = None;
+        let at = |name: &str, class, file| Target { file, ..t(name, name, class, None) };
+        let namesake = || Place::Namesake("diary.kra".into());
+
+        set_target(Some(at("krita", Class::Other, Place::Excluded)));
+        set_target(Some(at("firefox", Class::Other, namesake())));
+        set_target(Some(at("mygame", Class::Testing, namesake())));
+        assert_eq!(skipped(now()), None, "an excluded file says nothing, nor a window that gets no frames anyway");
+
+        set_target(Some(at("krita", Class::Other, namesake())));
+        assert_eq!(pick(&target().unwrap(), &[]), None, "still no frames");
+        assert_eq!(skipped(now()).as_deref(), Some("diary.kra"));
+        SKIPPED.lock().unwrap().as_mut().unwrap().1 = 0.0;
+        set_target(None);
+        assert_eq!(skipped(now()).as_deref(), Some("diary.kra"), "it was in front until now");
+        assert_eq!(skipped(now() + TELL_SKIPPED + 1.0), None);
+
+        set_target(Some(Target { project: Some("p".into()), testing: Some(Testing::Program), ..at("mygame", Class::Testing, Place::Namesake("level.map".into())) }));
+        assert_eq!(skipped(now()).as_deref(), Some("level.map"), "the person's own program");
+        set_target(None);
+        *SKIPPED.lock().unwrap() = None;
+        set(&dir, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 

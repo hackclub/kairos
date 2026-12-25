@@ -87,6 +87,7 @@ button { cursor: pointer; }
 canvas.drip { display: block; width: 100%; height: 96px; image-rendering: pixelated; margin-top: -1px; }
 
 main { padding-bottom: 40px; }
+.skipped { margin: 0 3px 20px; font-size: 14px; color: var(--soft); overflow-wrap: anywhere; }
 .card { --pxc: var(--edge); background: var(--card); padding: 20px 24px; }
 .run { margin: 0 3px 34px; }
 .runhead { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin-bottom: 16px; }

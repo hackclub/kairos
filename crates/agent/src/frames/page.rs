@@ -165,6 +165,7 @@ pub fn answer(p: &Page, method: &str, path: &str, host: Option<&str>, origin: Op
             None => Answer::error(404, "not found"),
         },
         ("GET", "days") => Answer::json(200, &days(&p.dir)),
+        ("GET", "skipped") => Answer::json(200, &json!({ "file": super::skipped(now()) })),
         ("GET", r) if r.starts_with("day/") => match valid_day(&r[4..]) {
             Some(d) => Answer::json(200, &day(&p.dir, d)),
             None => Answer::error(404, "no such day"),
@@ -178,7 +179,7 @@ pub fn answer(p: &Page, method: &str, path: &str, host: Option<&str>, origin: Op
             Ok(put) => put_in(p, put),
             Err(e) => Answer::error(400, &format!("invalid body: {e}")),
         },
-        (_, "" | "page.js" | "page.css" | "drip.js" | "days" | "delete" | "project") => Answer::error(405, "method not allowed"),
+        (_, "" | "page.js" | "page.css" | "drip.js" | "days" | "skipped" | "delete" | "project") => Answer::error(405, "method not allowed"),
         _ => Answer::error(404, "not found"),
     }
 }
@@ -439,6 +440,17 @@ mod tests {
         assert_eq!(html.kind, "text/html; charset=utf-8");
         let r = html.into_response();
         assert!(r.headers().iter().any(|h| h.field.equiv("Referrer-Policy") && h.value == "no-referrer"));
+    }
+
+    #[test]
+    fn the_page_asks_what_got_no_frames() {
+        let dir = std::env::temp_dir().join(format!("kairos-page-skipped-{}", std::process::id()));
+        let (p, _rx) = page(&dir);
+        let a = get(&p, "skipped");
+        assert_eq!(a.status, 200);
+        assert!(json_of(&a).get("file").is_some());
+        assert_eq!(post(&p, "skipped", "{}").status, 405);
+        assert!(HTML.contains("id=\"skipped\"") && JS.contains("call(\"skipped\")"));
     }
 
     #[test]

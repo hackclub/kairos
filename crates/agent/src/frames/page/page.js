@@ -243,6 +243,17 @@ $("put").addEventListener("click", async () => {
   }
 });
 
+async function loadSkipped() {
+  const { file } = await call("skipped");
+  $("skipped").hidden = !file;
+  if (file) $("skipped").textContent = `No frames of ${file}: a file with the same name is in a folder you excluded.`;
+}
+
+const tellSkipped = () => loadSkipped().catch(() => {});
+tellSkipped();
+setInterval(tellSkipped, 30000);
+document.addEventListener("visibilitychange", tellSkipped);
+
 loadDays().catch((e) => {
   $("empty").hidden = false;
   $("empty-text").textContent = "Couldn't load your frames: " + e.message;

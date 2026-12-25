@@ -26,9 +26,17 @@ pub enum Place {
     Project(Project),
     /// The file is in a folder `kairos exclude` keeps out.
     Excluded,
+    /// Only its name is that of a file in such a folder. No frames either, and the frames page says so.
+    Namesake(String),
     /// Its name is still being looked for.
     Looking,
     Unknown,
+}
+
+impl Place {
+    pub fn kept_out(&self) -> bool {
+        matches!(self, Place::Excluded | Place::Namesake(_))
+    }
 }
 
 #[derive(Default)]
@@ -82,7 +90,12 @@ pub fn of_title(title: &str, ex: &Exclusions) -> Place {
 
 /// `paths` ends a path at a bracket or a dash, which a folder's name can have.
 fn spells_excluded(title: &str, ex: &Exclusions) -> bool {
-    ex.roots.iter().filter_map(|r| r.to_str()).any(|r| title.match_indices(r).any(|(i, _)| title[i + r.len()..].starts_with(['/', '\\'])))
+    let home = dirs::home_dir();
+    ex.roots.iter().any(|root| {
+        let short = home.as_ref().and_then(|h| root.strip_prefix(h).ok()).and_then(Path::to_str).map(|r| format!("~/{r}"));
+        let mut spelled = root.to_str().into_iter().chain(short.as_deref());
+        spelled.any(|r| title.match_indices(r).any(|(i, _)| title[i + r.len()..].starts_with(['/', '\\'])))
+    })
 }
 
 /// Looks through the folders on a thread of its own, since big ones take seconds. An answer older than `CACHE_FOR` still
@@ -113,7 +126,7 @@ fn named(names: Vec<String>, ex: &Exclusions) -> Place {
     known.map_or(Place::Looking, |(_, place)| place)
 }
 
-/// The place of the first name that has one. A name an excluded folder also holds is excluded, and so is one found
+/// The place of the first name that has one. A name an excluded folder also holds is kept out, and so is one found
 /// nowhere when the excluded folders are too big to look all the way through.
 fn search(names: &[String], roots: &[(PathBuf, String)], ex: &Exclusions) -> Place {
     let which = |entry: &DirEntry| names.iter().position(|n| entry.file_type().is_file() && entry.file_name() == n.as_str());
@@ -137,9 +150,9 @@ fn search(names: &[String], roots: &[(PathBuf, String)], ex: &Exclusions) -> Pla
             excluded[n] = true;
         }
     }
-    for (hits, excluded) in hits.iter().zip(excluded) {
+    for (name, (hits, excluded)) in names.iter().zip(hits.iter().zip(excluded)) {
         match hits.as_slice() {
-            _ if excluded => return Place::Excluded,
+            _ if excluded => return Place::Namesake(name.clone()),
             [(root, id)] => return Place::Project(Project { id: id.clone(), root: root.clone() }),
             _ => {}
         }
@@ -258,7 +271,7 @@ mod tests {
         assert_eq!(search("same.kra", &roots, &none), Place::Unknown, "two projects hold it");
         assert_eq!(search("hidden.kra", &roots, &none), Place::Unknown);
         let ex = Exclusions { roots: vec![a.join("ship.kra")] };
-        assert_eq!(search("ship.kra", &roots, &ex), Place::Excluded);
+        assert_eq!(search("ship.kra", &roots, &ex), Place::Namesake("ship.kra".into()));
         fs::remove_dir_all(&home).unwrap();
     }
 
@@ -284,14 +297,18 @@ mod tests {
         let none = Exclusions::default();
         assert_eq!(settled("diary.kra - Krita", &none), Place::Unknown);
         let ex = Exclusions { roots: vec![private.clone()] };
-        assert_eq!(settled("diary.kra - Krita", &ex), Place::Excluded, "an answer from before the folder was excluded doesn't hold");
+        let namesake = |name: &str| Place::Namesake(name.into());
+        assert_eq!(settled("diary.kra - Krita", &ex), namesake("diary.kra"), "an answer from before the folder was excluded doesn't hold");
         let roots = vec![(art.clone(), "ada/art".to_string())];
-        assert_eq!(search(&["both.kra".into()], &roots, &ex), Place::Excluded, "it may be the excluded one");
+        assert_eq!(search(&["both.kra".into()], &roots, &ex), namesake("both.kra"), "it may be the excluded one");
+        assert_eq!(settled(&format!("diary.kra ({}) - Krita", private.join("diary.kra").display()), &ex), Place::Excluded, "its own path says where it is");
         assert_eq!(of_title("nowhere.kra - Krita", &ex), Place::Looking, "the focus thread doesn't wait");
         assert_eq!(settled("nowhere.kra - Krita", &ex), Place::Unknown);
         assert_eq!(settled(&format!("Blender [{}]", private.join("gone.blend").display()), &ex), Place::Excluded, "a bracket in the folder's name");
         let ex = Exclusions { roots: vec![dirs::home_dir().unwrap().join("kairos-private")] };
         assert_eq!(settled("a.kra (~/kairos-private/old (2)/a.kra)", &ex), Place::Excluded, "a path cut short");
+        let ex = Exclusions { roots: vec![dirs::home_dir().unwrap().join("kairos-private (old)")] };
+        assert_eq!(settled("a.kra (~/kairos-private (old)/a.kra)", &ex), Place::Excluded, "a bracket in a folder under home");
         fs::remove_dir_all(&home).unwrap();
     }
 }
