@@ -675,9 +675,11 @@ mod tests {
 
     #[cfg(unix)]
     fn script(cli: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(cli, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(cli, fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by another process: a test thread's fork would inherit this one's write handle, and Linux won't run a
+        // file while anything has it open for writing.
+        let mut sh = Command::new("sh").args(["-c", "cat > \"$0\" && chmod 755 \"$0\""]).arg(cli).stdin(Stdio::piped()).spawn().unwrap();
+        sh.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
     }
 
     #[cfg(unix)]
