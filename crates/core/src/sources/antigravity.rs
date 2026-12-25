@@ -547,8 +547,14 @@ fn created(c: &mut Conv, rest: &str, ts: f64, out: &mut Vec<Found>) {
         let named = rest.split_whitespace().next().and_then(uri_path).map(|p| p.to_string_lossy().into_owned());
         named.and_then(|path| c.writes.iter().position(|w| w.0 == path))
     };
-    if let Some((path, Some(n))) = at.and_then(|i| c.writes.remove(i)) {
-        work::edit(ts, c.cwd.as_deref(), &c.id, &path, (n, 0), out);
+    match at.and_then(|i| c.writes.remove(i)) {
+        Some((path, Some(n))) => work::edit(ts, c.cwd.as_deref(), &c.id, &path, (n, 0), out),
+        // What an overwrite replaced is unknown, so no lines, but the save of this file was still the agent's.
+        Some((path, None)) => {
+            let kind = Kind::AgentEdit { session: c.id.clone(), path, added: 0, removed: 0 };
+            out.push(Found { ts, cwd: c.cwd.clone(), kind });
+        }
+        None => {}
     }
 }
 
@@ -1488,7 +1494,7 @@ mod tests {
             &step(7, "CODE_ACTION", "DONE", &format!("{STAMP}Created file file:///w/p/over.rs\n")),
             DONE,
         ]);
-        assert_eq!(work(&out), ["c1 /w/p/a.rs +2 -1", "c1 /w/p/new.rs +3 -0"]);
+        assert_eq!(work(&out), ["c1 /w/p/a.rs +2 -1", "c1 /w/p/new.rs +3 -0", "c1 /w/p/over.rs +0 -0"], "what a write replaced isn't known");
         assert_eq!(names(&out).iter().filter(|n| !n.starts_with("agent_")).count(), 2);
     }
 
@@ -1519,7 +1525,7 @@ mod tests {
             &generic(10, "Command exited with code 0.\n\nCommand output:\n[main abc1234] add geo\n 1 file changed\n"),
             DONE,
         ]);
-        assert_eq!(work(&out), ["c1 /w/p/geo.py +3 -0", "c1 /w/p/list.txt +1 -0", "c1 /w/p/geo.py +4 -1", "c1 commit abc1234 in /w/p/sub"]);
+        assert_eq!(work(&out), ["c1 /w/p/geo.py +3 -0", "c1 /w/p/list.txt +1 -0", "c1 /w/p/old.txt +0 -0", "c1 /w/p/geo.py +4 -1", "c1 commit abc1234 in /w/p/sub"]);
         let files = out.iter().find_map(|f| match f.kind {
             Kind::ReplyDone { files_changed, .. } => Some(files_changed),
             _ => None,
