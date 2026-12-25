@@ -25,6 +25,7 @@ pub mod upload;
 pub mod wakatime;
 #[cfg(feature = "client")]
 pub mod wakatime_cli;
+pub mod wsl_editor;
 
 use std::collections::{BTreeMap, HashMap};
 

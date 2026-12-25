@@ -15,6 +15,7 @@ use base64::Engine;
 use chrono::Local;
 use kairos_core::project::{note_editor_folder, project_from_files, project_of};
 use kairos_core::wakatime::Upstream;
+use kairos_core::wsl_editor;
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -58,6 +59,8 @@ pub struct Ctx {
     upstream: UpstreamOf,
     today: wakatime::Today,
     extension_seen: Mutex<Option<Instant>>,
+    // A distro's share can hang for good, so its heartbeats take one worker at a time and the rest wait in the distro.
+    reading_share: Mutex<()>,
     frames: Option<crate::frames::page::Page>,
 }
 
@@ -123,6 +126,7 @@ impl Ctx {
             upstream: waka.upstream,
             today: wakatime::Today::default(),
             extension_seen: Mutex::new(None),
+            reading_share: Mutex::new(()),
             frames: None,
         }
     }
@@ -215,6 +219,7 @@ fn handle_request(ctx: &Ctx, mut request: Request) {
     let (client, content_type) = (header(&request, "X-Kairos-Client"), header(&request, "Content-Type"));
     let (authorization, user_agent) = (header(&request, "Authorization"), header(&request, "User-Agent"));
     let (machine_name, timezone) = (header(&request, "X-Machine-Name"), header(&request, "Timezone"));
+    let wsl = header(&request, wsl_editor::HEADER);
     let req = Req {
         method,
         path: &url,
@@ -226,6 +231,7 @@ fn handle_request(ctx: &Ctx, mut request: Request) {
         user_agent: user_agent.as_deref(),
         machine_name: machine_name.as_deref(),
         timezone: timezone.as_deref(),
+        wsl: wsl.as_deref(),
         length: request.body_length(),
     };
     let resp = match check(ctx, &req) {
@@ -267,6 +273,8 @@ struct Req<'a> {
     user_agent: Option<&'a str>,
     machine_name: Option<&'a str>,
     timezone: Option<&'a str>,
+    /// The distro this came from, whose paths it names.
+    wsl: Option<&'a str>,
     length: Option<usize>,
 }
 
@@ -598,6 +606,17 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let started = Instant::now();
+    let share = req.wsl.filter(|_| via == Via::Relay).and_then(wsl_editor::share);
+    let _one = match share.as_ref().map(|_| ctx.reading_share.try_lock()) {
+        Some(Err(std::sync::TryLockError::WouldBlock)) => return Resp::error(503, "still reading this distro's files"),
+        held => held,
+    };
+    // What goes on to Hackatime stays as the distro wrote it.
+    let beats = match share {
+        Some(root) => wsl_editor::local(&beats, &root),
+        None => beats,
+    };
     let excluded = ctx.excluded.current();
     let paused = ctx.status.read().is_ok_and(|s| s.paused_until.is_some());
     if via == Via::Relay && !paused {
@@ -607,6 +626,10 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
     }
     let session = |s: &str| ctx.sessions.cwd(s);
     let (events, responses) = wakatime::heartbeats(&beats, req.user_agent, via, project_of, session, &excluded);
+    // `kairos wsl-relay` stopped waiting, so the distro sends these again.
+    if req.wsl.is_some() && started.elapsed() >= wsl_editor::PATIENCE {
+        return Resp::error(503, "this distro's files took too long");
+    }
     for e in events {
         if ctx.msgs.send(Msg::Event(e)).is_err() {
             return Resp::error(503, "recorder is not running");
@@ -694,6 +717,7 @@ mod tests {
             user_agent: None,
             machine_name: None,
             timezone: None,
+            wsl: None,
             length: Some(0),
         }
     }
@@ -1303,6 +1327,61 @@ mod tests {
         status::set(&ctx.status, |s| s.paused_until = None);
         assert_eq!(send(), 202);
         assert_eq!(project_of(&file).map(|p| p.id).as_deref(), Some("kairos-paused-folder"));
+    }
+
+    #[test]
+    fn a_distros_heartbeats_are_read_from_its_share_and_passed_on_as_they_came() {
+        let (tx, rx) = mpsc::channel();
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let log = queued.clone();
+        let ctx = Ctx::with_lookups(
+            PORT,
+            status::shared(),
+            Arc::new(BrowserState::default()),
+            no_exclusions(),
+            tx,
+            Box::new(|_| None),
+            Box::new(|| Some(KEY.to_string())),
+            Box::new(move |entry| log.lock().unwrap().push(entry)),
+            waka(),
+        );
+        let repo = std::env::temp_dir().join(format!("kairos-api-wsl-{}", std::process::id()));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("a.rs"), "").unwrap();
+        // A folder on a Windows drive as the distro names it, and on Unix one that's only here without the mapping.
+        let linux = if cfg!(windows) {
+            let here = repo.to_string_lossy().replace('\\', "/");
+            let (drive, rest) = here.split_once(':').unwrap();
+            format!("/mnt/{}{rest}", drive.to_ascii_lowercase())
+        } else {
+            repo.to_string_lossy().into_owned()
+        };
+        let beat = serde_json::json!([{ "entity": format!("{linux}/a.rs"), "type": "file", "time": 1_700_000_000.0 }]).to_string();
+        let basic = format!("Basic {}", BASE64.encode(KEY));
+        let plain = plugin("POST", "/wakatime/v1/users/current/heartbeats.bulk", Some(&basic));
+        let filed = |req: &Req| {
+            assert_eq!(handle(&ctx, req, beat.as_bytes()).status, 202);
+            let Ok(Msg::Event(e)) = rx.try_recv() else { panic!("no event") };
+            let Kind::Heartbeat { path, .. } = e.kind else { panic!("not a heartbeat") };
+            (e.project.is_some(), path)
+        };
+        let from_distro = filed(&Req { wsl: Some("Debian"), ..plain });
+        if cfg!(windows) {
+            assert_eq!(from_distro, (true, Some("a.rs".into())));
+        } else {
+            assert_eq!(from_distro, (false, None), "read as the share's path, not this one");
+            assert_eq!(filed(&plain), (true, Some("a.rs".into())));
+        }
+        assert_eq!(queued.lock().unwrap()[0].body, beat.as_bytes());
+
+        let stuck = ctx.reading_share.lock().unwrap();
+        let passed_on = queued.lock().unwrap().len();
+        assert_eq!(handle(&ctx, &Req { wsl: Some("Debian"), ..plain }, beat.as_bytes()).status, 503);
+        assert_eq!(queued.lock().unwrap().len(), passed_on, "the distro sends it again");
+        filed(&plain);
+        drop(stuck);
+        filed(&Req { wsl: Some("Debian"), ..plain });
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

@@ -40,6 +40,7 @@ mod wakatime;
 mod watch;
 mod watchdog;
 mod wsl;
+mod wsl_editor;
 
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -182,6 +183,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     update::add_plugins_later(dir.clone());
     let relay = Arc::new(relay::spawn(dir.clone()));
     wakatime::keep(dir.clone(), bound.clone());
+    wsl_editor::spawn(dir.clone());
     shadow::spawn(shadow.clone(), dir.clone(), bound.clone(), tx.clone());
     let (ftx, frx) = mpsc::channel();
     focus::spawn(frx, tx.clone(), wtx, browser.clone(), excluded.clone(), godot);
