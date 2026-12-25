@@ -194,14 +194,18 @@ pub fn status() -> Result<()> {
         None => println!("Not signed in. Run kairos login to connect your account."),
     }
     println!("pending  {pending} events not uploaded");
-    let upstream = wakatime::upstream(&dir);
-    if let Some(line) = upstream.and_then(|u| waiting_line(wakatime::relay_waiting(&dir), u.host())) {
+    for line in waiting_lines(&dir) {
         println!("pending  {line}");
     }
     if let Some(line) = crate::wakatime::repointed() {
         println!("wakatime {line}");
     }
     Ok(())
+}
+
+fn waiting_lines(dir: &Path) -> Vec<String> {
+    let queues = [(wakatime::upstream(dir), wakatime::relay_waiting(dir)), (wakatime::second_upstream(dir), wakatime::second_waiting(dir))];
+    queues.into_iter().filter_map(|(to, n)| waiting_line(n, to?.host())).collect()
 }
 
 fn waiting_line(n: usize, host: &str) -> Option<String> {
@@ -233,6 +237,25 @@ mod tests {
         assert_eq!(waiting_line(0, "hackatime.hackclub.com"), None);
         assert_eq!(waiting_line(1, "hackatime.hackclub.com").as_deref(), Some("1 editor heartbeat waiting to reach hackatime.hackclub.com"));
         assert_eq!(waiting_line(12, "hackatime.hackclub.com").as_deref(), Some("12 editor heartbeats waiting to reach hackatime.hackclub.com"));
+    }
+
+    #[test]
+    fn heartbeats_waiting_for_each_tracker_are_named() {
+        let data = std::env::temp_dir().join(format!("kairos-waiting-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let cfg = data.join(".wakatime.cfg");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(&cfg, "[settings]\napi_url = https://split.example/v1\napi_key = theirs\n").unwrap();
+        wakatime::take(&data, &cfg).unwrap();
+        wakatime::connect_hackatime(&data, &cfg, "key").unwrap();
+        for (dir, n) in [(wakatime::relay_dir(&data), 1), (wakatime::second_relay_dir(&data), 2)] {
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..n {
+                std::fs::write(dir.join(format!("{i}.req")), "x").unwrap();
+            }
+        }
+        assert_eq!(waiting_lines(&data), ["1 editor heartbeat waiting to reach hackatime.hackclub.com", "2 editor heartbeats waiting to reach split.example"]);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     mod trip {

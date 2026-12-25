@@ -1,9 +1,10 @@
-//! The destination and its key are read from the saved WakaTime settings for every request, and go nowhere else.
+//! Each destination and its key are read from the saved WakaTime settings for every request, and the key goes nowhere else.
+//! A second tracker has its own queue and worker, so neither one waits for the other.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -86,7 +87,6 @@ struct Spool {
 
 impl Spool {
     fn open(dir: PathBuf, max_requests: usize, max_bytes: u64) -> Spool {
-        let _ = fs::create_dir_all(&dir);
         let mut items = Vec::new();
         for file in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = file.path();
@@ -234,6 +234,8 @@ struct Told {
 
 struct Worker {
     data: PathBuf,
+    to: fn(&Path) -> Option<Upstream>,
+    gone: &'static str,
     spool: Arc<Spool>,
     client: Fresh,
     timing: Timing,
@@ -256,16 +258,16 @@ impl Worker {
 
     fn drain(&mut self) -> Next {
         loop {
-            let Some(to) = wakatime::upstream(&self.data) else {
+            let Some(to) = (self.to)(&self.data) else {
                 // Quit and a taken port give the config back for a while, and what waits goes on once it's taken again.
                 if wakatime::parked(&self.data) {
                     return Next::Idle;
                 }
-                if wakatime::upstream(&self.data).is_some() {
+                if (self.to)(&self.data).is_some() {
                     continue;
                 }
                 if self.spool.len() > 0 {
-                    diag!("kairosd: editor heartbeats have nowhere to go on to any more, dropping the ones waiting");
+                    diag!("kairosd: {}", self.gone);
                     self.spool.clear();
                 }
                 return Next::Idle;
@@ -328,45 +330,37 @@ impl Worker {
     }
 }
 
-pub struct Relay {
-    data: PathBuf,
+struct Lane {
     spool: Arc<Spool>,
     wake: SyncSender<()>,
     told_full: AtomicBool,
     told_write: AtomicBool,
 }
 
-pub fn spawn(data: PathBuf) -> Relay {
-    start(data, TIMING, MAX_REQUESTS, MAX_BYTES)
-}
-
-fn start(data: PathBuf, timing: Timing, max_requests: usize, max_bytes: u64) -> Relay {
-    let spool = Arc::new(Spool::open(wakatime::relay_dir(&data), max_requests, max_bytes));
-    let (wake, woken) = mpsc::sync_channel(1);
-    let client = Fresh::new(move || {
-        Client::builder()
-            .timeout(timing.timeout)
-            .connect_timeout(timing.timeout.min(Duration::from_secs(10)))
-            .redirect(Policy::none())
-            .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
-            .build()
-    });
-    match client {
-        Ok(client) => {
-            let worker = Worker { data: data.clone(), spool: spool.clone(), client, timing, failures: 0, told: Told::default() };
-            thread::Builder::new().name("relay".into()).spawn(move || worker.run(woken)).map_or_else(|e| diag!("kairosd: not passing editor heartbeats on: {e}"), drop);
+impl Lane {
+    fn start(data: PathBuf, dir: PathBuf, to: fn(&Path) -> Option<Upstream>, gone: &'static str, timing: Timing, max_requests: usize, max_bytes: u64) -> Lane {
+        let spool = Arc::new(Spool::open(dir, max_requests, max_bytes));
+        let (wake, woken) = mpsc::sync_channel(1);
+        let client = Fresh::new(move || {
+            Client::builder()
+                .timeout(timing.timeout)
+                .connect_timeout(timing.timeout.min(Duration::from_secs(10)))
+                .redirect(Policy::none())
+                .user_agent(concat!("kairosd/", env!("CARGO_PKG_VERSION")))
+                .build()
+        });
+        match client {
+            Ok(client) => {
+                let worker = Worker { data, to, gone, spool: spool.clone(), client, timing, failures: 0, told: Told::default() };
+                thread::Builder::new().name("relay".into()).spawn(move || worker.run(woken)).map_or_else(|e| diag!("kairosd: not passing editor heartbeats on: {e}"), drop);
+            }
+            Err(e) => diag!("kairosd: not passing editor heartbeats on: {e}"),
         }
-        Err(e) => diag!("kairosd: not passing editor heartbeats on: {e}"),
+        Lane { spool, wake, told_full: AtomicBool::new(false), told_write: AtomicBool::new(false) }
     }
-    Relay { data, spool, wake, told_full: AtomicBool::new(false), told_write: AtomicBool::new(false) }
-}
 
-impl Relay {
-    pub fn push(&self, entry: Entry) {
-        if wakatime::upstream(&self.data).is_none() && !wakatime::parked(&self.data) {
-            return;
-        }
-        match self.spool.push(&entry) {
+    fn push(&self, entry: &Entry) {
+        match self.spool.push(entry) {
             Ok(dropped) => {
                 if dropped > 0 && !self.told_full.swap(true, Ordering::Relaxed) {
                     diag!("kairosd: too many editor heartbeats are waiting to be passed on, dropping the oldest");
@@ -378,6 +372,38 @@ impl Relay {
                     diag!("kairosd: could not keep an editor heartbeat request to pass on: {e}");
                 }
             }
+        }
+    }
+}
+
+pub struct Relay {
+    data: PathBuf,
+    first: Lane,
+    second: Lane,
+}
+
+pub fn spawn(data: PathBuf) -> Relay {
+    start(data, TIMING, MAX_REQUESTS, MAX_BYTES)
+}
+
+fn start(data: PathBuf, timing: Timing, max_requests: usize, max_bytes: u64) -> Relay {
+    let lane = |dir, to, gone| Lane::start(data.clone(), dir, to, gone, timing, max_requests, max_bytes);
+    let first = lane(wakatime::relay_dir(&data), wakatime::upstream, "editor heartbeats have nowhere to go on to any more, dropping the ones waiting");
+    let second = lane(
+        wakatime::second_relay_dir(&data),
+        wakatime::second_upstream,
+        "dropping editor heartbeats that waited for a tracker Kairos no longer passes them on to",
+    );
+    Relay { data, first, second }
+}
+
+impl Relay {
+    pub fn push(&self, entry: Entry) {
+        if wakatime::upstream(&self.data).is_some() || wakatime::parked(&self.data) {
+            self.first.push(&entry);
+        }
+        if wakatime::second_upstream(&self.data).is_some() || (wakatime::parked(&self.data) && wakatime::has_second(&self.data)) {
+            self.second.push(&entry);
         }
     }
 }
@@ -638,6 +664,145 @@ mod tests {
         relay.push(beat(2));
         assert_eq!(within(&seen).body, beat(1).body);
         assert_eq!(within(&seen).body, beat(2).body);
+    }
+
+    const SECOND_KEY: &str = "99999999-8888-4777-8666-555555555555";
+
+    /// Passes on to `first`, as Hackatime, and to `second`, as the tracker the person had.
+    fn two(tag: &str, first: &str, second: &str) -> Dir {
+        let dir = Dir::new(tag);
+        dir.upstream(Some(first), Some(KEY));
+        set_second(&dir, Some(second));
+        dir
+    }
+
+    fn set_second(dir: &Dir, url: Option<&str>) {
+        let mut state = wakatime::state(&dir.0).unwrap();
+        state.also = url.map(|u| wakatime::Tracker { url: Some(u.into()), key: SECOND_KEY.into() });
+        fs::write(dir.0.join("wakatime.json"), serde_json::to_string(&state).unwrap()).unwrap();
+    }
+
+    /// Takes connections and never answers.
+    fn hanging() -> (Server, String) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/api/v1", server.server_addr().to_ip().unwrap().port());
+        (server, url)
+    }
+
+    fn second_waiting(dir: &Dir) -> usize {
+        wakatime::second_waiting(&dir.0)
+    }
+
+    fn auth(key: &str) -> Option<String> {
+        Some(format!("Basic {}", BASE64.encode(key)))
+    }
+
+    #[test]
+    fn both_trackers_get_each_request_with_their_own_key() {
+        let (first, at_first) = fake(vec![]);
+        let (second, at_second) = fake(vec![]);
+        let dir = two("both", &first, &second);
+        let relay = start(dir.0.clone(), quick(), 100, 1 << 20);
+        relay.push(beat(1));
+        let (a, b) = (within(&at_first), within(&at_second));
+        assert_eq!((a.authorization, b.authorization), (auth(KEY), auth(SECOND_KEY)));
+        assert_eq!((a.body, &b.body), (beat(1).body, &beat(1).body));
+        assert_eq!((b.url.as_str(), b.user_agent, b.machine_name.as_deref(), b.timezone.as_deref()), ("/api/v1/users/current/heartbeats.bulk", beat(1).user_agent, Some("laptop"), Some("Europe/Berlin")));
+        until("both queues empty", || waiting(&dir) == 0 && second_waiting(&dir) == 0);
+    }
+
+    #[test]
+    fn a_tracker_that_is_down_holds_nothing_back_from_the_other() {
+        for second_down in [true, false] {
+            let (_held, down) = hanging();
+            let (up, seen) = fake(vec![]);
+            let (first, second) = if second_down { (&up, &down) } else { (&down, &up) };
+            let dir = two(&format!("down-{second_down}"), first, second);
+            let relay = start(dir.0.clone(), Timing { timeout: Duration::from_secs(60), ..quick() }, 100, 1 << 20);
+            for n in 1..=3 {
+                relay.push(beat(n));
+            }
+            for n in 1..=3 {
+                assert_eq!(within(&seen).body, beat(n).body);
+            }
+            let mut queues: [fn(&Dir) -> usize; 2] = [waiting, second_waiting];
+            if !second_down {
+                queues.reverse();
+            }
+            let [live, stuck] = queues;
+            until("the one that answers is done", || live(&dir) == 0);
+            assert_eq!(stuck(&dir), 3);
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err(), "nothing is sent twice");
+        }
+    }
+
+    #[test]
+    fn each_tracker_has_its_own_refusals_retries_and_limit() {
+        let (first, at_first) = fake(vec![]);
+        let (second, at_second) = fake(vec![(503, None), (401, None)]);
+        let dir = two("apart", &first, &second);
+        let relay = start(dir.0.clone(), quick(), 100, 1 << 20);
+        relay.push(beat(1));
+        relay.push(beat(2));
+        assert_eq!([within(&at_first).body, within(&at_first).body], [beat(1).body, beat(2).body]);
+        assert_eq!([within(&at_second).body, within(&at_second).body, within(&at_second).body], [beat(1).body, beat(1).body, beat(2).body]);
+        until("both queues empty", || waiting(&dir) == 0 && second_waiting(&dir) == 0);
+        assert!(at_first.recv_timeout(Duration::from_millis(200)).is_err());
+
+        let (_held, down) = hanging();
+        set_second(&dir, Some(&down));
+        let small = start(dir.0.clone(), quick(), 2, 1 << 20);
+        for n in 1..=5 {
+            small.push(beat(n));
+        }
+        assert_eq!(second_waiting(&dir), 2);
+    }
+
+    #[test]
+    fn nothing_extra_is_written_without_a_second_tracker() {
+        let (url, seen) = fake(vec![]);
+        let dir = Dir::new("one");
+        dir.upstream(Some(&url), Some(KEY));
+        let relay = start(dir.0.clone(), quick(), 100, 1 << 20);
+        relay.push(beat(1));
+        within(&seen);
+        drop(wakatime::park_to_quit(&dir.0).unwrap());
+        relay.push(beat(2));
+        assert!(!wakatime::second_relay_dir(&dir.0).exists());
+    }
+
+    #[test]
+    fn waiting_for_the_second_tracker_outlasts_a_quit_and_ends_when_given_back() {
+        let (first, at_first) = fake(vec![]);
+        let (busy, at_busy) = fake(vec![(503, None)]);
+        let dir = two("second-quit", &first, &busy);
+        let slow = Timing { first_backoff: Duration::from_secs(60), max_backoff: Duration::from_secs(60), ..quick() };
+        let relay = start(dir.0.clone(), slow, 100, 1 << 20);
+        relay.push(beat(1));
+        within(&at_first);
+        within(&at_busy);
+        let held = fs::read(dir.0.join("wakatime.json")).unwrap();
+        drop(wakatime::park_to_quit(&dir.0).unwrap());
+        drop(relay);
+
+        let relay = start(dir.0.clone(), quick(), 100, 1 << 20);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(second_waiting(&dir), 1, "kept until the config is taken again");
+        // Taking it again only brings a second tracker back over Hackatime, which a test can't send to.
+        fs::write(dir.0.join("wakatime.json"), held).unwrap();
+        fs::remove_file(dir.0.join("wakatime-parked.json")).unwrap();
+        relay.push(beat(2));
+        assert_eq!(within(&at_busy).body, beat(1).body);
+        assert_eq!(within(&at_busy).body, beat(2).body);
+        until("the queue empties", || second_waiting(&dir) == 0);
+
+        let (_held, down) = hanging();
+        set_second(&dir, Some(&down));
+        relay.push(beat(3));
+        assert_eq!(second_waiting(&dir), 1);
+        wakatime::release(&dir.0).unwrap();
+        relay.push(beat(4));
+        until("the queue is cleared", || second_waiting(&dir) == 0);
     }
 
     #[test]

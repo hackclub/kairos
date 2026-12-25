@@ -68,7 +68,8 @@ pub fn keep(data: PathBuf, bound: Arc<AtomicBool>) {
             }
             match wakatime::repoint(&data, now()) {
                 Ok(Some(s)) => {
-                    let on = wakatime::upstream(&data).map(|u| format!(", passing heartbeats on to {}", u.host())).unwrap_or_default();
+                    let hosts = wakatime::hosts(&data).join(" and ");
+                    let on = if hosts.is_empty() { hosts } else { format!(", passing heartbeats on to {hosts}") };
                     diag!("kairosd: {} was changed to send editor heartbeats elsewhere, pointed it back at Kairos{on}", s.config.display());
                     failed = None;
                 }
