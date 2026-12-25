@@ -1,0 +1,33 @@
+# For a lab branch cut from wsl-editor: this as .github/workflows/lab.yml and wsleditor.ps1 and flashes.ps1 at the root.
+name: lab
+on:
+  push:
+    branches: [lab-wsl-editor]
+permissions:
+  contents: read
+jobs:
+  wsl-editor:
+    strategy:
+      fail-fast: false
+      matrix:
+        network: [nat, mirrored]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked -p kairos-cli -p kairos-agent
+      - if: matrix.network == 'mirrored'
+        shell: pwsh
+        run: Set-Content "$env:USERPROFILE\.wslconfig" "[wsl2]`nnetworkingMode=mirrored"
+      - uses: Vampire/setup-wsl@v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          additional-packages: git wget ca-certificates curl
+      - shell: pwsh
+        run: ./wsleditor.ps1 -Network ${{ matrix.network }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsl-editor-${{ matrix.network }}
+          path: ${{ runner.temp }}/out
