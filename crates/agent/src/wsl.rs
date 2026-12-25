@@ -532,15 +532,25 @@ fn running(d: &Distros) -> Vec<String> {
     if let Some((_, names)) = last.as_ref().filter(|(at, _)| at.elapsed() < LIST_EVERY) {
         return names.clone();
     }
-    let out = run_wsl(&["--list", "--running", "--quiet"], LIST_TIMEOUT).unwrap_or_default();
-    let names: Vec<String> = parse_list(&out).iter().filter_map(|n| d.by_name(n).map(String::from)).collect();
+    let names = list_running(d);
     *last = Some((Instant::now(), names.clone()));
     names
+}
+
+#[cfg(windows)]
+fn list_running(d: &Distros) -> Vec<String> {
+    let out = run_wsl(&["--list", "--running", "--quiet"], LIST_TIMEOUT).unwrap_or_default();
+    parse_list(&out).iter().filter_map(|n| d.by_name(n).map(String::from)).collect()
 }
 
 #[cfg(not(windows))]
 fn running(_: &Distros) -> Vec<String> {
     let _ = (LIST_TIMEOUT, LIST_EVERY);
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+fn list_running(_: &Distros) -> Vec<String> {
     Vec::new()
 }
 
@@ -649,6 +659,7 @@ pub struct Readers {
     homes_at: HashMap<String, Instant>,
     since: HashMap<String, f64>,
     checked: Option<Instant>,
+    up: fn() -> Vec<String>,
 }
 
 impl Readers {
@@ -662,10 +673,11 @@ impl Readers {
             homes_at: HashMap::new(),
             since: HashMap::new(),
             checked: None,
+            up: || list_running(&installed()),
         }
     }
 
-    /// Which distros are held open (plus two draining passes after they aren't), and readers for homes not seen before, picking up from `saved`.
+    /// Which distros are held open (plus two draining passes after they aren't, if they still run), and readers for homes not seen before, picking up from `saved`.
     pub fn refresh(&mut self, saved: &Value) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let held = held_distros();
@@ -691,6 +703,11 @@ impl Readers {
                 polling.push(distro.clone());
             }
             self.tail.insert(distro.clone(), TAIL_PASSES);
+        }
+        // Reading the share would start one that was shut down.
+        if self.tail.keys().any(|d| !held.contains(d)) {
+            let up = (self.up)();
+            self.tail.retain(|d, _| held.contains(d) || up.contains(d));
         }
         self.tail.retain(|distro, left| {
             if polling.contains(distro) {
@@ -952,6 +969,7 @@ mod tests {
         let polls = Arc::new(AtomicU32::new(0));
         let mut homes_calls = 0u32;
         let mut readers = Readers::new(PathBuf::from("/k/wsl"));
+        readers.up = || vec!["Ubuntu".into()];
         let t0 = Instant::now();
         let make = |p: &Arc<AtomicU32>| {
             let p = p.clone();
@@ -1006,6 +1024,11 @@ mod tests {
         }
         assert_eq!(polls.load(Ordering::Relaxed), 5);
         assert_eq!(readers.all().next().unwrap().state()["offset"], 90);
+
+        // `wsl --terminate` with a terminal open: a last look would start it again.
+        readers.up = Vec::new;
+        readers.refresh_with(&saved, t0 + Duration::from_secs(43), 143.0, &[], |_| { homes_calls += 1; vec!["/home/ada".into()] }, make(&polls));
+        assert_eq!(readers.running().count(), 0, "shut down, not just let go");
     }
 
     #[test]
