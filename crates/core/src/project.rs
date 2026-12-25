@@ -249,7 +249,8 @@ pub const EDITOR_FOLDERS_FILE: &str = "editor-folders.json";
 pub fn load_editor_folders(path: PathBuf) {
     let mut seen: Vec<(PathBuf, f64)> = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let now = unix_now();
-    seen.retain(|(_, at)| now - at < FORGET_EDITOR_FOLDER_SECS);
+    // One noted before it counted as holding many projects is dropped here.
+    seen.retain(|(f, at)| now - at < FORGET_EDITOR_FOLDER_SECS && one_project(f, &holders(f)));
     if let Ok(mut e) = EDITOR.lock() {
         *e = EditorFolders { path: Some(path), seen, changed: false };
         EDITOR_VERSION.fetch_add(1, Ordering::Relaxed);
@@ -289,7 +290,7 @@ pub fn note_editor_folder(folder: &Path) {
             return;
         }
     }
-    if !folder.join(".git").exists() && one_project(folder, &holders()) && !tool_folder(folder) {
+    if !folder.join(".git").exists() && one_project(folder, &holders(folder)) && !tool_folder(folder) {
         remember(folder, now);
     }
 }
@@ -311,19 +312,41 @@ fn remember(folder: &Path, now: f64) {
 
 // Linux knows Documents and the rest only when its user-dirs file names them, and Windows may move them to OneDrive. Synced
 // folders hold many projects too; Windows names the OneDrive ones in its environment.
-fn holders() -> Vec<PathBuf> {
+fn holders(path: &Path) -> Vec<PathBuf> {
     let home = dirs::home_dir();
     let named = HOLDER_NAMES.iter().filter_map(|d| Some(home.as_ref()?.join(d)));
     let onedrive = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].into_iter().filter(|_| cfg!(windows)).filter_map(std::env::var_os);
+    let synced = home.as_ref().map(|h| synced_holders(h, path)).unwrap_or_default();
     [home.clone(), dirs::document_dir(), dirs::desktop_dir(), dirs::download_dir()]
         .into_iter()
         .flatten()
         .chain(named)
         .chain(onedrive.map(PathBuf::from).filter(|p| p.is_absolute()))
+        .chain(synced)
         .collect()
 }
 
+// macOS keeps iCloud Drive in Mobile Documents and each other sync account in a folder of CloudStorage (Dropbox,
+// OneDrive-Personal, GoogleDrive-<email>). Google Drive has My Drive and Shared drives inside its own, or on its own drive
+// letter on Windows. The account and the letter vary, so those are read off `path`.
+fn synced_holders(home: &Path, path: &Path) -> Vec<PathBuf> {
+    let cloud = home.join("Library/CloudStorage");
+    let account = rest_under(path, &cloud).and_then(|rest| Some(cloud.join(rest.components().next()?)));
+    let mut found = Vec::new();
+    for root in [Some(home.join("Library/Mobile Documents/com~apple~CloudDocs")), account].into_iter().flatten() {
+        found.extend(HOLDER_NAMES.iter().chain(GOOGLE_DRIVE_FOLDERS).map(|d| root.join(d)));
+        found.push(root);
+    }
+    found.push(cloud);
+    let on_drive = |a: &&Path| {
+        matches!(windows_parts(a).as_slice(), [drive, name] if drive.ends_with(':') && GOOGLE_DRIVE_FOLDERS.iter().any(|d| d.eq_ignore_ascii_case(name)))
+    };
+    found.extend(path.ancestors().find(on_drive).map(Path::to_path_buf));
+    found
+}
+
 const HOLDER_NAMES: &[&str] = &["Documents", "Desktop", "Downloads", "OneDrive", "Dropbox", "Google Drive"];
+const GOOGLE_DRIVE_FOLDERS: &[&str] = &["My Drive", "Shared drives"];
 
 fn one_project(folder: &Path, holders: &[PathBuf]) -> bool {
     folder.file_name().is_some() && !holders.iter().any(|h| under(h, folder))
@@ -333,7 +356,10 @@ fn one_project(folder: &Path, holders: &[PathBuf]) -> bool {
 /// a synced folder that holds it, the way a folder right inside ~/Projects is one. None for a file directly in one of them or in a hidden
 /// or tool folder.
 pub fn loose_project(dir: &Path) -> Option<Project> {
-    let holders = home_of(dir).map_or_else(holders, |home| HOLDER_NAMES.iter().map(|d| home.join(d)).chain([home.clone()]).collect());
+    let holders = home_of(dir).map_or_else(
+        || holders(dir),
+        |home| HOLDER_NAMES.iter().map(|d| home.join(d)).chain(synced_holders(&home, dir)).chain([home.clone()]).collect(),
+    );
     let root = loose_root(dir, &holders)?;
     if tool_folder(&root) || (cfg!(target_os = "macos") && root.file_name()? == "Library") {
         return None;
@@ -500,10 +526,14 @@ mod tests {
         remember(&dir.join("mygame"), now + 5.0);
         save_editor_folders();
         assert_eq!(fs::read_to_string(&path).unwrap(), serde_json::to_string(&[(dir.join("mygame"), now)]).unwrap());
-        let saved = [(dir.join("mygame"), now - 29.0 * DAY), (dir.join("old"), now - 31.0 * DAY)];
+        let account = dirs::home_dir().unwrap().join("Library/CloudStorage/GoogleDrive-ada@example.com");
+        let saved = [(dir.join("mygame"), now - 29.0 * DAY), (dir.join("old"), now - 31.0 * DAY), (account.clone(), now - 29.0 * DAY)];
         fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
         fs::create_dir_all(dir.join("old")).unwrap();
         load_editor_folders(path.clone());
+        assert_eq!(project_of(&account), None, "noted before it counted as holding many projects");
+        note_editor_folder(&account);
+        assert_eq!(project_of(&account), None);
         assert_eq!(project_of(&dir.join("mygame")).map(|p| p.id), Some("mygame".into()));
         assert_eq!(project_from_files(&dir.join("mygame")), None, "programs only go by git and project files");
         assert_eq!(project_of(&dir.join("old")), None, "not seen for a month");
@@ -552,12 +582,34 @@ mod tests {
         assert_eq!(root("/home/ada/.config/tool"), None);
         assert_eq!(root("/srv/app"), None, "outside home");
         if let Some(home) = dirs::home_dir() {
-            assert!(super::holders().contains(&home.join("Documents")), "even when the system names no Documents folder");
-            assert!(super::holders().contains(&home.join("Dropbox")), "synced folders hold projects too");
+            assert!(super::holders(&home).contains(&home.join("Documents")), "even when the system names no Documents folder");
+            assert!(super::holders(&home).contains(&home.join("Dropbox")), "synced folders hold projects too");
         }
         let synced = [home.clone(), home.join("OneDrive"), home.join("OneDrive/Documents")];
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/game/src"), &synced), Some(home.join("OneDrive/game")));
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/Documents/game"), &synced), Some(home.join("OneDrive/Documents/game")));
+    }
+
+    #[test]
+    fn a_folder_right_inside_a_synced_one_is_its_own_project() {
+        let home = dirs::home_dir().unwrap();
+        let cloud = home.join("Library/CloudStorage");
+        for synced in [
+            home.join("Library/Mobile Documents/com~apple~CloudDocs"),
+            home.join("Library/Mobile Documents/com~apple~CloudDocs/Documents"),
+            cloud.join("Dropbox"),
+            cloud.join("OneDrive-Personal"),
+            cloud.join("GoogleDrive-ada@example.com/My Drive"),
+            cloud.join("GoogleDrive-ada@example.com/Shared drives"),
+            PathBuf::from("G:/My Drive"),
+            PathBuf::from("H:/Shared drives"),
+        ] {
+            let got = loose_project(&synced.join("mygame/src")).map(|p| (p.id, p.root));
+            assert_eq!(got, Some(("mygame".into(), synced.join("mygame"))), "{}", synced.display());
+            assert_eq!(loose_project(&synced), None, "{}", synced.display());
+        }
+        assert_eq!(loose_project(&cloud.join("GoogleDrive-ada@example.com")), None, "the account's folder carries the email");
+        assert_eq!(loose_project(Path::new("G:/Other/mygame")), None);
     }
 
     #[cfg(unix)]
