@@ -425,7 +425,8 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
     } else {
         None
     };
-    let label_view = if labels::on(&c, u.id).await? || labels::any(&c, u.id).await? { Some(labels::view(&c, u.id).await?) } else { None };
+    let labels_on = labels::on(&c, u.id).await?;
+    let label_view = if labels_on || labels::any(&c, u.id).await? { Some(labels::view(&c, u.id, labels_on).await?) } else { None };
     let devices = c
         .query(
             "SELECT id, name, os, client_version, event_count, backends->>'focus', backends->>'idle',

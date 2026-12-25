@@ -45,9 +45,13 @@ pub struct Row {
 }
 
 pub fn read_rows(dir: &Path) -> Vec<Row> {
+    try_read_rows(dir).unwrap_or_default()
+}
+
+pub fn try_read_rows(dir: &Path) -> std::io::Result<Vec<Row>> {
     // Lossy: a row torn mid-character by a crash costs that row, not the whole file.
-    let bytes = std::fs::read(dir.join(ROWS_FILE)).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    let bytes = std::fs::read(dir.join(ROWS_FILE))?;
+    Ok(String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
 }
 
 /// Whether prompts get labels in this process. kairosd sets it from what the server says; short-lived commands that
@@ -73,7 +77,9 @@ pub fn label(text: &str) -> Option<Labels> {
         return None;
     }
     let t = clean(text);
-    let go = is_go(&t);
+    let lower = text.to_lowercase();
+    let attached = ["[image #", "[pasted text #", "<pasted_content"].iter().any(|a| lower.contains(a));
+    let go = is_go(&t, attached);
     Some(Labels { v: VERSION, go, question: !go && is_question(&t), preview: preview(text) })
 }
 
@@ -316,13 +322,21 @@ fn status(ws: &[&str]) -> bool {
     STATUS_CORES.iter().any(|c| full(&ws, &format!("*is_it|are_you|r_u|u|so|oki|ok|hey|hi|and {c} ?yet|now|then")))
 }
 
-fn is_go(t: &str) -> bool {
+fn is_go(t: &str, attached: bool) -> bool {
     let mut ws: Vec<&str> = words(t, true).into_iter().filter(|w| *w != "?").collect();
     if ws.is_empty() {
         return false;
     }
+    // "can i do it", "i can do it": the person means to. "do this" next to an attachment is about the attachment.
+    if ws.windows(2).any(|w| matches!(w, ["can", "i"] | ["i", "can"]) || (attached && w == ["do", "this"])) {
+        return false;
+    }
     if status(&ws) || full(&ws, &format!("?option|opt|choice|number {ITEM}|one|two|three *{ITEM}|and")) {
         return true;
+    }
+    // "are you ok" asks after the agent. The checks that count, like "are you done", matched above.
+    if ws.starts_with(&["are", "you"]) || ws.starts_with(&["r", "u"]) {
+        return false;
     }
     if ws.len() > 8 {
         return false;
@@ -455,6 +469,10 @@ fn is_question(t: &str) -> bool {
         {
             continue;
         }
+        // "how about we add a login page" proposes it.
+        if prefix(&ws, "how about we|you|u|adding|making|using") {
+            continue;
+        }
         let n = ws.len();
         if QFORM.iter().any(|p| prefix(&ws, p)) && (asked || n >= 3) {
             return true;
@@ -548,6 +566,25 @@ mod tests {
         ] {
             assert_eq!(flags(t), (false, true), "{t}");
         }
+    }
+
+    #[test]
+    fn offers_proposals_and_attachments_are_neither() {
+        for t in [
+            "can i do it?",
+            "i can do it",
+            "are you ok",
+            "are you sure",
+            "r u ok",
+            "do this [Image #1]",
+            "how about we add a login page",
+        ] {
+            assert_eq!(flags(t), (false, false), "{t}");
+        }
+        for t in ["do this", "are you done?", "are you ready?", "[Image #2] do it"] {
+            assert_eq!(flags(t), (true, false), "{t}");
+        }
+        assert_eq!(flags("how about windows?"), (false, true));
     }
 
     #[test]

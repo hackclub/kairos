@@ -20,7 +20,7 @@ async fn send(app: &TestApp, token: &str, labels: Vec<Value>) -> Value {
 
 async fn shown(app: &TestApp, uid: i64) -> Vec<String> {
     let c = app.st.pool.get().await.unwrap();
-    kairos_server::labels::view(&c, uid).await.unwrap().stats.into_iter().map(|s| s.value).collect()
+    kairos_server::labels::view(&c, uid, true).await.unwrap().stats.into_iter().map(|s| s.value).collect()
 }
 
 #[tokio::test]
@@ -116,4 +116,27 @@ async fn servers_are_off_until_turned_on_and_devices_follow() {
         assert_eq!(export["profile"]["remote_on"], now);
     }
     app.finish().await;
+}
+
+#[tokio::test]
+async fn labels_inside_an_uploaded_event_are_not_stored() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let laptop = b.pair("laptop").await;
+
+    let mut chain = Chain::default();
+    chain.prompt(now() - 3600.0, Some("ada/site"), "claude-code");
+    let mut event = chain.take().remove(0);
+    event.as_object_mut().unwrap().remove("hash");
+    event["shape"] = json!({ "lines": 1, "labels": { "v": 1, "go": false, "question": true, "preview": "why is my secret plan failing?" } });
+    let hash = blake3::hash(format!("{}{event}", event["prev"].as_str().unwrap()).as_bytes()).to_hex().to_string();
+    event["hash"] = json!(hash);
+
+    let r = upload(&app, &laptop, vec![event]).await;
+    assert_eq!((r.status, r.json()["accepted"].as_i64(), r.json()["last_hash"].as_str()), (StatusCode::OK, Some(1), Some(hash.as_str())), "{}", r.body);
+    let c = app.st.pool.get().await.unwrap();
+    let body: String = c.query_one("SELECT body::text FROM events", &[]).await.unwrap().get(0);
+    assert!(!body.contains("labels") && !body.contains("secret plan"), "{body}");
+    assert!(body.contains("lines"), "the rest of the shape stays: {body}");
 }

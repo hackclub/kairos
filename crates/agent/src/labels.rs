@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use kairos_core::account::{self, Account};
 use kairos_core::event::{Event, Kind};
-use kairos_core::labels::{self, read_rows, Labels, Row, ROWS_FILE};
+use kairos_core::labels::{self, read_rows, try_read_rows, Labels, Row, ROWS_FILE};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -38,7 +38,11 @@ enum Fail {
 /// Takes the labels off a prompt, so they are never part of what is written to the log and uploaded.
 pub fn take(e: &mut Event) -> Option<Labels> {
     match &mut e.kind {
-        Kind::Prompt { shape: Some(s), .. } => s.labels.take(),
+        Kind::Prompt { shape: Some(s), .. } => {
+            // Labels from Claude Code's prompt history saw only the typed line, so "ok" + a paste looked like a go-ahead.
+            let pasted = s.marked.as_ref().is_some_and(|m| m.pastes > 0);
+            s.labels.take().map(|l| Labels { go: l.go && !pasted, ..l })
+        }
         _ => None,
     }
 }
@@ -58,8 +62,13 @@ pub fn keep(dir: &Path, written: &Event, l: Labels) {
 
 fn rewrite(dir: &Path, sent: &HashSet<String>, now: f64) {
     let _g = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Rewriting after a failed read would empty the file.
+    let rows = match try_read_rows(dir) {
+        Ok(rows) => rows,
+        Err(e) => return diag!("kairosd: could not read {ROWS_FILE}: {e}"),
+    };
     let mut text = String::new();
-    for mut r in read_rows(dir) {
+    for mut r in rows {
         r.sent |= sent.contains(&r.hash);
         if r.ts < now - KEEP {
             continue;
@@ -210,7 +219,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
 
-    use kairos_core::shape::Shape;
+    use kairos_core::shape::{Marked, Shape};
 
     use super::*;
     use crate::log::Log;
@@ -244,6 +253,16 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].hash.as_str(), rows[0].labels.question, rows[0].labels.preview.as_str()), (written.hash.as_str(), true, "why does the build fail?"));
         assert_eq!((rows[0].project.as_deref(), rows[0].harness.as_deref(), rows[0].sent), (Some("p1"), Some("claude"), false));
+    }
+
+    #[test]
+    fn a_go_ahead_with_a_paste_is_not_one() {
+        for (pastes, go) in [(0, true), (1, false)] {
+            let mut e = prompt(1.0, "ok");
+            let Kind::Prompt { shape: Some(s), .. } = &mut e.kind else { unreachable!() };
+            s.marked = Some(Marked { pastes, words: pastes * 300 });
+            assert_eq!(take(&mut e).map(|l| l.go), Some(go), "{pastes} pastes");
+        }
     }
 
     fn stub(on: bool, bodies: Arc<Mutex<Vec<String>>>) -> String {
@@ -355,6 +374,21 @@ mod tests {
         assert!(round(&dir, &on, &mut client, &mut None, &godot));
         godot.flush();
         assert!(kairos_core::godot::enabled(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_read_leaves_the_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("unreadable");
+        let mut log = Log::open(&dir).unwrap();
+        store(&dir, true);
+        log.append(prompt(10.0, "ok")).unwrap();
+        let path = dir.join(ROWS_FILE);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        rewrite(&dir, &HashSet::new(), 20.0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_rows(&dir).len(), 1);
     }
 
     #[test]

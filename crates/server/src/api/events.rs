@@ -111,7 +111,7 @@ impl FromRequestParts<St> for Uploader {
     }
 }
 
-pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploader(dev): Uploader, Json(up): Json<Upload>) -> Res<Response> {
+pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploader(dev): Uploader, Json(mut up): Json<Upload>) -> Res<Response> {
     if up.events.len() > MAX_BATCH {
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "at most 5000 events per request"));
     }
@@ -128,6 +128,12 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
             .into_response());
     }
     phases.mark("verify");
+    // Labels only come in through /api/v1/labels, and a prompt's carry some of its words: none are stored with an event.
+    for e in &mut up.events {
+        if let Some(shape) = e.get_mut("shape").and_then(Value::as_object_mut) {
+            shape.remove("labels");
+        }
+    }
     let limit = now() + FUTURE_SECS;
     let mut rows = Vec::with_capacity(up.events.len());
     for (i, v) in up.events.iter().enumerate() {
