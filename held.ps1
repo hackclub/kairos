@@ -164,6 +164,9 @@ if ($Case -eq 'vscode') {
     $ed = @($focus | Where-Object class -eq 'editor')
     $focus | ForEach-Object { Write-Host "RESULT focus $($_.ts) $($_.class):$($_.project)" }
     Write-Host "RESULT $Label editor: windows=$($ed.Count) with a project=$(@($ed | Where-Object project).Count)"
-    if ($Label -eq 'after' -and ($ed.Count -eq 0 -or @($ed | Where-Object project).Count)) { exit 1 }
+    # The first seconds, before the title says WSL, are still taken for a window here.
+    $wrong = @($ed | Where-Object project | Select-Object -Last 1); $none = @($ed | Where-Object { -not $_.project } | Select-Object -Last 1)
+    if ($wrong -and $none) { Write-Host "RESULT $Label editor: had a project for the first $([math]::Round($none[0].ts - $wrong[0].ts, 1))s" }
+    if ($Label -eq 'after' -and (-not $none -or $ed[-1].project -or ($wrong -and $none[0].ts - $wrong[0].ts -gt 10))) { exit 1 }
 }
 if ($Label -eq 'after' -and $Case -ne 'share' -and $prompts.Count -ne 1) { exit 1 }

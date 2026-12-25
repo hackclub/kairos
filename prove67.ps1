@@ -55,16 +55,16 @@ if ($Case -eq 'commit') {
     if (Select-String -Path "$env:KAIROS_DIR\*" -Pattern 'must not leave' -Quiet -ErrorAction SilentlyContinue) { $bad += 'commit message written' }
 }
 if ($Case -eq 'flags') {
-    # Which of these start or hold the default distro.
-    foreach ($a in @('--system'), @('--system', '-d', $D), @('--debug-shell')) {
-        & wsl.exe --terminate $D; Start-Sleep 3
-        if ($a[0] -eq '--debug-shell') { Bash 'tester' 'true'; & wsl.exe --terminate $D; Start-Sleep 2 }
-        $i = [System.Diagnostics.ProcessStartInfo]::new('wsl.exe', ($a -join ' ')); $i.UseShellExecute = $false; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
-        $before = Running
-        $p = [System.Diagnostics.Process]::Start($i); $p.StandardInput.WriteLine('sleep 40')
-        foreach ($t in 5, 30) { Start-Sleep $t; Write-Host "RESULT wsl $($a -join ' '): before=[$before] after ${t}s more: exited=$($p.HasExited) running=[$(Running)]" }
-        if (-not $p.HasExited) { $p.Kill($true) }
-    }
+    # Kairos knows a repo in the distro, which is then stopped with only a debug shell open.
+    Start-Kairos
+    & wsl.exe -d $D -u tester -- bash /home/tester/work.sh | Out-Null
+    & wsl.exe --terminate $D; Start-Sleep 3
+    $i = [System.Diagnostics.ProcessStartInfo]::new('wsl.exe', '--debug-shell'); $i.UseShellExecute = $false; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
+    $p = [System.Diagnostics.Process]::Start($i); $up = 0
+    foreach ($t in 1..20) { Start-Sleep 2; if (Running) { $up++ } }
+    Write-Host "RESULT $Label flags: debug shell open=$(-not $p.HasExited), distro running in $up of 20 looks"
+    if ($p.HasExited -or $up) { $bad += 'distro started' }
+    if (-not $p.HasExited) { $p.Kill($true) }
 }
 if ($Case -eq 'hung') {
     Add-Type -Namespace K -Name W -MemberDefinition @'

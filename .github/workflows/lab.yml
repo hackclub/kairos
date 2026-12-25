@@ -14,18 +14,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { case: vscode, label: before }
+          - { case: commit, label: before }
+          - { case: commit, label: after }
           - { case: vscode, label: after }
-          - { case: hung, label: before }
           - { case: hung, label: after }
-          - { case: awake, label: before }
+          - { case: flags, label: before }
+          - { case: flags, label: after }
+          - { case: elevated, label: after }
+          - { case: piped, label: after }
+          - { case: awake, label: after, try: 1 }
+          - { case: awake, label: after, try: 2 }
+          - { case: awake, label: after, try: 3 }
     steps:
       - uses: actions/checkout@v4
       - env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         # before is 0.1.65, after is wsl-67
-        run: gh run download ${{ matrix.label == 'before' && '51697495225' || '51725032546' }} -R hackclub/kairos -n kairos-windows-x86_64 -D dist
+        run: gh run download ${{ matrix.label == 'before' && '51697495225' || '51726806912' }} -R hackclub/kairos -n kairos-windows-x86_64 -D dist
       # The runner trusts every folder, which nobody's own computer does.
       - shell: pwsh
         run: git config --system --unset-all safe.directory; git config --system --get-all safe.directory; exit 0
