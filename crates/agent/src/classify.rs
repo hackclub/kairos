@@ -886,7 +886,9 @@ fn classify_terminal<P: Procs>(p: &P, pid: u32, console: bool, title: &str, g: &
     let mut desc = terminal_tree(p, pid, console);
     desc.retain(|(c, _)| {
         let name = p.name(*c);
-        !is_console_host(&name) && !is_one_of(CONEMU_SERVERS, &name) && !is_kitty_helper(p, *c)
+        // A node just started has no command line yet and could be an agent. Until the next look the shell under it counts.
+        let starting = matches!(name.as_str(), "node" | "bun") && p.cmdline(*c).is_empty();
+        !is_console_host(&name) && !is_one_of(CONEMU_SERVERS, &name) && !is_kitty_helper(p, *c) && !starting
     });
     let agent = desc.iter().filter(|(c, _)| is_agent_cli(p, *c)).max_by_key(|(c, d)| (*d, *c));
     if let Some(&(a, _)) = agent {
@@ -1998,6 +2000,10 @@ mod tests {
         assert_eq!(look("env", &["/usr/bin/env", "node", "/opt/homebrew/bin/npm"]), (Class::Testing, Some(Testing::Folder)));
         assert_eq!(look("env", &["/usr/bin/env", "python3", "./pi"]), (Class::Testing, Some(Testing::Folder)));
         assert_eq!(look("env", &["env", "PORT=3000", "./server"]), (Class::Testing, Some(Testing::Folder)));
+        assert_eq!(look("node", &[]), (Class::Terminal, None), "no command line yet, so it can't be told from an agent");
+        assert_eq!(look("bun", &[]), (Class::Terminal, None));
+        assert_eq!(look("node", &["node", "/opt/homebrew/bin/codex"]), (Class::AgentTerminal, None));
+        assert_eq!(look("node", &["node", "server.js"]), (Class::Testing, Some(Testing::Runtime)));
     }
 
     #[test]
