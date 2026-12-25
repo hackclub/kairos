@@ -679,3 +679,32 @@ fn incremental_equals_full_for_agents_started_in_a_parent_folder() {
 fn incremental_equals_full_on_two_devices_for_agents_started_in_a_parent_folder() {
     check("parent_folder_two_devices", 20, Profile { parent_folder: true, ..REALISTIC }, true, true);
 }
+
+#[tokio::test]
+async fn a_late_edit_names_a_session_with_no_prompt_the_way_a_rebuild_does() {
+    let app = TestApp::new().await;
+    let (user, tokens, ids) = account(&app, "UTC", 1).await;
+    let at = |t: f64, project: Option<&str>, kind: Kind| Event::new(BASE + t, project.map(String::from), kind);
+    let mut first = vec![
+        at(0.0, None, Kind::Focus { class: Class::AgentTerminal, app: None, testing: None }),
+        at(105.0, None, Kind::AgentStart { session: "s".into() }),
+        at(200.0, None, Kind::ReplyDone { session: "s".into(), reply_words: 100, tools: 0, files_changed: 0, model: None }),
+    ];
+    first.extend((1..=10).map(|m| at(60.0 * f64::from(m), None, Kind::Present { input: Some("f".repeat(15)), keys: None, injected: None })));
+    first.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    let edit = vec![at(7200.0, Some("ada/snake"), Kind::AgentEdit { session: "s".into(), path: "a.rs".into(), added: 1, removed: 0 })];
+    let secs = |spans: BTreeMap<i64, Vec<Row>>, project: Option<&str>| {
+        spans.values().flatten().filter(|r| r.2.as_deref() == project).map(|r| r.1 - r.0).sum::<f64>()
+    };
+
+    let mut prev = GENESIS.to_string();
+    assert_eq!(upload(&app, &tokens[0], sealed(&first, &mut prev)).await.status, axum::http::StatusCode::OK);
+    let unnamed = secs(stored(&app, user, "spans").await, None);
+    assert!(unnamed > 0.0);
+    assert_eq!(upload(&app, &tokens[0], sealed(&edit, &mut prev)).await.status, axum::http::StatusCode::OK);
+    let devices = [(ids[0], first.into_iter().chain(edit).collect::<Vec<_>>())];
+    matches_full_rebuild(&app, user, &devices, true).await.unwrap();
+    assert_eq!(secs(stored(&app, user, "spans").await, Some("ada/snake")), unnamed);
+    assert_eq!(secs(stored(&app, user, "spans").await, None), 0.0);
+    app.finish().await;
+}

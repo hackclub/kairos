@@ -1779,10 +1779,12 @@ pub fn unsettled_labels(events: &[Event], from: f64) -> (f64, f64) {
     let logs = session_logs(&ev);
     let params = V6Params::default();
     let reach = params.lookback_secs.max(params.answer_window_secs);
+    // A session with no prompt here has no log, since its edits aren't passed, and its events are labeled all the same.
+    let unprompted = SessionLog::default();
     let (mut credit, mut agent) = (f64::INFINITY, f64::INFINITY);
     for (i, e) in ev.iter().enumerate() {
         let Some(session) = fillable(&e.kind).filter(|_| e.project.is_none() && e.ts < from) else { continue };
-        let Some((first, end)) = logs.get(session).and_then(|log| turn_of(&ev, log, i)) else { continue };
+        let Some((first, end)) = turn_of(&ev, logs.get(session).unwrap_or(&unprompted), i) else { continue };
         if ev[first].ts + FILL_SECS >= from || end > from {
             if matches!(e.kind, Kind::AgentStart { .. }) {
                 agent = agent.min(e.ts);
