@@ -105,6 +105,24 @@ pub fn desktop_folder(dirs: &[PathBuf]) -> Option<PathBuf> {
     found
 }
 
+const COPY_PREFIX: &str = "kairos-opencode-";
+
+/// A copy of the store is removed once it's read, but not when kairosd is killed while reading it. For its next start.
+pub fn remove_copies() {
+    remove_copies_in(&std::env::temp_dir());
+}
+
+fn remove_copies_in(temp: &Path) {
+    for dir in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let ours = dir.file_name().to_str().is_some_and(|n| n.starts_with(COPY_PREFIX)) && dir.file_type().is_ok_and(|t| t.is_dir());
+        let Some(files) = ours.then(|| std::fs::read_dir(dir.path()).ok()).flatten() else { continue };
+        let is_store = |f: std::io::Result<std::fs::DirEntry>| f.is_ok_and(|f| f.file_name().to_str().is_some_and(|n| n.starts_with("opencode.sqlite")));
+        if files.into_iter().all(is_store) {
+            let _ = std::fs::remove_dir_all(dir.path());
+        }
+    }
+}
+
 struct Tab {
     stamp: Stamp,
     log: blake3::Hash,
@@ -152,7 +170,7 @@ fn read_rune(db: &Path, now: i64) -> Option<Option<PathBuf>> {
         return Some(folder);
     }
     let mut tmp = tempfile::Builder::new();
-    tmp.prefix("kairos-opencode-");
+    tmp.prefix(COPY_PREFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1537,6 +1555,28 @@ mod tests {
         assert_eq!(of(&src.poll()), [("reply_done", "s9".to_string())]);
         src.whole = 0.0;
         assert_eq!(of(&src.poll()), [("reply_done", "s1".to_string())]);
+    }
+
+    #[test]
+    fn a_copy_left_by_a_killed_kairosd_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let make = |name: &str, files: &[&str]| {
+            let dir = temp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            files.iter().for_each(|f| std::fs::write(dir.join(f), "x").unwrap());
+            dir
+        };
+        let left = make("kairos-opencode-a1b2c3", &["opencode.sqlite", "opencode.sqlite-wal", "opencode.sqlite-shm"]);
+        let empty = make("kairos-opencode-d4e5f6", &[]);
+        let other = make("kairos-opencode-notes", &["opencode.sqlite", "notes.txt"]);
+        let theirs = make("opencode", &["opencode.sqlite"]);
+        std::fs::write(temp.path().join("kairos-opencode-1.db"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&theirs, temp.path().join("kairos-opencode-link")).unwrap();
+        remove_copies_in(temp.path());
+        assert!(!left.exists() && !empty.exists());
+        assert!(other.join("notes.txt").is_file() && theirs.join("opencode.sqlite").is_file());
+        assert!(temp.path().join("kairos-opencode-1.db").is_file());
     }
 
     #[test]

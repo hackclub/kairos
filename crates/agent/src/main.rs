@@ -128,6 +128,7 @@ fn run(replace: Option<u32>) -> Result<()> {
         let _ = std::env::set_current_dir(&dir);
     }
     watchdog::clear_quit(&dir);
+    kairos_core::sources::opencode::remove_copies();
     update::begin(&dir);
     // After begin: a kairosd that rolls back exits there, and must not leave a watchdog of the version it took out.
     watchdog::spawn(&dir);
