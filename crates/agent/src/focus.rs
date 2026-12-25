@@ -1,7 +1,7 @@
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kairos_core::event::{App, Class, Event, Kind, Testing};
 
@@ -21,6 +21,9 @@ const RECHECK_HOST: Duration = Duration::from_secs(3);
 const RECHECK_LOOKING: Duration = Duration::from_millis(500);
 /// How long a window's processes and project may take to look up on Windows, where a WSL distro's share can hang.
 const LOOK_LIMIT: Duration = Duration::from_secs(3);
+/// A tab that hangs is looked at again under another title only this often, and with this many hanging not at all.
+const HUNG_AGAIN: Duration = Duration::from_secs(30);
+const HUNG_MAX: usize = 4;
 
 type Seen = (Class, Option<String>, Option<App>, Option<Testing>);
 
@@ -35,25 +38,52 @@ fn change(last: &mut Option<Seen>, state: Seen, editor: Option<&str>) -> Option<
     Some(e)
 }
 
+/// Agents and editors change a window's title while it shows the same thing.
+fn same_tab(a: &Foreground, b: &Foreground) -> bool {
+    (a.pid, a.window, &a.wclass, &a.sessions) == (b.pid, b.window, &b.wclass, &b.sessions)
+}
+
+struct Look<T> {
+    fg: Foreground,
+    since: Instant,
+    answer: Receiver<T>,
+}
+
 /// Looks windows up on threads of their own, so one that hangs doesn't keep the windows after it from being seen.
 struct Looks<T> {
-    stuck: Vec<(Foreground, Receiver<T>)>,
+    slow: Vec<Look<T>>,
 }
 
 impl<T: Send + 'static> Looks<T> {
-    /// None when it takes longer than `limit`, or an earlier look at the same window still hangs.
-    fn look(&mut self, fg: &Foreground, limit: Duration, run: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        self.stuck.retain(|(_, answer)| matches!(answer.try_recv(), Err(TryRecvError::Empty)));
-        if self.stuck.iter().any(|(f, _)| f == fg) {
+    /// What the window shows, and the title it had then. None while that takes longer than `limit`: the answer is given
+    /// the next time the same tab is asked about.
+    fn look(&mut self, fg: &Foreground, limit: Duration, run: impl FnOnce() -> T + Send + 'static) -> Option<(T, String)> {
+        let mut late = None;
+        self.slow.retain(|l| match l.answer.try_recv() {
+            Ok(got) => {
+                if same_tab(&l.fg, fg) {
+                    late = Some((got, l.fg.title.clone()));
+                }
+                false
+            }
+            Err(e) => e == TryRecvError::Empty,
+        });
+        if late.is_some() {
+            return late;
+        }
+        let hung: Vec<&Look<T>> = self.slow.iter().filter(|l| same_tab(&l.fg, fg)).collect();
+        if hung.len() >= HUNG_MAX || hung.iter().any(|l| l.fg == *fg || l.since.elapsed() < HUNG_AGAIN) {
             return None;
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, answer) = mpsc::channel();
         thread::spawn(move || tx.send(run()));
-        let got = rx.recv_timeout(limit).ok();
-        if got.is_none() {
-            self.stuck.push((fg.clone(), rx));
+        match answer.recv_timeout(limit) {
+            Ok(got) => Some((got, fg.title.clone())),
+            Err(_) => {
+                self.slow.push(Look { fg: fg.clone(), since: Instant::now(), answer });
+                None
+            }
         }
-        got
     }
 }
 
@@ -65,7 +95,7 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
     let mut current: Option<Foreground> = None;
     let mut last: Option<Seen> = None;
     let mut recheck = RECHECK;
-    let mut looks = Looks { stuck: Vec::new() };
+    let mut looks = Looks { slow: Vec::new() };
     let mut looked: Option<Foreground> = None;
     loop {
         match reports.recv_timeout(recheck) {
@@ -86,26 +116,28 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 let file = frames::file_of(&mut c, &own, &ex);
                 (c, file)
             };
-            if cfg!(windows) { looks.look(fg, LOOK_LIMIT, look) } else { Some(look()) }
+            if cfg!(windows) { looks.look(fg, LOOK_LIMIT, look) } else { Some((look(), fg.title.clone())) }
         });
         let mut editor = None;
         let state = match (&current, got) {
             // Still in front, so it stays what it was until it can be looked up again.
-            (Some(fg), None) if looked.as_ref() == Some(fg) => {
-                recheck = RECHECK_HOST;
+            (Some(fg), None) if looked.as_ref().is_some_and(|l| same_tab(l, fg)) => {
+                if looked.as_ref() != Some(fg) {
+                    frames::set_target(None);
+                }
+                recheck = RECHECK_LOOKING;
                 continue;
             }
             (front, None) => {
                 if front.is_some() {
-                    recheck = RECHECK_HOST;
+                    recheck = RECHECK_LOOKING;
                 }
                 looked = None;
                 frames::set_target(None);
                 (Class::Other, None, None, None)
             }
             (None, Some(_)) => unreachable!(),
-            (Some(fg), Some((c, file))) => {
-                looked = Some(fg.clone());
+            (Some(fg), Some(((c, file), title))) => {
                 if file == Place::Looking || crate::wsl::looking() {
                     recheck = RECHECK_LOOKING;
                 }
@@ -115,7 +147,10 @@ fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sen
                 if let Some(p) = &c.project {
                     frames::note_root(&p.root, &p.id);
                 }
-                frames::set_target(Some(Target {
+                // An answer about an older title says nothing about the file shown now.
+                let shown = title == fg.title;
+                looked = Some(Foreground { title, ..fg.clone() });
+                frames::set_target(shown.then(|| Target {
                     window: fg.window,
                     pid: fg.pid,
                     name: c.app.clone(),
@@ -169,23 +204,57 @@ mod tests {
         assert!(change(&mut last, state(Class::Terminal), None).is_some());
     }
 
+    fn window(pid: u32, title: &str) -> Foreground {
+        Foreground { pid, wclass: String::new(), title: title.into(), sessions: Vec::new(), window: 0 }
+    }
+
     #[test]
     fn a_window_whose_look_hangs_does_not_hold_up_the_next_one() {
-        let fg = |pid: u32| Foreground { pid, wclass: String::new(), title: String::new(), sessions: Vec::new(), window: 0 };
-        let mut looks = Looks { stuck: Vec::new() };
+        let mut looks = Looks { slow: Vec::new() };
         let (hang, hung) = mpsc::channel::<()>();
         let limit = Duration::from_millis(50);
         let stuck = move || {
             let _ = hung.recv();
             1
         };
-        assert_eq!(looks.look(&fg(1), limit, stuck), None);
-        assert_eq!(looks.look(&fg(2), Duration::from_secs(10), || 2), Some(2));
-        assert_eq!(looks.look(&fg(1), limit, || panic!("looked again while it hangs")), None);
+        assert_eq!(looks.look(&window(1, "a"), limit, stuck), None);
+        assert_eq!(looks.look(&window(2, ""), Duration::from_secs(10), || 2), Some((2, String::new())));
+        assert_eq!(looks.look(&window(1, "a"), limit, || panic!("looked again while it hangs")), None);
+        assert_eq!(looks.look(&window(1, "b"), limit, || panic!("a spinner in the title is no other tab")), None);
         drop(hang);
-        while looks.stuck[0].1.try_recv().is_err_and(|e| e == TryRecvError::Empty) {
-            thread::sleep(Duration::from_millis(5));
+    }
+
+    #[test]
+    fn an_answer_that_comes_late_is_still_used() {
+        let mut looks = Looks { slow: Vec::new() };
+        let limit = Duration::from_millis(20);
+        let slow = || {
+            thread::sleep(Duration::from_millis(200));
+            1
+        };
+        assert_eq!(looks.look(&window(1, "a"), limit, slow), None);
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(looks.look(&window(1, "b"), limit, || panic!("it has an answer")), Some((1, "a".into())));
+        assert_eq!(looks.look(&window(1, "b"), Duration::from_secs(10), || 2), Some((2, "b".into())), "used once");
+
+        assert_eq!(looks.look(&window(1, "a"), limit, slow), None);
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(looks.look(&window(2, "a"), Duration::from_secs(10), || 3), Some((3, "a".into())), "another window's isn't");
+    }
+
+    #[test]
+    fn a_tab_that_goes_on_hanging_takes_only_a_few_threads() {
+        let mut looks = Looks { slow: Vec::new() };
+        let (hang, hung) = mpsc::channel::<()>();
+        let hung = Arc::new(std::sync::Mutex::new(hung));
+        for n in 0..10 {
+            let hung = hung.clone();
+            let _ = looks.look(&window(1, &n.to_string()), Duration::from_millis(5), move || {
+                let _ = hung.lock().unwrap().recv();
+            });
+            looks.slow.iter_mut().for_each(|l| l.since -= HUNG_AGAIN);
         }
-        assert_eq!(looks.look(&fg(1), Duration::from_secs(10), || 3), Some(3));
+        assert_eq!(looks.slow.len(), HUNG_MAX);
+        drop(hang);
     }
 }
