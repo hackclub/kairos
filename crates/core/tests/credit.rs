@@ -927,6 +927,37 @@ fn v19_a_reply_can_be_read_after_the_next_prompt() {
     assert_eq!(read(Class::Other, 300, 1900.0, credit_v19), 12.0, "not somewhere else");
 }
 
+#[test]
+fn v19_reading_after_the_next_prompt_bridges_nothing() {
+    // The same reply and quick prompt, then one input every 20 s in the agent's window while it works for ten minutes.
+    let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r")), prompt(100.0, 35, false), agent_start(101.0), reply(1000.0, 460)];
+    let inputs: Vec<f64> = [active(1000.0, 10), (0..30).flat_map(|i| active(1010.0 + 20.0 * f64::from(i), 1)).collect()].concat();
+    events.extend((1..=10).map(|m| 1000.0 + 60.0 * f64::from(m)).map(|t| present_with(t, &input_bits(t, &inputs))));
+    events.extend([prompt(1010.0, 1, false), agent_start(1011.0), reply(1900.0, 0)]);
+    let (before, now) = (credit_v18(&events, &[]), credit_v19(&events, &[]));
+    assert_eq!(secs_by(&now, CreditClass::Reading, Some("o/r")) - secs_by(&before, CreditClass::Reading, Some("o/r")), 30.0, "its own seconds");
+    assert_eq!(total_credit_secs(&now) - total_credit_secs(&before), 30.0, "and nothing between them");
+}
+
+#[test]
+fn v19_a_trip_right_after_a_code_change_can_be_longer() {
+    let trip = |away: f64, change: Option<Event>, credit: fn(&[Event], &[Vec<Event>]) -> Vec<Credit>| {
+        let mut events = vec![focus(0.0, Class::Terminal, Some("o/r")), present(60.0), present(120.0), present(240.0), present(300.0)];
+        events.extend([focus(130.0, Class::BrowserUnknown, None), focus(130.0 + away, Class::Terminal, Some("o/r"))]);
+        events.extend(change);
+        events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        secs_by(&credit(&events, &[]), CreditClass::Trip, Some("o/r"))
+    };
+    let edit = || Some(agent_edit(100.0, "src/a.rs"));
+    assert_eq!((trip(45.0, edit(), credit_v18), trip(45.0, edit(), credit_v19)), (0.0, 45.0));
+    assert_eq!(trip(45.0, Some(save(100.0, "o/r")), credit_v19), 45.0, "a file saved by hand");
+    assert_eq!(trip(46.0, edit(), credit_v19), 0.0, "too long");
+    assert_eq!(trip(45.0, None, credit_v19), 0.0, "nothing changed");
+    assert_eq!(trip(45.0, Some(save(100.0, "x/y")), credit_v19), 0.0, "another project's change");
+    assert_eq!(trip(45.0, Some(agent_edit(140.0, "src/a.rs")), credit_v19), 0.0, "changed after they left");
+    assert_eq!(trip(30.0, None, credit_v19), 30.0);
+}
+
 // An agent terminal in front from `t0` showing `shows`, the person's input every second for `typing` seconds, then a 35
 // word prompt for o/r whose log names no app, and a 230 word reply 100 s later read in the terminal.
 fn in_an_agent_terminal(t0: f64, shows: Option<&str>, typing: u32) -> Vec<Event> {

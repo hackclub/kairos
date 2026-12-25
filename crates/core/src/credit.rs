@@ -41,6 +41,8 @@ pub const BRIDGE_MAX_SECS: f64 = 180.0;
 pub const BRIDGE_LONG_SECS: f64 = 120.0;
 /// In a bridged gap, time away from the project's windows counts as a trip when the person came back within this long.
 pub const TRIP_MAX_SECS: f64 = 30.0;
+/// From credit_v19 a trip can be this long when the project's code changed in the BRIDGE_MAX_SECS before it.
+pub const TRIP_CHANGED_SECS: f64 = 45.0;
 /// credit_v8 bridges a gap only when the person was active in that project's windows for at least this long in the
 /// BRIDGE_MAX_SECS before it, and again in the BRIDGE_MAX_SECS after it.
 pub const BRIDGE_ANCHOR_SECS: f64 = 5.0;
@@ -501,8 +503,8 @@ pub fn credit_v18_with(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Pa
 }
 
 /// credit_v18 where a prompt with a paste its harness marked is typed for the words outside it (see `typed_words`), one sent long
-/// after it was written still finds its typing (see `DRAFT_SECS`), and a reply can be read after the next prompt too (see
-/// `late_reading`).
+/// after it was written still finds its typing (see `DRAFT_SECS`), a reply can be read after the next prompt too (see
+/// `late_reading`), and a trip after a code change can be longer (see `TRIP_CHANGED_SECS`).
 pub fn credit_v19(events: &[Event], elsewhere: &[Vec<Event>]) -> Vec<Credit> {
     credit_v19_with(events, elsewhere, &V6Params::default())
 }
@@ -638,7 +640,8 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
     let of = |class: CreditClass| -> Vec<Credit> { v5.iter().filter(|c| c.class == class).cloned().collect() };
     let (typing, typing_l) = by_own_and_label(typing_credits_v6(&ev, &named, &spans, &input, &typed, params, v7, v13, v18, v19), filled);
     let (answers, answers_l) = by_own_and_label(answered_credits(&ev, &named, &spans, &presence, &typed, params, v7, v16), filled);
-    let (reading, reading_l) = by_own_and_label(reading_credits_v6(&ev, &labels, &named, &spans, &presence, &typed, params, v7, v10, v14, v16, v19.then_some(&input)), filled);
+    let (reading, late) = reading_credits_v6(&ev, &labels, &named, &spans, &presence, &typed, params, v7, v10, v14, v16, v19.then_some(&input));
+    let (reading, reading_l) = by_own_and_label(reading, filled);
     let in_project = |turn: Option<&str>, work: Option<&str>| turn == work || (v12 && turn.is_none());
     let editing = editing_credits_v6(of(CreditClass::Editing), &turns, &evidence, params.edit_evidence_secs, v7, v12);
     let terminal = waited(of(CreditClass::Terminal), &turns, &input, v10, in_project);
@@ -653,7 +656,8 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
     let shown = v17.map(|_| shown(&credited, &spans)).unwrap_or_default();
     let spans = if shown.is_empty() { spans } else { named_by(spans, &shown) };
     let out = if v8 {
-        bridged(credited, &spans, &pauses, &input, &turns, &evidence, params.edit_evidence_secs, v12, v15)
+        let changes = if v19 { code_changes(&ev) } else { HashMap::new() };
+        bridged(credited, &spans, &pauses, &input, &turns, &evidence, &changes, params.edit_evidence_secs, v12, v15)
     } else {
         credited
     };
@@ -661,11 +665,25 @@ fn credit_with<'a>(events: impl IntoIterator<Item = &'a Event>, params: &V6Param
         Some(labeled) => relabel(out, &labeled),
         None => out,
     };
+    // Read after the next prompt, so while the agent works: these seconds count and bridge nothing.
+    let (late, late_l) = by_own_and_label(late, filled);
+    let late = without(if filled { late_l } else { late }, &pauses);
     let remote = if v18 { without(remote_credits(&ev, &named, &typed, params), &pauses) } else { Vec::new() };
-    if remote.is_empty() {
+    if late.is_empty() && remote.is_empty() {
         return out;
     }
-    resolve(vec![out, remote])
+    resolve(vec![out, late, remote])
+}
+
+// When each project's code changed, by the agent's edits and commits and the files saved.
+fn code_changes<'a>(ev: &[&'a Event]) -> HashMap<&'a str, Vec<f64>> {
+    let mut out: HashMap<&str, Vec<f64>> = HashMap::new();
+    for e in ev {
+        if let (Some(p), Kind::AgentEdit { .. } | Kind::AgentCommit { .. } | Kind::Commit { .. } | Kind::FileSave { .. } | Kind::Heartbeat { write: true, .. }) = (e.project.as_deref(), &e.kind) {
+            out.entry(p).or_default().push(e.ts);
+        }
+    }
+    out
 }
 
 /// Puts prompts found later among `events` as if they had been recorded right away: one that was recorded gets where it was
@@ -1050,6 +1068,7 @@ fn bridged(
     input: &[Interval],
     turns: &[Running],
     evidence: &[(f64, Option<&str>)],
+    changes: &HashMap<&str, Vec<f64>>,
     reach: f64,
     v12: bool,
     v15: bool,
@@ -1102,13 +1121,16 @@ fn bridged(
         let gated = minus(&meet(&editor_win, &running), &vouched);
         let blocked = union([minus(&running, &recent), gated].concat());
         let anchored = |lo: f64, hi: f64| within_secs(&active, lo, hi) >= BRIDGE_ANCHOR_SECS;
+        let changes = changes.get(project).map_or(&[][..], Vec::as_slice);
+        let changed = |at: f64| changes[..changes.partition_point(|t| *t <= at)].last().is_some_and(|t| at - t <= BRIDGE_MAX_SECS);
         for w in union(list).windows(2) {
             let (lo, hi) = (w[0].1, w[1].0);
             if hi - lo > BRIDGE_MAX_SECS || has_overlap(pauses, lo, hi) || !anchored(lo - BRIDGE_MAX_SECS, lo) || !anchored(hi, hi + BRIDGE_MAX_SECS) {
                 continue;
             }
             let stay = within(&home, lo, hi);
-            let away: Vec<Interval> = outside(&stay, lo, hi).into_iter().filter(|a| a.1 - a.0 <= TRIP_MAX_SECS).collect();
+            let short = |a: &Interval| a.1 - a.0 <= if changed(a.0) { TRIP_CHANGED_SECS } else { TRIP_MAX_SECS };
+            let away: Vec<Interval> = outside(&stay, lo, hi).into_iter().filter(short).collect();
             let credit = |(start, end): Interval, class| Credit { start, end, project: Some(project.to_string()), class };
             trips.extend(minus(&away, &blocked).into_iter().map(|a| credit(a, CreditClass::Trip)));
             bridges.extend(minus(&stay, &blocked).into_iter().map(|h| credit(h, CreditClass::Bridge)));
@@ -1427,7 +1449,7 @@ fn reading_credits_v6<'a>(
     v14: bool,
     v16: bool,
     late: Option<&[Interval]>,
-) -> Labeled<'a> {
+) -> (Labeled<'a>, Labeled<'a>) {
     let replies = replies(ev, labels, named, typed, params, v7, v10, v14, v16);
     let sends = t3_sends(ev, labels, typed, params.lookback_secs);
     let mut left: Vec<f64> = replies.iter().map(|r| r.budget).collect();
@@ -1480,10 +1502,8 @@ fn reading_credits_v6<'a>(
             }
         }
     }
-    if let Some(input) = late {
-        out.extend(late_reading(ev, spans, input, &replies, &left, &out, params, v7));
-    }
-    out
+    let late = late.map_or(Vec::new(), |input| late_reading(ev, spans, input, &replies, &left, &out, params, v7));
+    (out, late)
 }
 
 // credit_v19: the person can send the next prompt first and read the reply after. What is left for its words, without the
