@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -131,11 +131,12 @@ struct Today {
     events: Vec<Event>,
     dirty: bool,
     cached_secs: f64,
+    by_project: Vec<(String, f64)>,
 }
 
 impl Today {
     fn from_events(date: NaiveDate, events: Vec<Event>) -> Today {
-        Today { date, dirty: !events.is_empty(), cached_secs: 0.0, events }
+        Today { date, dirty: !events.is_empty(), cached_secs: 0.0, by_project: Vec::new(), events }
     }
 
     fn push(&mut self, e: Event) {
@@ -157,11 +158,18 @@ impl Today {
         }
         let start = midnight(self.date);
         let mut secs = 0.0;
+        let mut projects: BTreeMap<String, f64> = BTreeMap::new();
         for c in Rule::CURRENT.apply(&self.events) {
             if c.end > start {
-                secs += c.end - c.start.max(start);
+                let counted = c.end - c.start.max(start);
+                secs += counted;
+                if let Some(p) = c.project {
+                    *projects.entry(p).or_default() += counted;
+                }
             }
         }
+        self.by_project = projects.into_iter().collect();
+        self.by_project.sort_by(|a, b| b.1.total_cmp(&a.1));
         self.cached_secs = secs;
         self.dirty = false;
         secs
@@ -362,8 +370,10 @@ impl Recorder {
         let secs = self.today.credited_secs();
         crate::slow::note_n("credit_today", "status", started, self.today.events.len());
         let paused_until = self.paused_until;
+        let projects = self.today.by_project.clone();
         status::set(&self.status, |s| {
             s.today_secs = secs;
+            s.today_projects = projects;
             s.paused_until = paused_until;
         });
         self.next_status = Instant::now() + STATUS_EVERY;
@@ -677,6 +687,7 @@ mod tests {
         day.push(present(m + 120.0));
         assert_eq!(day.date, today);
         assert_eq!(day.credited_secs(), 120.0, "the terminal in front since before midnight");
+        assert_eq!(day.by_project, [("o/r".to_string(), 120.0)]);
         assert_eq!(day.events.len(), 5, "the day before yesterday is let go");
     }
 
