@@ -871,7 +871,7 @@ fn a_paused_kairos_estimates_nothing() {
 fn stored_credit_is_pinned_to_the_revision() {
     let events = pinned_v18_events();
     let out = format!("{:?}{:?}", Rule::CURRENT.apply(&events), agent_turns(&events));
-    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (19, "699d0adafb25a9f90ffcd6737e0d3ff7e166468a49f03ed9191676bb221582a4".to_string()), "{out}");
+    assert_eq!((REVISION, blake3::hash(out.as_bytes()).to_hex().to_string()), (19, "b2840fa8a02d390484c1fc8f603f651a5c61511a4c29e120038ca929d095a0db".to_string()), "{out}");
 }
 
 #[test]
@@ -891,6 +891,21 @@ fn v19_a_marked_paste_is_not_typed_and_the_words_around_it_are() {
     assert_eq!((around(credit_v18), around(credit_v19)), (103.0, 240.0), "140 words typed around one");
     for (words, pasted, marked) in [(140, false, None), (140, false, Some((0, 0))), (385, true, None), (385, true, Some((0, 0))), (35, false, Some((1, 30)))] {
         assert_eq!(typed(words, pasted, marked, credit_v19), typed(words, pasted, marked, credit_v18), "{words} {pasted} {marked:?}");
+    }
+}
+
+#[test]
+fn v19_a_prompt_sent_long_after_it_was_written_is_typed() {
+    // A reply at 1000, then a minute of typing from `at`, and the 35 word prompt sent at 3000.
+    let typed = |at: f64, credit: fn(&[Event], &[Vec<Event>]) -> Vec<Credit>| {
+        let mut events = vec![focus(0.0, Class::AgentTerminal, Some("o/r")), prompt(100.0, 35, false), reply(1000.0, 10)];
+        let inputs = active(at, 60);
+        events.extend([at, at + 60.0].map(|t| present_with(t, &input_bits(t, &inputs))));
+        events.push(prompt(3000.0, 35, false));
+        secs_by(&credit(&events, &[]), CreditClass::Typing, Some("o/r")).round()
+    };
+    for (at, before, now) in [(2700.0, 60.0, 60.0), (1500.0, 0.0, 60.0), (1080.0, 0.0, 0.0), (900.0, 0.0, 0.0)] {
+        assert_eq!((typed(at, credit_v18), typed(at, credit_v19)), (before, now), "typed at {at}");
     }
 }
 

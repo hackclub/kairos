@@ -1201,7 +1201,7 @@ mod tests {
 
     #[test]
     fn the_rule_stays_inside_what_the_server_loads() {
-        use kairos_core::credit::{BRIDGE_MAX_SECS, EDITOR_PROJECT_SECS, HEARTBEAT_LAG_SECS, HERE_CARRY_SECS, SHOWN_SECS, TYPED_HERE_SECS};
+        use kairos_core::credit::{BRIDGE_MAX_SECS, DRAFT_SECS, EDITOR_PROJECT_SECS, HEARTBEAT_LAG_SECS, HERE_CARRY_SECS, SHOWN_SECS, TYPED_HERE_SECS};
         use kairos_core::event::INPUT_WINDOW_SECS;
         let v6 = kairos_core::credit::V6Params::default();
         // credit_v17: which project a T3 Code window shows leans on credit up to SHOWN before it.
@@ -1215,6 +1215,7 @@ mod tests {
         // Whatever a new event changes, a bridge can carry up to BRIDGE_MAX further back.
         for (name, secs) in [
             ("lookback_secs", v6.lookback_secs),
+            ("DRAFT_SECS", DRAFT_SECS),
             ("answer_window_secs", v6.answer_window_secs),
             ("edit_evidence_secs", v6.edit_evidence_secs),
             ("a heartbeat's lag and edit_evidence_secs", HEARTBEAT_LAG_SECS + v6.edit_evidence_secs),

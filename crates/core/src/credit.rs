@@ -8,6 +8,8 @@ use crate::{total_secs, union, Interval, MIN_PROMPT_WORDS, PASTE_TYPED_WORDS_CAP
 
 const THINK_SECS: f64 = 120.0;
 const LOOKBACK_SECS: f64 = 600.0;
+/// credit_v19 finds a prompt that sat unsent this far back, never before the reply it answers.
+pub const DRAFT_SECS: f64 = 1800.0;
 const ANSWER_THINK_SECS: f64 = 30.0;
 const ANSWER_MAX_SECS: f64 = 600.0;
 const ANSWER_WINDOW_SECS: f64 = 1800.0;
@@ -498,7 +500,8 @@ pub fn credit_v18_with(events: &[Event], elsewhere: &[Vec<Event>], params: &V6Pa
     credit_with(all, params, true, true, true, true, true, true, true, true, true, true, Some(&typed_here), true, false)
 }
 
-/// credit_v18 where a prompt with a paste its harness marked is typed for the words outside it (see `typed_words`).
+/// credit_v18 where a prompt with a paste its harness marked is typed for the words outside it (see `typed_words`), and one
+/// sent long after it was written still finds its typing (see `DRAFT_SECS`).
 pub fn credit_v19(events: &[Event], elsewhere: &[Vec<Event>]) -> Vec<Credit> {
     credit_v19_with(events, elsewhere, &V6Params::default())
 }
@@ -1295,8 +1298,12 @@ fn latest(list: &[Interval], budget: f64) -> Vec<Interval> {
 
 fn typing_credits_v6<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Span], base: &[Interval], typed: &Typed, params: &V6Params, v7: bool, v13: bool, v18: bool, v19: bool) -> Labeled<'a> {
     let mut last: HashMap<&str, (f64, f64)> = HashMap::new();
+    let mut replied: HashMap<&str, f64> = HashMap::new();
     let mut out = Vec::new();
     for (i, e) in ev.iter().enumerate() {
+        if let Kind::ReplyDone { session, .. } = &e.kind {
+            replied.insert(session, e.ts);
+        }
         let Kind::Prompt { session, words, pasted, sent, shape, .. } = &e.kind else { continue };
         let hi = sent.filter(|s| v13 && *s >= e.ts - params.lookback_secs && *s <= e.ts).unwrap_or(e.ts);
         // From where the previous prompt arrived, or where it was sent when this one was sent before that (a burst of queued
@@ -1306,7 +1313,11 @@ fn typing_credits_v6<'a>(ev: &[&Event], labels: &[Option<&'a str>], spans: &[Spa
             continue;
         }
         let count = typed_words(*words, *pasted, shape.as_ref(), v19);
-        let lo = (e.ts - params.lookback_secs).max(previous.unwrap_or(f64::MIN));
+        let near = e.ts - params.lookback_secs;
+        // Input from before the reply could be the person watching the agent work.
+        let reply = replied.get(session.as_str()).filter(|r| v19 && previous.is_none_or(|p| **r >= p));
+        let from = reply.map_or(near, |r| r.max(e.ts - DRAFT_SECS).min(near));
+        let lo = from.max(previous.unwrap_or(f64::MIN));
         if hi < e.ts && hi <= lo {
             continue;
         }
