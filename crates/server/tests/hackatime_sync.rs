@@ -792,14 +792,34 @@ async fn without_a_server_key_the_feature_is_off() {
 }
 
 #[tokio::test]
-async fn the_export_never_has_the_token() {
+async fn the_export_has_what_was_sent_and_never_the_token() {
     let (app, _f) = setup().await;
     let (mut b, me) = signed_in(&app).await;
     link(&app, me.uid).await;
     turn_on(&app, me.uid, "sam/game").await;
+    app.exec(&format!("INSERT INTO hackatime_beats (user_id, project, ts) VALUES ({}, 'sam/game', 1780272000)", me.uid)).await;
     let export = b.get("/settings/export").await;
     assert_eq!(export.status, StatusCode::OK);
     assert!(!export.body.contains(ACCESS) && !export.body.contains("token_enc"), "the export is the person's data, never a secret");
+    let data = export.json();
+    assert_eq!(data["hackatime_link"][0]["hackatime_user_id"], 4242 + me.uid);
+    assert_eq!((&data["hackatime_sync"][0]["project"], &data["hackatime_sync"][0]["enabled"]), (&json!("sam/game"), &json!(true)));
+    assert_eq!((&data["hackatime_beats"][0]["project"], &data["hackatime_beats"][0]["time"]), (&json!("sam/game"), &json!(1_780_272_000)));
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn deleting_the_account_removes_everything_about_sync() {
+    let (app, _f) = setup().await;
+    let (_b, me) = signed_in(&app).await;
+    link(&app, me.uid).await;
+    turn_on(&app, me.uid, "sam/game").await;
+    app.exec(&format!("INSERT INTO hackatime_beats (user_id, project, ts) VALUES ({}, 'sam/game', 1780272000)", me.uid)).await;
+    app.exec(&format!("INSERT INTO hackatime_flows (state_hash, user_id, verifier, expires_at) VALUES ('h', {}, 'v', now())", me.uid)).await;
+    kairos_server::accounts::delete(&app.st.pool, me.uid).await.unwrap();
+    for table in ["hackatime_links", "hackatime_sync", "hackatime_beats", "hackatime_flows"] {
+        assert_eq!(row_count(&app, &format!("SELECT count(*) FROM {table}")).await, 0, "{table}");
+    }
     app.finish().await;
 }
 

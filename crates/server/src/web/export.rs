@@ -116,6 +116,23 @@ const SECTIONS: &[(&str, &str)] = &[
          FROM prompt_labels WHERE user_id = $1 ORDER BY ts, device_id, hash",
     ),
     (
+        "hackatime_link",
+        "SELECT json_build_object('hackatime_user_id', hackatime_user_id, 'linked_at', linked_at, 'checked_at', checked_at,
+            'broken_at', broken_at, 'last_error', last_error)
+         FROM hackatime_links WHERE user_id = $1",
+    ),
+    (
+        "hackatime_sync",
+        "SELECT json_build_object('project', project, 'name', name, 'enabled', enabled, 'enabled_at', enabled_at,
+            'reported_seconds', reported_seconds, 'reported_at', reported_at)
+         FROM hackatime_sync WHERE user_id = $1 ORDER BY enabled_at, project",
+    ),
+    (
+        "hackatime_beats",
+        "SELECT json_build_object('project', project, 'time', ts, 'sent_at', sent_at)
+         FROM hackatime_beats WHERE user_id = $1 ORDER BY ts, project",
+    ),
+    (
         "events",
         "SELECT json_build_object('device_id', e.device_id, 'seq', e.seq, 'received_at', e.received_at, 'event', e.body)
          FROM events e JOIN devices d ON d.id = e.device_id WHERE d.user_id = $1 ORDER BY e.device_id, e.seq",
