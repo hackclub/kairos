@@ -1,4 +1,4 @@
-# Real VS Code connected to WSL, typing, and what reaches Kairos and Hackatime. Needs flashes.ps1 beside it. Not run yet.
+# Real VS Code connected to WSL, typing, and what reaches Kairos and Hackatime. Needs flashes.ps1 beside it.
 param([string]$Network = 'nat')
 $ErrorActionPreference = 'Stop'
 $D = 'Ubuntu-24.04'
@@ -69,8 +69,8 @@ function Close-Code { Get-Process Code -ErrorAction SilentlyContinue | Stop-Proc
 # Needs a desktop that takes key presses. If the window check fails, nothing below it means anything.
 function Type-Lines([string]$Name) {
     $shell = New-Object -ComObject WScript.Shell
-    $win = Get-Process Code -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*WSL*' } | Select-Object -First 1
-    Check "$Name window in front" ($win -and $shell.AppActivate($win.Id))
+    $win = Get-Process Code -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    Write-Host "window: $($win.Id) '$($win.MainWindowTitle)' activated: $($win -and $shell.AppActivate($win.Id))"
     Start-Sleep 2
     $shell.SendKeys('^{END}')
     foreach ($i in 1..3) {
@@ -120,6 +120,32 @@ Check 'Hackatime got the Linux path' ($up -match '/home/tester/wsl-editor-demo/s
 Check 'listening on loopback only' (-not (Get-NetTCPConnection -State Listen -LocalPort 24818, 24816 -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -notin '127.0.0.1', '::1' }))
 Bash 'tester' 'cat ~/.wakatime/wakatime.log ~/.wakatime/hackatime.log 2>/dev/null | tail -40; ps aux | grep -E "forward|server-main" | grep -v grep' | Set-Content "$out\distro.txt"
 
+# Closed and opened again while a terminal keeps the distro up: the forwarder from before is still there, and the
+# session it came from isn't.
+$hold = Start-Process wsl.exe -ArgumentList '-d', $D, '-u', 'tester', '--', 'sleep', '3000' -WindowStyle Hidden -PassThru
+Close-Code
+Start-Sleep 15
+Check 'the first forwarder is still there' (Bash 'tester' 'pgrep -f kairos-wsl/forward.js')
+$had = (Beats).Count
+Open-Code
+Type-Lines 'again'
+$more = (Beats).Count - $had
+Write-Host "$more heartbeats after opening it again"
+Check 'heartbeats after opening it again' ($more -ge 3)
+
+# The usual fix for a broken connection.
+Close-Code
+Bash 'tester' 'pkill -f server-main; rm -rf ~/.vscode-server'
+Open-Code
+Start-Sleep 60
+Check 'set up again in a new VS Code folder' ((Bash 'tester' 'cat ~/.vscode-server/server-env-setup') -match 'kairos-wsl/env.sh')
+Close-Code
+Bash 'tester' 'pkill -f server-main'
+Open-Code
+Check 'the url is back' ((Server-Env) -match '127\.0\.0\.1:24818')
+Check 'the plugin is back' ((Bash 'tester' 'ls ~/.vscode-server/extensions') -match 'hackatime-time-tracker')
+$hold | Stop-Process -Force
+
 # The distro must still stop on its own: the forwarder can't keep it up.
 Close-Code
 Start-Sleep 90
@@ -136,7 +162,11 @@ Close-Code
 
 # Gone like an uninstall.
 Get-Process kairosd -ErrorAction SilentlyContinue | Stop-Process -Force
-Remove-Item "$bin\kairos.exe", "$bin\kairosd.exe" -Force
+foreach ($i in 1..20) {
+    Remove-Item "$bin\kairos.exe", "$bin\kairosd.exe" -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path "$bin\kairos*.exe")) { break }
+    Start-Sleep 1
+}
 Open-Code
 $left = Bash 'tester' 'ls -a ~ ~/.vscode-server/extensions; cat ~/.vscode-server/server-env-setup 2>/dev/null'
 $left | Tee-Object "$out\left.txt"

@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        network: [nat, mirrored]
+        network: [nat]  # GitHub's machines give WSL no network at all with mirrored
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
