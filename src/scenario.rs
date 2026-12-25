@@ -547,3 +547,46 @@ pub fn fork() -> Scenario {
     ]);
     Scenario { name: "fork", turns }
 }
+
+/// First session edits a file and stalls so Codex is hard-killed mid-turn; second session starts fresh in the same project.
+pub fn killed() -> Scenario {
+    Scenario {
+        name: "killed",
+        turns: vec![
+            Turn {
+                prompt: "please write a small hello program in python",
+                acts: vec![Act::Write { path: "hello.py", content: HELLO }],
+                say: "Wrote hello.py.",
+                interrupt: true,
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "now write a small helper module called after",
+                acts: vec![Act::Write { path: "after.py", content: "AFTER = 1\n" }],
+                say: "Wrote after.py.",
+                ..Turn::default()
+            },
+        ],
+    }
+}
+
+/// First turn runs in T3 Code; second resumes the same Codex session id from a terminal.
+pub fn t3_resume() -> Scenario {
+    Scenario {
+        name: "t3-resume",
+        turns: vec![
+            Turn {
+                prompt: "please write a small hello program in python",
+                acts: vec![Act::Write { path: "hello.py", content: HELLO }],
+                say: "Done. I wrote hello.py.",
+                ..Turn::default()
+            },
+            Turn {
+                prompt: "now write a small helper module called after",
+                acts: vec![Act::Write { path: "after.py", content: "AFTER = 1\n" }],
+                say: "Wrote after.py.",
+                ..Turn::default()
+            },
+        ],
+    }
+}

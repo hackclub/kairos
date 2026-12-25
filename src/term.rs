@@ -208,6 +208,13 @@ impl Term {
         self.send(&if marked { format!("\x1b[200~{text}\x1b[201~") } else { text })
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        match &self.child {
+            Proc::Local(child) => child.process_id(),
+            Proc::Remote(..) => None,
+        }
+    }
+
     pub fn exited(&mut self) -> bool {
         match &mut self.child {
             Proc::Local(child) => matches!(child.try_wait(), Ok(Some(_))),

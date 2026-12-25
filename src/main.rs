@@ -1,6 +1,7 @@
 mod app;
 mod credit;
 mod harness;
+mod killed;
 mod model;
 mod over;
 mod pane;
@@ -30,7 +31,7 @@ use scenario::{Act, Scenario, Turn, Want};
 use term::{Term, ENTER, ESC};
 
 const USAGE: &str =
-    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|fork|remote|account|remote-control|two|tmux|screen|wsl|ssh|mosh|ssh-tmux|ssh-screen|ssh-shared|wsl-ssh] [--work DIR] [--save DIR] [--real-home] [--window] [--quick]";
+    "usage: lab run <harness or app> [version|latest|N.x] --kairosd PATH [--scenario basic|plain|queued|subagent|fork|killed|remote|account|t3-resume|remote-control|two|tmux|screen|wsl|ssh|mosh|ssh-tmux|ssh-screen|ssh-shared|wsl-ssh] [--work DIR] [--save DIR] [--real-home] [--window] [--quick]";
 /// Set on a developer's machine or in CI, they would point the harness and kairosd away from the run's own home.
 const STRAY_ENV: &[&str] = &["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
@@ -1310,6 +1311,9 @@ fn run() -> Result<bool> {
     }
     if args.scenario == "two" {
         return two::run(h, &args);
+    }
+    if args.scenario == "killed" {
+        return killed::run(h, &args);
     }
     let in_wsl = ["wsl", "wsl-ssh"].contains(&args.scenario.as_str());
     if in_wsl {

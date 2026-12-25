@@ -1869,6 +1869,171 @@ fn account_used(own: &Path, scenario: &Scenario) -> Vec<String> {
 /// VS Code's message box is an editor whose own text area is a sliver at the cursor.
 const VSCODE_COMPOSER: &str = "[...document.querySelectorAll('.interactive-input-editor')].find(e => e.getBoundingClientRect().width > 0)";
 
+fn log_rollout_prompts(path: &Path) {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    for (idx, line) in text.lines().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let ty = v["type"].as_str().unwrap_or("");
+        let pt = v["payload"]["type"].as_str().unwrap_or("");
+        if ty == "event_msg" && pt == "user_message" {
+            let ts = v["timestamp"].as_str().unwrap_or("");
+            let id = &v["payload"]["client_id"];
+            let len = v["payload"]["message"].as_str().map_or(0, str::len);
+            println!("lab: rollout line {idx} user_message ts={ts} client_id={id} len={len}");
+        } else if ty == "event_msg" && pt == "item_completed" && v["payload"]["item"]["type"] == "UserMessage" {
+            let ts = v["timestamp"].as_str().unwrap_or("");
+            let id = &v["payload"]["item"]["client_id"];
+            let len = v["payload"]["item"]["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).map(str::len).sum::<usize>();
+            println!("lab: rollout line {idx} UserMessage ts={ts} client_id={id} len={len}");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stop_matching(needles: &[String]) {
+    let me = std::process::id();
+    let list = |needles: &[String]| -> Vec<u32> {
+        let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,args="]).output() else { return Vec::new() };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let (pid, args) = line.split_once(char::is_whitespace)?;
+                let pid: u32 = pid.parse().ok()?;
+                (pid != me && needles.iter().any(|n| args.contains(n.as_str()))).then_some(pid)
+            })
+            .collect()
+    };
+    let pids = list(needles);
+    if !pids.is_empty() {
+        let _ = Command::new("kill").args(pids.iter().map(u32::to_string)).status();
+        sleep(Duration::from_secs(1));
+    }
+    let left = list(needles);
+    if !left.is_empty() {
+        let _ = Command::new("kill").arg("-9").args(left.iter().map(u32::to_string)).status();
+    }
+}
+
+fn stop_app_tree(exe: &Path, app_id: &str, child_pid: u32, cli: &Path, tools: &Path, bin_dir: &Path, home: &Path) {
+    let Some(folder) = exe.parent() else { return };
+    let harness = cli.ancestors().find(|a| a.parent() == Some(tools)).unwrap_or(bin_dir);
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child_pid.to_string()]).output();
+        if app_id == "codex-app" {
+            // Started by its alias, so the app may not be the lab's own child.
+            let _ = Command::new("taskkill").args(["/T", "/F", "/IM", "ChatGPT.exe"]).output();
+        }
+        // What the tree missed, like a helper whose parent quit first. A codex left running holds files in ~/.codex,
+        // the real home's on Windows, and the next run there can't clear it.
+        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), codex_package()]);
+    }
+    #[cfg(unix)]
+    {
+        let _ = app_id;
+        let _ = Command::new("kill").arg(child_pid.to_string()).status();
+        stop_matching(&[
+            folder.to_string_lossy().into_owned(),
+            harness.to_string_lossy().into_owned(),
+            home.join(".codex").to_string_lossy().into_owned(),
+            home.join(".gemini").join("bin").to_string_lossy().into_owned(),
+            "Claude-3p/claude-code".to_string(),
+        ]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_t3_resume(
+    page: &mut Page,
+    scenario: &Scenario,
+    turns: &mut Turns,
+    h: &harness::Harness,
+    exe: &Path,
+    app_id: &str,
+    child_pid: u32,
+    cli: &Path,
+    tools: &Path,
+    bin_dir: &Path,
+    p: &crate::Place,
+    env: &[(String, String)],
+) -> Result<(String, PathBuf)> {
+    let page = std::cell::RefCell::new(page);
+    let send = |prompt: &str| -> Result<()> {
+        let mut page = page.borrow_mut();
+        page.click_at(COMPOSER, "the message box")?;
+        page.type_text(prompt)?;
+        sleep(Duration::from_millis(400));
+        page.key("Enter")
+    };
+    turns.take(0, &scenario.turns[0], send, || page.borrow_mut().text().unwrap_or_default())?;
+    sleep(Duration::from_secs(6));
+    let codex_home = p.home.join(".codex");
+    if let Ok(settings) = fs::read_to_string(p.home.join(".t3").join("userdata").join("settings.json")) {
+        println!("lab: t3 settings.json bytes={}", settings.len());
+    }
+    let rollouts = crate::killed::find_rollouts(&p.home);
+    let rollout = rollouts.into_iter().max_by_key(|r| fs::metadata(r).and_then(|m| m.modified()).ok()).context("T3 Code left no Codex rollout")?;
+    let session_id = crate::killed::rollout_session_id(&rollout).context("T3 Code rollout had no session id")?;
+    println!("lab: t3-resume session_id={session_id} codex_home={} rollout={}", codex_home.display(), rollout.display());
+    log_rollout_prompts(&rollout);
+
+    turns.person.busy(false);
+    stop_app_tree(exe, app_id, child_pid, cli, tools, bin_dir, &p.home);
+    sleep(Duration::from_secs(3));
+    #[cfg(unix)]
+    if let Ok(o) = Command::new("pgrep").args(["-lf"]).arg(p.home.join(".codex")).output() {
+        let left = String::from_utf8_lossy(&o.stdout);
+        if !left.trim().is_empty() {
+            println!("lab: t3-resume codex still running after stop: {}", left.trim());
+            let _ = Command::new("pkill").args(["-9", "-f"]).arg(p.home.join(".codex")).status();
+            sleep(Duration::from_secs(1));
+        }
+    }
+
+    let mut resume_env = env.to_vec();
+    resume_env.push(("CODEX_HOME".to_string(), codex_home.to_string_lossy().into_owned()));
+    let args = vec!["resume".to_string(), session_id.clone()];
+    let mut term = Term::spawn(crate::command(cli, &args, &p.project, &p.home, &resume_env), &p.run.join("pty.raw"))?;
+    let mut hands = crate::Hands::new(turns.person);
+    let drove = (|| -> Result<()> {
+        crate::ready(h, &mut term, &mut hands)?;
+        sleep(Duration::from_secs(1));
+        turns.person.busy(true);
+        turns.model.arm(1);
+        term.type_text(scenario.turns[1].prompt)?;
+        sleep(Duration::from_millis(400));
+        turns.person.busy(false);
+        turns.person.press();
+        term.send(crate::term::ENTER)?;
+        let until = Instant::now() + Duration::from_secs(300);
+        while !turns.model.said(1) {
+            if term.exited() {
+                bail!("codex resume quit during turn 2. Screen:\n{}", term.screen());
+            }
+            if Instant::now() > until {
+                bail!("turn 2 in codex resume never finished. Screen:\n{}", term.screen());
+            }
+            let (screen, still) = hands.look(&mut term, h.during)?;
+            if still > Duration::from_secs(20) && !screen.contains("Waiting for startup") {
+                println!("lab: turn 2: Codex didn't send it, pressed Enter again");
+                turns.person.press();
+                term.send(crate::term::ENTER)?;
+                hands.since = Instant::now();
+            }
+            sleep(Duration::from_millis(200));
+        }
+        turns.person.busy(true);
+        sleep(Duration::from_secs(4));
+        Ok(())
+    })();
+    let _ = fs::write(p.run.join("screen.txt"), term.screen());
+    term.kill();
+    drove?;
+    log_rollout_prompts(&rollout);
+    Ok((session_id, rollout))
+}
+
 fn drive(page: &mut Page, composer: &str, scenario: &Scenario, turns: &mut Turns) -> Result<()> {
     let page = std::cell::RefCell::new(page);
     let (person, image) = (turns.person.clone(), turns.image.to_path_buf());
@@ -2025,12 +2190,14 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let scenario = Arc::new(match args.scenario.as_str() {
         "remote" if t3 => scenario::remote(),
         "account" if t3 && app.id != "t3code-opencode" => scenario::account(),
+        "t3-resume" if app.id == "t3code-codex" => scenario::t3_resume(),
         "image" if t3 || ["opencode-desktop", "antigravity-app"].contains(&app.id) => scenario::image(),
         "basic" => scenario::app(),
         other => bail!("{} has no scenario {other:?}", app.id),
     });
     let from_elsewhere = scenario.name == "remote";
-    let model = if from_elsewhere { Model::by_text(scenario.clone(), p.project.clone())? } else { Model::start(scenario.clone(), p.project.clone())? };
+    let t3_resume = scenario.name == "t3-resume";
+    let model = if from_elsewhere || t3_resume { Model::by_text(scenario.clone(), p.project.clone())? } else { Model::start(scenario.clone(), p.project.clone())? };
     let url = format!("http://127.0.0.1:{}", model.port);
     eprintln!("lab: {} {version}, scenario {}, run folder {}", app.id, scenario.name, p.run.display());
 
@@ -2099,7 +2266,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         let _ = fs::remove_dir_all(&own);
         before_account(h, &cli, &p, &launch.env, &url, &own)?;
     }
-    let (mut elsewhere, mut blank) = (None, Vec::new());
+    let (mut elsewhere, mut blank, mut resumed) = (None, Vec::new(), None);
     let log = || OpenOptions::new().create(true).append(true).open(p.run.join("app.log"));
     match app.drive {
         // The Codex app opens a new thread in the folder after --open-project.
@@ -2200,6 +2367,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
             let r = start(&mut page).and_then(|()| match scenario.name {
                 "remote" => drive_remote(&mut page, &scenario, &mut turns, &exe, &p.home).map(|r| elsewhere = Some(r)),
                 "account" => drive_account(&mut page, &scenario, &mut turns, &exe, &p.home, if h.id == "codex" { "codex" } else { "claudeAgent" }, &own).map(|b| blank.push(b)),
+                "t3-resume" => drive_t3_resume(&mut page, &scenario, &mut turns, h, &exe, app.id, child.id(), &cli, &tools, &bin_dir, &p, &launch.env).map(|r| resumed = Some(r)),
                 _ => drive(&mut page, COMPOSER, &scenario, &mut turns),
             });
             if r.is_err() {
@@ -2258,7 +2426,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     let done_at = crate::now();
     // Readers look every 3 s and saves are batched for 2 s.
     sleep(Duration::from_secs(8));
-    if drove.is_ok() && args.window {
+    if drove.is_ok() && args.window && !t3_resume {
         // Still reading the last reply until kairosd writes down the minute.
         let until = Instant::now() + Duration::from_secs(65);
         while Instant::now() < until && !crate::events(&p.kd)?.iter().any(|e| e["kind"] == "present" && e["ts"].as_f64().is_some_and(|t| t > done_at)) {
@@ -2304,25 +2472,7 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
     }
     person.busy(false);
     // Electron's helpers and the harness it started all run from the app's own folder.
-    let folder = exe.parent().context("the app has no folder")?;
-    if cfg!(windows) {
-        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).output();
-        if app.id == "codex-app" {
-            // Started by its alias, so the app may not be the lab's own child.
-            let _ = Command::new("taskkill").args(["/T", "/F", "/IM", "ChatGPT.exe"]).output();
-        }
-        // What the tree missed, like a helper whose parent quit first. A codex left running holds files in ~/.codex,
-        // the real home's on Windows, and the next run there can't clear it.
-        let harness = cli.ancestors().find(|a| a.parent() == Some(tools.as_path())).unwrap_or(&bin_dir);
-        stop_under(&[format!("{}\\", folder.display()), format!("{}\\", harness.display()), codex_package()]);
-    } else {
-        let _ = Command::new("pkill").arg("-f").arg(folder).status();
-        // The agent's server the app started from the harness's own folder, or agy from the run's home.
-        let _ = Command::new("pkill").arg("-f").arg(&bin_dir).status();
-        let _ = Command::new("pkill").arg("-f").arg(p.home.join(".gemini").join("bin")).status();
-        // The Claude Code Claude desktop downloaded for itself.
-        let _ = Command::new("pkill").arg("-f").arg("Claude-3p/claude-code").status();
-    }
+    stop_app_tree(&exe, app.id, child.id(), &cli, &tools, &bin_dir, &p.home);
     if app.id == "claude-desktop" {
         claude_policy_off();
     }
@@ -2381,8 +2531,33 @@ pub fn run(app: &App, args: &Args) -> Result<bool> {
         problems.extend(wrong);
         notes.extend(said);
     }
+    if let Some((session_id, _)) = &resumed {
+        let prompts: Vec<&Value> = mine.iter().filter(|e| e["kind"] == "prompt").collect();
+        for e in &mine {
+            if e["session"].as_str() != Some(session_id.as_str()) {
+                problems.push(format!("event {} has session {}, expected {session_id}", e["kind"], e["session"]));
+            }
+        }
+        if let Some(p0) = prompts.first() {
+            println!("lab: t3-resume turn 1 prompt: via={} sent_from={} session={}", p0["via"], p0["sent_from"], p0["session"]);
+        }
+        if let Some(p1) = prompts.get(1) {
+            println!("lab: t3-resume turn 2 prompt: via={} sent_from={} session={}", p1["via"], p1["sent_from"], p1["session"]);
+            if !p1["via"].is_null() || !p1["sent_from"].is_null() {
+                problems.push(format!("turn 2 in codex resume has [via, sent_from] = [{}, {}], expected [null, null]", p1["via"], p1["sent_from"]));
+            }
+        }
+        let mut credit_problems = Vec::new();
+        let _ = credit::read(&p.kd, &mut credit_problems)?;
+        problems.extend(credit_problems);
+        for e in all.iter().filter(|e| e["kind"] == "focus") {
+            println!("lab: focus ts={} class={} app={} project={}", e["ts"], e["class"], e["app"], e["project"]);
+        }
+    }
     let mut summary = None;
-    if args.window {
+    if args.window && t3_resume {
+        problems.extend(typed_in(&all, h.id));
+    } else if args.window {
         let window = if matches!(app.drive, Drive::Chat | Drive::Panel) { "editor" } else { "agent_app" };
         // macOS gives kairosd no window titles, and the Antigravity app's title is all that names its project. Its time
         // still goes to the project through the prompts it sent, which credit::check sees.

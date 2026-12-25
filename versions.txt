@@ -71,3 +71,5 @@ antigravity-app latest image
 t3code-opencode latest image
 t3code latest image
 t3code-codex latest image
+codex latest killed
+t3code-codex latest t3-resume
