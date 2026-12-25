@@ -23,6 +23,9 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_error: Option<String>,
     pub today_secs: f64,
+    /// Most time first, for the tray.
+    #[serde(skip)]
+    pub today_projects: Vec<(String, f64)>,
     pub paused_until: Option<f64>,
     pub username: Option<String>,
     pub server: Option<String>,

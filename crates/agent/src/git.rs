@@ -535,7 +535,8 @@ impl Git {
     fn repo_filters(&self, root: &Path) -> bool {
         let set = |scope: &[&str]| {
             let args = [&["config", "--includes"], scope, &["--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$"]].concat();
-            self.run(Some(root), &args, Buf::default()).is_ok_and(|b| !b.data.is_empty())
+            // Git exits with 1 when there are none. Without an answer there may be some.
+            self.run(Some(root), &args, Buf::default()).map_or_else(|e| !matches!(e, Fail::Exit), |b| !b.data.is_empty())
         };
         set(&[]) && (set(&["--local"]) || set(&["--worktree"]))
     }
