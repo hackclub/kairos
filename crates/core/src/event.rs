@@ -193,7 +193,7 @@ pub const SKIPPED_KINDS: [&str; 10] = [
     "thread:subagent",
     "thread:guardian_review",
     "thread:memory_consolidation",
-    "thread:tui_side_chat",
+    "thread:voice_chat",
     "thread:other",
     "source:exec",
     "source:custom",

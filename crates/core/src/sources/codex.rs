@@ -72,6 +72,8 @@ struct Turn {
     // A forked subagent's rollout starts with its own session_meta, then copies the parent's history, the parent's
     // session_meta too. The first one says whose rollout it is.
     meta_id: Option<String>,
+    // In a turn copied from the thread this one was forked from. Its lines have the fork's time.
+    copied: bool,
     // Codex's lock on the thread was seen while the turn ran, and since when it's gone.
     locked: bool,
     gone: Option<f64>,
@@ -186,7 +188,7 @@ impl Turn {
         // An object source is a subagent or Codex's own work, except ChatGPT's and Atlas's front ends, which Codex counts
         // among people's sessions (rollout INTERACTIVE_SESSION_SOURCES).
         let front_end = |s: &Value| matches!(s.get("custom").and_then(Value::as_str), Some("chatgpt" | "atlas"));
-        let thread = p.get("thread_source").and_then(Value::as_str).filter(|s| *s != "user");
+        let thread = p.get("thread_source").and_then(Value::as_str).filter(|s| !matches!(*s, "user" | "tui_side_chat"));
         let other = source.filter(|s| (s.is_object() && !front_end(s)) || s.as_str() == Some("exec"));
         self.skip = thread.map(thread_kind).or_else(|| other.map(source_kind));
         if let Some(id) = id {
@@ -348,6 +350,12 @@ fn source_kind(source: &Value) -> &'static str {
         Some("subagent") => "source:subagent",
         _ => "source:other",
     }
+}
+
+// Ids start with the time they were made (UUIDv7), and a copied turn keeps its own.
+fn made_before(turn: &str, session: &str) -> bool {
+    let v7 = |id: &str| plain_uuid(id) && id.as_bytes()[14] == b'7';
+    v7(turn) && v7(session) && turn[..13] < session[..13]
 }
 
 fn plain_uuid(id: &str) -> bool {
@@ -545,6 +553,12 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
     let pt = p.get("type").and_then(Value::as_str).unwrap_or("");
     if ty == "session_meta" {
         t.meta(p);
+        return;
+    }
+    if (ty, pt) == ("event_msg", "task_started") {
+        t.copied = p.get("turn_id").and_then(Value::as_str).is_some_and(|id| made_before(id, &t.session));
+    }
+    if t.copied {
         return;
     }
     agent_work(t, ts, ty, p, out);
@@ -1083,7 +1097,7 @@ mod tests {
             ("b", r#""source":{"custom":"acme-secret"}"#),
             ("c", r#""source":{"subagent":{"other":"hidden-name"}}"#),
             ("d", r#""source":"cli","thread_source":"my-private-feature""#),
-            ("e", r#""source":"cli","thread_source":"tui_side_chat""#),
+            ("e", r#""source":"vscode","thread_source":"voice_chat""#),
             ("f", spawned),
             ("g", r#""source":{"internal":"guardian"}"#),
             ("h", r#""source":{"surprise":"acme-secret"}"#),
@@ -1109,7 +1123,7 @@ mod tests {
                 ("thread:memory_consolidation", 1),
                 ("thread:other", 1),
                 ("thread:subagent", 1),
-                ("thread:tui_side_chat", 1),
+                ("thread:voice_chat", 1),
             ]
         );
         assert!(health.skipped.keys().all(|k| SKIPPED_KINDS.contains(&k.as_str())));
@@ -1647,6 +1661,27 @@ mod tests {
         assert_eq!(edits(&out), [("/w/p/b.rs".to_string(), 2, 0)]);
         assert!(matches!(&out[0].kind, Kind::AgentEdit { session, .. } if session == "f1"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // What Codex 0.140 writes for `/fork` and `/side`: the parent's turns, with their own ids and the fork's time. Since
+    // 0.155 a fork only points at them.
+    #[test]
+    fn a_fork_or_side_chat_counts_its_own_prompt_and_not_the_ones_it_copied() {
+        let (parent, fork) = ("01a2ac37-9500-77f2-95d4-6bec1bb0f871", "01a2ac37-ad05-7ef1-bbe3-73a17fb1b1b9");
+        let (old, own) = ("01a2ac37-9528-7780-b17e-5e21a5d8d54e", "01a2ac37-b91a-7c92-bdd9-eb131f3448d5");
+        let patch = item(r#"{"id":"fc1","type":"FileChange","status":"completed","changes":{"/w/p/b.rs":{"type":"add","content":"x\ny\n"}}}"#);
+        for from in ["user", "tui_side_chat"] {
+            let meta = META.replace("\"s1\"", &format!("\"{fork}\"")).replace("\"user\"", &format!("\"{from}\""));
+            let theirs = META.replace("\"s1\"", &format!("\"{parent}\""));
+            let start = |id: &str| START.replace("\"t1\"", &format!("\"{id}\""));
+            let (copy, mine) = (start(old), start(own));
+            let copied = run(&[&meta, &theirs, &copy, CTX, USER, &patch, FINAL, DONE]);
+            assert!(copied.is_empty(), "{from}: {copied:?}");
+            let all = run(&[&meta, &theirs, &copy, CTX, USER, &patch, FINAL, DONE, &mine, CTX, USER, FINAL, DONE]);
+            assert_eq!(names(&all), ["prompt", "reply_done"], "{from}");
+            assert_eq!(all[0].kind.session(), Some(fork));
+            assert_eq!(names(&run(&[&meta, &mine, CTX, USER, FINAL, DONE])), ["prompt", "reply_done"], "{from}, pointing at the parent");
+        }
     }
 
     const ASK: &str = r#"{"timestamp":"2026-11-19T10:00:10Z","type":"response_item","payload":{"type":"function_call","name":"request_user_input","arguments":"{\"questions\":[{\"header\":\"Scope\",\"id\":\"scope\",\"question\":\"Which parser should I fix first?\",\"options\":[{\"label\":\"Lexer\",\"description\":\"Fix the lexer\"}]}]}","call_id":"c1"}}"#;
