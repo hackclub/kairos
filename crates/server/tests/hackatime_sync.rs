@@ -33,6 +33,9 @@ struct Fake {
     /// 0 answers normally. 1 turns the first beat of each batch down. Anything else is sent back as the status.
     bulk: AtomicU16,
     revoked: AtomicU16,
+    /// Whose Hackatime account signs in, "U0TEST" (the browser's own) when empty.
+    slack: Mutex<String>,
+    me_down: AtomicU16,
     reported: Mutex<Vec<(String, f64)>>,
 }
 
@@ -57,11 +60,16 @@ async fn token(State(f): State<Shared>, Form(form): Form<HashMap<String, String>
     Json(json!({ "access_token": ACCESS, "token_type": "Bearer", "scope": "profile read", "created_at": 1 })).into_response()
 }
 
-async fn me(h: HeaderMap) -> Response {
+async fn me(State(f): State<Shared>, h: HeaderMap) -> Response {
     if bearer(&h) != ACCESS {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(json!({ "id": 4242, "emails": ["kid@example.com"], "slack_id": "UKID00001" })).into_response()
+    if f.me_down.load(Ordering::SeqCst) != 0 {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let slack = f.slack.lock().unwrap().clone();
+    let slack = if slack.is_empty() { "U0TEST".to_string() } else { slack };
+    Json(json!({ "id": 4242, "emails": ["kid@example.com"], "slack_id": slack })).into_response()
 }
 
 async fn api_keys(State(f): State<Shared>, h: HeaderMap) -> Response {
@@ -170,7 +178,7 @@ async fn link(app: &TestApp, uid: i64) {
         .get()
         .await
         .unwrap()
-        .execute("INSERT INTO hackatime_links (user_id, token_enc, hackatime_user_id) VALUES ($1, $2, 4242)", &[&uid, &sealed])
+        .execute("INSERT INTO hackatime_links (user_id, token_enc, hackatime_user_id) VALUES ($1, $2, $3)", &[&uid, &sealed, &(4242 + uid)])
         .await
         .unwrap();
 }
@@ -300,6 +308,43 @@ async fn another_persons_state_an_old_one_and_a_cancelled_one_connect_nothing() 
     let wrong = ada.get(&format!("/settings/hackatime/callback?code=never-issued&state={}", state_of(&go.location()))).await;
     assert_eq!(wrong.status, StatusCode::BAD_GATEWAY);
     assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links").await, 0);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn only_the_persons_own_hackatime_account_connects() {
+    let (app, f) = setup().await;
+    let (mut b, me) = signed_in(&app).await;
+    let mut connect = async |code: &str| {
+        let q = query_of(&b.get("/settings/hackatime/connect").await.location());
+        f.codes.lock().unwrap().insert(code.into(), q["code_challenge"].clone());
+        b.get(&format!("/settings/hackatime/callback?code={code}&state={}", q["state"])).await
+    };
+
+    *f.slack.lock().unwrap() = "U0FRIEND".into();
+    let r = connect("friends").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("That Hackatime account is on another Slack account."), "{}", r.body);
+    f.slack.lock().unwrap().clear();
+
+    f.me_down.store(1, Ordering::SeqCst);
+    assert_eq!(connect("no-answer").await.status, StatusCode::BAD_GATEWAY, "whose account it is has to be known");
+    f.me_down.store(0, Ordering::SeqCst);
+
+    app.exec("UPDATE users SET slack_id = NULL").await;
+    let r = connect("no-slack").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("Join the Hack Club Slack"), "{}", r.body);
+    app.exec("UPDATE users SET slack_id = 'U0TEST'").await;
+
+    app.exec("INSERT INTO users (hca_sub, username) VALUES ('second', 'second')").await;
+    app.exec("INSERT INTO hackatime_links (user_id, token_enc, hackatime_user_id) SELECT id, 'x', 4242 FROM users WHERE username = 'second'").await;
+    assert_eq!(connect("taken").await.status, StatusCode::BAD_REQUEST, "one Hackatime account goes with one Kairos account");
+    assert_eq!(row_count(&app, "SELECT count(*) FROM hackatime_links").await, 1);
+    app.exec("DELETE FROM hackatime_links").await;
+
+    assert_eq!(connect("own").await.status, StatusCode::SEE_OTHER);
+    assert_eq!(row_count(&app, &format!("SELECT count(*) FROM hackatime_links WHERE user_id = {} AND hackatime_user_id = 4242", me.uid)).await, 1);
     app.finish().await;
 }
 

@@ -17,6 +17,8 @@ use crate::St;
 
 const FLOW_SECS: f64 = 600.0;
 const SCOPE: &str = "profile read";
+const NO_SLACK: &str = "Hackatime needs a Slack account. Join the Hack Club Slack, sign in to Kairos again, then connect Hackatime.";
+const NOT_YOURS: &str = "That Hackatime account is on another Slack account. Sign in to Hackatime with the Slack account you use here.";
 
 fn off() -> crate::util::AppError {
     err(StatusCode::NOT_FOUND, "not found")
@@ -104,22 +106,38 @@ pub async fn callback(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Que
         return bad(StatusCode::BAD_REQUEST, "Hackatime sign-in failed. Try again in a minute.").await;
     };
     let (verifier, project, next): (String, Option<String>, Option<String>) = (flow.get(0), flow.get(1), flow.get(2));
-    let token = match sync::exchange(&st, &code, &verifier).await {
+    let signed_in = async {
+        let token = sync::exchange(&st, &code, &verifier).await?;
+        let account = sync::me(&st, &token).await?;
+        anyhow::Ok((token, account))
+    };
+    let (token, account) = match signed_in.await {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = format!("{e:#}"), "hackatime sign-in failed");
             return bad(StatusCode::BAD_GATEWAY, "Hackatime sign-in failed. Try again in a minute.").await;
         }
     };
-    let hackatime_id = sync::me(&st, &token).await;
     let sealed = sync::seal(key, s.user.id, &token)?;
     let mut c = st.pool.get().await?;
     let tx = c.transaction().await?;
+    let slack_id: Option<String> = tx.query_one("SELECT slack_id FROM users WHERE id = $1", &[&s.user.id]).await?.get(0);
+    let taken = tx.query_opt("SELECT 1 FROM hackatime_links WHERE hackatime_user_id = $1 AND user_id <> $2", &[&account.id, &s.user.id]).await?.is_some();
+    let refused = match &slack_id {
+        None => Some(NO_SLACK),
+        Some(_) if slack_id != account.slack_id || taken => Some(NOT_YOURS),
+        Some(_) => None,
+    };
+    if let Some(msg) = refused {
+        drop(tx);
+        drop(c);
+        return bad(StatusCode::BAD_REQUEST, msg).await;
+    }
     tx.execute(
         "INSERT INTO hackatime_links (user_id, token_enc, hackatime_user_id) VALUES ($1, $2, $3)
          ON CONFLICT (user_id) DO UPDATE SET token_enc = EXCLUDED.token_enc, hackatime_user_id = EXCLUDED.hackatime_user_id,
             linked_at = now(), broken_at = NULL, last_error = NULL, checked_at = NULL",
-        &[&s.user.id, &sealed, &hackatime_id],
+        &[&s.user.id, &sealed, &account.id],
     )
     .await?;
     if let Some(p) = &project {

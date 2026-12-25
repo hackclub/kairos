@@ -407,10 +407,16 @@ pub async fn exchange(st: &St, code: &str, verifier: &str) -> Result<String> {
     body.get("access_token").and_then(Value::as_str).map(str::to_string).ok_or_else(|| anyhow!("hackatime sent no access token"))
 }
 
-/// Hackatime's id for the person, when it will say. Nothing else of the profile is read.
-pub async fn me(st: &St, token: &str) -> Option<i64> {
-    let body = answer(st.http.get(format!("{}/api/v1/authenticated/me", st.config.hackatime_url)).bearer_auth(token)).await.ok()?;
-    body.get("id").and_then(Value::as_i64)
+pub struct Account {
+    pub id: i64,
+    pub slack_id: Option<String>,
+}
+
+/// Whose Hackatime account the token is for. Nothing else of the profile is read.
+pub async fn me(st: &St, token: &str) -> Result<Account> {
+    let body = answer(st.http.get(format!("{}/api/v1/authenticated/me", st.config.hackatime_url)).bearer_auth(token)).await.map_err(fail_text)?;
+    let id = body.get("id").and_then(Value::as_i64).ok_or_else(|| anyhow!("hackatime sent no account id"))?;
+    Ok(Account { id, slack_id: body.get("slack_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) })
 }
 
 async fn api_key(st: &St, token: &str) -> Result<String, Fail> {
