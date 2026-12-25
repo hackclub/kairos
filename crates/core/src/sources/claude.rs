@@ -789,7 +789,7 @@ fn queued_prompt(e: &Value) -> Option<(String, bool)> {
             .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|b| b.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
-            .join("\n"),
+            .join(" "),
         _ => return None,
     };
     Some((text, human))
@@ -1418,6 +1418,19 @@ mod tests {
         assert_eq!(1_795_082_390.5 - ts, -9.5);
         assert_eq!(sent(r#""promptSource":"typed","#), None);
         assert_eq!(sent(r#""promptSource":"typed","sentAtMs":1795082400000,"#), None, "not before it was logged");
+    }
+
+    #[test]
+    fn a_queued_prompt_in_two_blocks_is_shaped_like_a_typed_one() {
+        let blocks = r#"[{"type":"text","text":"please fix the failing"},{"type":"text","text":"parser test now"},{"type":"image","source":{"type":"base64","data":"AAAA"}}]"#;
+        let typed = P.replace(r#""please fix the failing parser test now""#, blocks);
+        let queued = format!(r#"{{"type":"attachment","sessionId":"s1","timestamp":"2026-11-19T10:00:07Z","attachment":{{"type":"queued_command","prompt":{blocks},"commandMode":"prompt","origin":{{"kind":"human"}}}}}}"#);
+        let lines = |l: &str| run(&[l]).into_iter().find_map(|f| match f.kind {
+            Kind::Prompt { shape, .. } => shape.map(|s| s.lines),
+            _ => None,
+        });
+        assert_eq!(lines(&typed), Some(1));
+        assert_eq!(lines(&queued), Some(1));
     }
 
     #[test]

@@ -48,31 +48,7 @@ impl History {
 
     pub fn refresh(&mut self) {
         for path in &self.files {
-            let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { continue };
-            let (start, partial) = match self.offsets.get(path) {
-                Some(&o) if o <= len => (o, false),
-                _ => (len.saturating_sub(BACKLOG), len > BACKLOG),
-            };
-            if start == len {
-                self.offsets.insert(path.clone(), len);
-                continue;
-            }
-            let Ok(mut f) = File::open(path) else { continue };
-            let mut buf = Vec::new();
-            if f.seek(SeekFrom::Start(start)).is_err() || f.take(len - start).read_to_end(&mut buf).is_err() {
-                continue;
-            }
-            let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
-                self.offsets.insert(path.clone(), start);
-                continue;
-            };
-            let text = String::from_utf8_lossy(&buf[..end]);
-            let mut lines = text.lines();
-            if partial {
-                lines.next();
-            }
-            self.entries.extend(lines.filter_map(entry));
-            self.offsets.insert(path.clone(), start + end as u64 + 1);
+            self.entries.extend(appended(path, &mut self.offsets).lines().filter_map(entry));
         }
         while self.entries.len() > KEEP {
             self.entries.pop_front();
@@ -104,6 +80,34 @@ impl History {
         let words = u32::try_from(pasted).unwrap_or(u32::MAX);
         Some(Shape { marked: Some(Marked { pastes: e.pastes, words }), ..e.typed.clone() })
     }
+}
+
+// The whole lines added to a history file since the last call, from a little way back the first time.
+pub(super) fn appended(path: &Path, offsets: &mut HashMap<PathBuf, u64>) -> String {
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return String::new() };
+    let (start, partial) = match offsets.get(path) {
+        Some(&o) if o <= len => (o, false),
+        _ => (len.saturating_sub(BACKLOG), len > BACKLOG),
+    };
+    if start == len {
+        offsets.insert(path.to_path_buf(), len);
+        return String::new();
+    }
+    let Ok(mut f) = File::open(path) else { return String::new() };
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.take(len - start).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
+        offsets.insert(path.to_path_buf(), start);
+        return String::new();
+    };
+    offsets.insert(path.to_path_buf(), start + end as u64 + 1);
+    let mut from = 0;
+    if partial {
+        from = buf.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+    }
+    String::from_utf8_lossy(&buf[from..=end]).into_owned()
 }
 
 fn entry(line: &str) -> Option<Entry> {

@@ -23,6 +23,7 @@ const HISTORY_SLACK: f64 = 3.0;
 // Steps wait this long before they are read, so the prompt history and subagent markers that are
 // written just after a transcript line are there when it is classified.
 const SETTLE: f64 = 5.0;
+const STALE_WAKE: f64 = 300.0;
 // Set on a line that showed up while the reader was already watching its file, to when it was read.
 const SEEN: &str = "_kairos_seen";
 const OFFSET: &str = "_kairos_offset";
@@ -564,9 +565,23 @@ fn created(c: &mut Conv, rest: &str, ts: f64, out: &mut Vec<Found>) {
         let named = rest.split_whitespace().next().and_then(uri_path).map(|p| p.to_string_lossy().into_owned());
         named.and_then(|path| c.writes.iter().position(|w| w.0 == path))
     };
-    if let Some((path, Some(n))) = at.and_then(|i| c.writes.remove(i)) {
-        work::edit(ts, c.cwd.as_deref(), &c.id, &path, (n, 0), out);
+    match at.and_then(|i| c.writes.remove(i)) {
+        Some((path, Some(n))) => work::edit(ts, c.cwd.as_deref(), &c.id, &path, (n, 0), out),
+        // What an overwrite replaced is unknown, so no lines, but the save of this file was still the agent's.
+        Some((path, None)) => {
+            let kind = Kind::AgentEdit { session: c.id.clone(), path, added: 0, removed: 0 };
+            out.push(Found { ts, cwd: c.cwd.clone(), kind });
+        }
+        None => {}
     }
+}
+
+// "The subagent <role> subagent (<type>) with id \"<id>\" encountered an error and has either stopped or failed to start
+// execution: <why>"
+fn failed_subagent(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once(" content=The subagent ")?;
+    let (id, rest) = rest.split_once(" with id \"")?.1.split_once('"')?;
+    rest.starts_with(" encountered an error and has either stopped").then_some(id)
 }
 
 fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mut HashMap<i64, bool>, out: &mut Vec<Found>) {
@@ -654,6 +669,12 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
                 if let Some((id, _)) = message.split_once(" content=Subagent ").and_then(|(_, s)| s.split_once(" has gone idle.")) {
                     c.waiting.remove(id);
                 }
+                if let Some(id) = failed_subagent(message) {
+                    c.waiting.remove(id);
+                }
+                if message.contains(" content=[Notice] All your subagents and background tasks have been stopped") {
+                    c.waiting.clear();
+                }
             } else {
                 c.waiting.remove(sender);
             }
@@ -668,6 +689,8 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
     }
     if !c.open {
         let Some(at) = c.woke.take() else { return };
+        // The agent answers a wake-up within seconds, so a step long after one it never answered wasn't woken by it.
+        let at = if created - at > STALE_WAKE { created } else { at };
         c.open = true;
         c.reply_words = 0;
         c.tools = 0;
@@ -1545,7 +1568,7 @@ mod tests {
             &step(7, "CODE_ACTION", "DONE", &format!("{STAMP}Created file file:///w/p/over.rs\n")),
             DONE,
         ]);
-        assert_eq!(work(&out), ["c1 /w/p/a.rs +2 -1", "c1 /w/p/new.rs +3 -0"]);
+        assert_eq!(work(&out), ["c1 /w/p/a.rs +2 -1", "c1 /w/p/new.rs +3 -0", "c1 /w/p/over.rs +0 -0"], "what a write replaced isn't known");
         assert_eq!(names(&out).iter().filter(|n| !n.starts_with("agent_")).count(), 2);
     }
 
@@ -1576,7 +1599,7 @@ mod tests {
             &generic(10, "Command exited with code 0.\n\nCommand output:\n[main abc1234] add geo\n 1 file changed\n"),
             DONE,
         ]);
-        assert_eq!(work(&out), ["c1 /w/p/geo.py +3 -0", "c1 /w/p/list.txt +1 -0", "c1 /w/p/geo.py +4 -1", "c1 commit abc1234 in /w/p/sub"]);
+        assert_eq!(work(&out), ["c1 /w/p/geo.py +3 -0", "c1 /w/p/list.txt +1 -0", "c1 /w/p/old.txt +0 -0", "c1 /w/p/geo.py +4 -1", "c1 commit abc1234 in /w/p/sub"]);
         let files = out.iter().find_map(|f| match f.kind {
             Kind::ReplyDone { files_changed, .. } => Some(files_changed),
             _ => None,
@@ -1617,6 +1640,34 @@ mod tests {
         assert_eq!(ends(&one), [done]);
         let two = step(3, "GENERIC", "DONE", &format!("{STAMP}Created the following subagents:\n[{{\"conversationId\":  \"sub-1\"}}, {{\"conversationId\": \"sub-2\"}}]"));
         assert_eq!(ends(&two), [done]);
+    }
+
+    #[test]
+    fn a_subagent_that_failed_or_was_stopped_holds_nothing_up() {
+        let created = step(3, "GENERIC", "DONE", &format!("{STAMP}Created the following subagent:\n{{\n  \"conversationId\": \"sub-1\"\n}}"));
+        let waits = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:00:10Z","content":"Waiting for it."}"#;
+        let system = |content: &str| {
+            let message = format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T10:00:40Z sender=system priority=MESSAGE_PRIORITY_HIGH content={content}\n</SYSTEM_MESSAGE>");
+            json!({ "step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-11-19T10:00:40Z", "content": message }).to_string()
+        };
+        let ends = |message: &str| -> usize { run(&[USER, &created, waits, message, DONE]).iter().filter(|f| f.kind.name() == "reply_done").count() };
+        let failed = |id: &str| system(&format!(r#"The subagent Reviewer subagent (code_reviewer) with id "{id}" encountered an error and has either stopped or failed to start execution: RESOURCE_EXHAUSTED (code 429): Individual quota reached."#));
+        assert_eq!(ends(&failed("sub-1")), 1);
+        assert_eq!(ends(&failed("sub-2")), 0);
+        let stopped = system("[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message.");
+        assert_eq!(ends(&stopped), 1);
+        assert_eq!(ends(&system("Reminder about your subagents.")), 0);
+    }
+
+    #[test]
+    fn a_step_long_after_an_unanswered_wake_starts_when_it_began() {
+        let waits = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:00:10Z","content":"I will check back."}"#;
+        let wake = r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-19T10:00:40Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T10:00:40Z sender=c1/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished.\n</SYSTEM_MESSAGE>"}"#;
+        let late = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-19T10:30:00Z","content":"Back now."}"#;
+        let at = |l: &str| ts(&serde_json::from_str(l).unwrap()).unwrap();
+        let out = run(&[USER, waits, wake, late]);
+        assert_eq!(names(&out), ["prompt", "reply_done", "agent_start", "reply_done"]);
+        assert_eq!(out[2].ts, at(late));
     }
 
     #[test]

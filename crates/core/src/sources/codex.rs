@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 use walkdir::WalkDir;
 
+use super::claude_history::appended;
 use super::t3code::{woke_thread, Accounts, T3Code};
 use super::tail::now;
 use super::{string_words, uri_path, work, words, Found, Source, Tail};
 use crate::event::{App, Ask, Kind};
 use crate::parse::timestamp;
-use crate::secret::prompt_hash;
+use crate::secret::{digest, prompt_hash};
 use crate::{prompt_shape, prompt_stats};
 
 const IDE_REQUEST: &str = "## My request for Codex:";
@@ -53,6 +54,8 @@ struct Turn {
     // into the same task, so the agent's turn goes on.
     task: bool,
     prompted: bool,
+    // When the last prompt was sent.
+    asked: f64,
     armed: bool,
     open: bool,
     last_ts: f64,
@@ -79,6 +82,46 @@ struct Turn {
 // generations report the same call.
 const DONE_KEPT: usize = 256;
 
+const HISTORY_KEPT: usize = 2000;
+// history.jsonl is stamped in whole seconds, and as close to its rollout line as this unless the prompt waited.
+const HISTORY_SLACK: f64 = 3.0;
+
+// history.jsonl has each prompt from when the terminal's prompt box sent it. One steered into a running turn reaches the
+// rollout only when the agent takes it.
+#[derive(Default)]
+struct History {
+    files: Vec<PathBuf>,
+    offsets: HashMap<PathBuf, u64>,
+    // Each prompt's thread, time and digest.
+    entries: VecDeque<(String, f64, [u8; 32])>,
+}
+
+impl History {
+    fn add(&mut self, sessions: &Path) {
+        self.files.push(sessions.with_file_name("history.jsonl"));
+    }
+
+    fn refresh(&mut self) {
+        for path in &self.files {
+            self.entries.extend(appended(path, &mut self.offsets).lines().filter_map(|line| {
+                let v: Value = serde_json::from_str(line).ok()?;
+                let session = v.get("session_id")?.as_str()?.to_string();
+                Some((session, v.get("ts")?.as_f64()?, digest(v.get("text")?.as_str()?)))
+            }));
+        }
+        while self.entries.len() > HISTORY_KEPT {
+            self.entries.pop_front();
+        }
+    }
+
+    // When a prompt that came at `ts` was typed, where that was a while before and after the one before it.
+    fn sent(&self, session: &str, text: &str, after: f64, ts: f64) -> Option<f64> {
+        let (after, text) = (after.max(ts - 600.0), digest(text));
+        let of = self.entries.iter().filter(|e| e.0 == session && e.1 > after && e.1 < ts - HISTORY_SLACK && e.2 == text);
+        of.map(|e| e.1).min_by(f64::total_cmp)
+    }
+}
+
 // Long enough for another Codex to take the thread over, and for the last lines written to be read.
 const LOCK_GONE: f64 = 180.0;
 
@@ -87,8 +130,8 @@ impl Turn {
         json!({
             "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "armed": self.armed,
             "last_ts": self.last_ts, "reply_words": self.reply_words, "tools": self.tools,
-            "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done,
-            "task": self.task, "prompted": self.prompted, "open": self.open, "locked": self.locked, "left": self.left,
+            "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done, "texts": self.texts,
+            "task": self.task, "prompted": self.prompted, "asked": self.asked, "open": self.open, "locked": self.locked, "left": self.left,
         })
     }
 
@@ -112,8 +155,10 @@ impl Turn {
         };
         t.files = strings("files").into_iter().map(PathBuf::from).collect();
         t.done = strings("done").into();
+        t.texts = v.get("texts").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default();
         t.task = v.get("task").and_then(Value::as_bool).unwrap_or(false);
         t.prompted = v.get("prompted").and_then(Value::as_bool).unwrap_or(false);
+        t.asked = v.get("asked").and_then(Value::as_f64).unwrap_or(t.last_ts);
         t
     }
 
@@ -232,7 +277,8 @@ impl Turn {
         res
     }
 
-    fn prompt(&mut self, ts: f64, text: &str, image: bool, id: Option<&str>, t3: &mut T3Code, out: &mut Vec<Found>) {
+    #[allow(clippy::too_many_arguments)]
+    fn prompt(&mut self, ts: f64, text: &str, image: bool, id: Option<&str>, t3: &mut T3Code, history: &History, out: &mut Vec<Found>) {
         let text = text.split_once(IDE_REQUEST).map_or(text, |(_, r)| r).trim();
         if INJECTED.iter().any(|p| text.starts_with(p)) || (text.is_empty() && !image) {
             return;
@@ -245,7 +291,10 @@ impl Turn {
             return;
         }
         let (words, pasted) = prompt_stats(text);
-        if !(self.task && self.prompted && self.open) {
+        let steered = self.task && self.prompted && self.open;
+        let sent = steered.then(|| history.sent(&self.session, text, self.asked, ts)).flatten();
+        self.asked = sent.unwrap_or(ts);
+        if !steered {
             let last = self.last_ts;
             self.close(last.min(ts), out);
             self.armed = true;
@@ -253,6 +302,7 @@ impl Turn {
             self.reply_words = 0;
             self.tools = 0;
             self.files.clear();
+            self.texts.clear();
             (self.locked, self.gone, self.left) = (false, None, false);
         }
         self.prompted = self.task;
@@ -270,7 +320,7 @@ impl Turn {
                 via: (self.desktop && self.composer).then_some(App::CodexApp),
                 permissions: None,
                 text_hash: prompt_hash(&self.session, text),
-                sent: None,
+                sent,
                 sent_from: None,
             },
         });
@@ -466,7 +516,7 @@ fn agent_work(t: &mut Turn, ts: f64, ty: &str, p: &Value, out: &mut Vec<Found>) 
     }
 }
 
-fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
+fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut Vec<Found>) {
     let Some(ts) = timestamp(e) else { return };
     let Some(p) = e.get("payload") else { return };
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -513,7 +563,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
             (t.task, t.prompted) = (false, false);
         }
         ("event_msg", "user_message") if !t.items => {
-            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, p.get("client_id").and_then(Value::as_str), t3, out);
+            t.prompt(ts, p.get("message").and_then(Value::as_str).unwrap_or(""), false, p.get("client_id").and_then(Value::as_str), t3, history, out);
         }
         ("event_msg", "item_completed") => {
             let Some(item) = p.get("item") else { return };
@@ -528,7 +578,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, out: &mut Vec<Found>) {
                         .filter_map(|c| c.get("text").and_then(Value::as_str))
                         .collect();
                     let image = content.iter().any(|c| c.get("type").and_then(Value::as_str) == Some("image"));
-                    t.prompt(ts, &text.join("\n"), image, item.get("client_id").and_then(Value::as_str), t3, out);
+                    t.prompt(ts, &text.join("\n"), image, item.get("client_id").and_then(Value::as_str), t3, history, out);
                 }
                 Some("FileChange") if t.open => {
                     t.last_ts = ts;
@@ -618,6 +668,7 @@ pub struct Codex {
     accounts: Accounts,
     t3: T3Code,
     t3_prompts: HashMap<String, f64>,
+    history: History,
 }
 
 // An archived thread can be opened again months later.
@@ -636,7 +687,9 @@ impl Codex {
     fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Codex {
         let archived = roots.iter().filter_map(|r| Some(r.parent()?.join("archived_sessions"))).collect();
         let tail = Tail::new(roots.clone(), "jsonl", |_| false);
-        Codex { tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, accounts: Accounts::none(), t3, t3_prompts: HashMap::new() }
+        let mut history = History::default();
+        roots.iter().for_each(|r| history.add(r));
+        Codex { history, tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, accounts: Accounts::none(), t3, t3_prompts: HashMap::new() }
     }
 
     fn rollouts(&self) -> Vec<PathBuf> {
@@ -645,6 +698,7 @@ impl Codex {
 
     fn add_home(&mut self, sessions: PathBuf) -> [PathBuf; 2] {
         let archived = sessions.with_file_name("archived_sessions");
+        self.history.add(&sessions);
         self.roots.push(sessions.clone());
         self.archived.push(archived.clone());
         [sessions, archived]
@@ -693,7 +747,9 @@ impl Source for Codex {
                 self.seed(rollouts_in(&dirs), now());
             }
         }
+        self.history.refresh();
         let floor = self.floor;
+        let history = &self.history;
         let (turns, read, t3, t3_prompts) = (&mut self.turns, &mut self.read, &mut self.t3, &mut self.t3_prompts);
         // A rollout read from its start still sets up its turn from the lines already read, but reports only what's newer.
         let mut cuts: HashMap<PathBuf, Option<f64>> = HashMap::new();
@@ -717,7 +773,7 @@ impl Source for Codex {
                 }
             }
             let before = out.len();
-            feed(t, &e, t3, &mut out);
+            feed(t, &e, t3, history, &mut out);
             if replaying {
                 out.truncate(before);
             }
@@ -737,6 +793,8 @@ impl Source for Codex {
                 t.check_lock(&home.join("thread-writer-locks"), now(), &mut out);
             }
         }
+        let skipped = self.tail.take_skipped();
+        self.seed(skipped, now());
         // Never past now: a clock that once ran ahead would raise the floor over every thread started after it's set right.
         let newest = self.read.values().copied().fold(f64::MIN, f64::max).min(now());
         self.floor = self.floor.max(newest - READ_KEPT);
@@ -805,7 +863,7 @@ mod tests {
         let mut t = Turn::default();
         let mut out = Vec::new();
         for l in lines {
-            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &mut out);
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &History::default(), &mut out);
         }
         out
     }
@@ -1434,6 +1492,23 @@ mod tests {
         assert_eq!(names(&out), ["prompt", "agent_start", "reply_done", "prompt", "agent_start", "reply_done"], "a prompt that starts its own task is a new turn");
     }
 
+    #[test]
+    fn a_prompt_steered_after_a_restart_keeps_the_turn_going() {
+        let dir = rollouts("steer-restart");
+        let f = dir.join(ROLLOUT);
+        let mut src = Codex::without_t3(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        let start = format!("{META}\n{START}\n{CTX}\n{USER}\n{TOOL}\n");
+        std::fs::write(&f, &start).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"]);
+        let mut again = Codex::without_t3(vec![dir.join("sessions")]);
+        again.restore(&src.state());
+        let steer = USER.replace("please fix the failing parser test now", "also add a docstring").replace("10:00:01", "10:00:50");
+        std::fs::write(&f, format!("{start}{steer}\n{DONE}\n")).unwrap();
+        assert_eq!(names(&again.poll()), ["prompt", "reply_done"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // What Codex 0.169 writes for a subagent forked from a thread: its own session_meta, then the parent's history copied
     // in at the fork time (the parent's session_meta first), then its own lines from subagent_history_start_ordinal.
     #[test]
@@ -1519,7 +1594,7 @@ mod tests {
         let feed_all = |lines: &[String], t3: &mut T3Code| {
             let (mut t, mut out) = (Turn::default(), Vec::new());
             for l in lines {
-                feed(&mut t, &serde_json::from_str(l).unwrap(), t3, &mut out);
+                feed(&mut t, &serde_json::from_str(l).unwrap(), t3, &History::default(), &mut out);
             }
             out
         };
@@ -1592,7 +1667,7 @@ mod tests {
         let (mut t, mut out) = (Turn::default(), Vec::new());
         let mut t3 = T3Code::new(vec![s.path.clone()]);
         for l in &lines {
-            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut t3, &mut out);
+            feed(&mut t, &serde_json::from_str(l).unwrap(), &mut t3, &History::default(), &mut out);
         }
         let prompts: Vec<f64> = out.iter().filter(|f| f.kind.name() == "prompt").map(|f| f.ts - out[0].ts).collect();
         assert_eq!(prompts, [0.0, 89.0, 189.0]);
@@ -1665,6 +1740,75 @@ mod tests {
         std::fs::write(&f, &body).unwrap();
         assert_eq!(names(&third.poll()), ["prompt", "agent_start", "reply_done"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rollout_restored_with_its_old_time_stays_history() {
+        let dir = rollouts("restored");
+        let f = dir.join(ROLLOUT);
+        let mut src = Codex::without_t3(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        std::fs::write(&f, first_turn()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86400);
+        File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+        assert!(src.poll().is_empty());
+        std::fs::rename(&f, dir.join(ARCHIVED)).unwrap();
+        assert!(src.poll().is_empty());
+        std::fs::write(&f, format!("{}{}", first_turn(), second_turn("05").replace("2026-11-19", "2099-11-19"))).unwrap();
+        assert_eq!(names(&src.poll()), ["prompt", "agent_start"], "only what was written after it was put back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_steered_prompt_was_sent_when_codex_history_says() {
+        let dir = rollouts("steered");
+        let f = dir.join(ROLLOUT);
+        let mut src = Codex::without_t3(vec![dir.join("sessions")]);
+        assert!(src.poll().is_empty());
+        let at = |sec: u64| 1_795_082_400 + sec;
+        let history = |sec: u64, text: &str| json!({"session_id": "s1", "ts": at(sec), "text": text}).to_string() + "\n";
+        let user = |sec: &str, text: &str| USER.replace("10:00:01", sec).replace("please fix the failing parser test now", text) + "\n";
+        let start = format!("{META}\n{START}\n{CTX}\n{USER}\n{TOOL}\n");
+        let typed = [(1, "please fix the failing parser test now"), (10, "also add a docstring"), (12, "also add a docstring"), (50, "and a test")];
+        std::fs::write(dir.join("history.jsonl"), typed.map(|(sec, text)| history(sec, text)).concat()).unwrap();
+        let steered = user("10:00:40", "also add a docstring");
+        let same = user("10:00:41", "also add a docstring");
+        let quick = user("10:00:51", "and a test");
+        let unknown = user("10:00:55", "typed somewhere with no history");
+        std::fs::write(&f, format!("{start}{steered}{same}{quick}{unknown}")).unwrap();
+        let sent: Vec<Option<f64>> = src
+            .poll()
+            .into_iter()
+            .filter_map(|f| match f.kind {
+                Kind::Prompt { sent, .. } => Some(sent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [None, Some(at(10) as f64), Some(at(12) as f64), None, None]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patch_call_keeps_its_paths_over_a_restart_and_drops_them_with_its_turn() {
+        let call = r#"{"timestamp":"2026-11-19T10:00:05Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c1","input":"*** Begin Patch\n*** Update File: sub/../a.rs\n@@\n*** End Patch"}}"#;
+        let end = r#"{"timestamp":"2026-11-19T10:00:07Z","type":"event_msg","payload":{"type":"patch_apply_end","call_id":"c1","success":true,"changes":{"/w/p/a.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n"}}}}"#;
+        let mut t = Turn::default();
+        let mut out = Vec::new();
+        let mut read = |t: &mut Turn, lines: &[&str]| {
+            for l in lines {
+                feed(t, &serde_json::from_str(l).unwrap(), &mut T3Code::new(Vec::new()), &History::default(), &mut out);
+            }
+        };
+        read(&mut t, &[META, START, CTX, USER, call]);
+        let mut again = Turn::load(Path::new("rollout.jsonl"), &t.save());
+        read(&mut again, &[end, DONE]);
+        read(&mut t, &[DONE, START, &USER.replace("10:00:01", "10:02:00")]);
+        assert!(t.texts.is_empty(), "a new turn starts without the last one's calls");
+        let files = out.iter().find_map(|f| match f.kind {
+            Kind::ReplyDone { files_changed, .. } => Some(files_changed),
+            _ => None,
+        });
+        assert_eq!(files, Some(1));
     }
 
     #[test]

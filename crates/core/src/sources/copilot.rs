@@ -210,11 +210,12 @@ pub struct Copilot {
     roots: Vec<PathBuf>,
     snaps: Snapshots,
     folders: HashMap<PathBuf, Option<PathBuf>>,
+    health: super::Health,
 }
 
 impl Copilot {
     pub fn new(roots: Vec<PathBuf>) -> Copilot {
-        Copilot { roots, snaps: Snapshots::default(), folders: HashMap::new() }
+        Copilot { roots, snaps: Snapshots::default(), folders: HashMap::new(), health: super::Health::default() }
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -247,13 +248,20 @@ impl Source for Copilot {
                 continue;
             }
             let Ok(text) = fs::read_to_string(&path) else { continue };
+            if text.trim().is_empty() {
+                continue;
+            }
             let doc = if path.extension().is_some_and(|e| e == "jsonl") {
                 replay(&text)
             } else {
                 serde_json::from_str(&text).ok()
             };
             drop(text);
-            let Some(doc) = doc else { continue };
+            self.health.read += 1;
+            let Some(doc) = doc.filter(|d: &Value| d.get("requests").is_some_and(Value::is_array)) else {
+                self.health.unreadable += 1;
+                continue;
+            };
             let session = doc
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -274,6 +282,10 @@ impl Source for Copilot {
         self.snaps.finish(started);
         out.sort_by(|a, b| a.ts.total_cmp(&b.ts));
         out
+    }
+
+    fn health(&mut self) -> super::Health {
+        std::mem::take(&mut self.health)
     }
 
     fn state(&self) -> Value {
@@ -343,6 +355,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn health_counts_session_files_it_could_and_could_not_read() {
+        let dir = Dir::new("health");
+        let mut src = Copilot::new(vec![dir.0.clone()]);
+        assert!(src.poll().is_empty());
+        dir.append(&line(json!({ "kind": 0, "v": { "version": 3, "sessionId": "s1", "requests": [] } })));
+        src.poll();
+        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 0 });
+        fs::write(dir.session(), "a format from the future\n").unwrap();
+        src.poll();
+        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 1 });
     }
 
     #[test]

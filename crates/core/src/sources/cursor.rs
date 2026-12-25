@@ -295,6 +295,7 @@ pub struct Cursor {
     // The Cursor that last started, per state.vscdb. VS Code writes its version there at each start for release notes.
     versions: HashMap<PathBuf, String>,
     scanned: f64,
+    health: super::Health,
 }
 
 fn open(db: &Path) -> Option<Connection> {
@@ -426,6 +427,7 @@ impl Cursor {
             folders: HashMap::new(),
             versions: HashMap::new(),
             scanned: f64::MIN,
+            health: super::Health::default(),
         }
     }
 
@@ -513,7 +515,10 @@ impl Cursor {
         if self.stamp.get(db) == Some(&st) {
             return;
         }
-        let Some(c) = open(db) else { return };
+        let Some(c) = open(db) else {
+            self.health.unreadable += u64::from(self.watermark.contains_key(db));
+            return;
+        };
         if let Ok(v) = c.query_row("SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'releaseNotes/lastVersion'", [], |r| r.get::<_, String>(0)) {
             self.versions.insert(db.to_path_buf(), v);
         }
@@ -524,18 +529,28 @@ impl Cursor {
             }
             return;
         };
-        let Ok(top) = c.query_row("SELECT COALESCE(MAX(rowid), 0) FROM cursorDiskKV", [], |r| r.get::<_, i64>(0)) else { return };
+        let Ok(top) = c.query_row("SELECT COALESCE(MAX(rowid), 0) FROM cursorDiskKV", [], |r| r.get::<_, i64>(0)) else {
+            self.health.unreadable += 1;
+            return;
+        };
         let read = after;
         let mut after = after;
         if top < read {
-            let Ok(back) = step_back(&c, |chat, ts| self.snaps.told(chat, ts)) else { return };
+            let Ok(back) = step_back(&c, |chat, ts| self.snaps.told(chat, ts)) else {
+                self.health.unreadable += 1;
+                return;
+            };
             after = back;
         }
         let mut batches = 0;
         while batches < BATCHES || after < top.min(read) {
             batches += 1;
-            let Ok(batch) = rows(&c, after) else { return };
+            let Ok(batch) = rows(&c, after) else {
+                self.health.unreadable += 1;
+                return;
+            };
             let n = batch.len();
+            self.health.read += n as u64;
             for r in batch {
                 after = after.max(r.id);
                 // Read before, maybe, and with no time of its own it would come out as a new prompt.
@@ -676,6 +691,10 @@ impl Source for Cursor {
         out
     }
 
+    fn health(&mut self) -> super::Health {
+        std::mem::take(&mut self.health)
+    }
+
     fn state(&self) -> Value {
         let mut state = self.snaps.state();
         let marks: serde_json::Map<String, Value> =
@@ -783,6 +802,19 @@ mod tests {
         for c in src.composers.values_mut() {
             c.bubbles.values_mut().for_each(|b| b.seen -= STABLE + 1.0);
         }
+    }
+
+    #[test]
+    fn health_counts_rows_it_read_and_reads_that_failed() {
+        let f = Fixture::new("health");
+        let mut src = Cursor::new(vec![f.root.clone()]);
+        assert!(src.poll().is_empty());
+        f.user("c1", "b1", now() + 1.0, "please fix the failing parser test now");
+        src.poll();
+        assert_eq!(src.health(), super::super::Health { read: 1, unreadable: 0 });
+        f.c.execute_batch("ALTER TABLE cursorDiskKV RENAME TO somethingElse").unwrap();
+        src.poll();
+        assert_eq!(src.health(), super::super::Health { read: 0, unreadable: 1 });
     }
 
     #[test]

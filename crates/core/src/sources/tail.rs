@@ -48,6 +48,8 @@ pub struct Tail {
     // Roots added by `join`.
     joined: Vec<PathBuf>,
     offsets: HashMap<PathBuf, u64>,
+    // Files that showed up already old, so nothing in them was read.
+    skipped: Vec<PathBuf>,
     // When every root was last listed. A file not known by then and older than that was already there.
     since: Option<f64>,
     // When the last poll began. A file the OS reports is judged by this, like a listing every poll would.
@@ -210,6 +212,7 @@ impl Tail {
             wants: Box::new(wants),
             joined: Vec::new(),
             offsets: HashMap::new(),
+            skipped: Vec::new(),
             since: None,
             polled: None,
             walked: false,
@@ -345,6 +348,7 @@ impl Tail {
                     continue;
                 }
                 (None, Some(since)) if mtime(&path) < since - 5.0 => {
+                    self.skipped.push(path.clone());
                     self.offsets.insert(path, len);
                     continue;
                 }
@@ -392,6 +396,10 @@ impl Tail {
             self.offsets.retain(|p, _| listed.contains(p) || p.exists());
             self.since = Some(started);
         }
+    }
+
+    pub(crate) fn take_skipped(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.skipped)
     }
 
     pub fn health(&mut self) -> Health {
