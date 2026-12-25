@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -198,29 +198,43 @@ fn desktop_log() -> Option<PathBuf> {
 
 // The IDE can share the app's transcript folder. The app's own log names the sending window
 // for each prompt, with a local clock and a conversation id. Neither the line nor the window id is saved.
-fn from_desktop(log: &Path, id: &str, ts: f64) -> bool {
+// Each line vouches for one prompt, `used` holding its time and that prompt's second.
+fn from_desktop(log: &Path, id: &str, ts: f64, used: &mut BTreeMap<String, i64>) -> bool {
     let Some(lines) = last_lines(log) else { return false };
     let Some(at) = chrono::DateTime::from_timestamp(ts as i64, 0) else { return false };
     let stamp = |t: chrono::DateTime<chrono::Utc>| t.with_timezone(&chrono::Local).format("I%m%d %H:%M:%S").to_string();
     let second = stamp(at);
     let suffix = format!("\" for root_conversation_id=\"{id}\"");
-    lines.lines().rev().any(|line| {
-        let Some(line) = line.strip_suffix(&suffix) else { return false };
+    let by = ts as i64;
+    let mut near = None;
+    for line in lines.lines().rev() {
+        let Some(line) = line.strip_suffix(&suffix) else { continue };
         let line = line.strip_prefix("ERROR: logging before google.Init: ").unwrap_or(line);
-        let Some((prefix, window)) = line.split_once("] Recorded user message sender window \"") else { return false };
+        let Some((prefix, window)) = line.split_once("] Recorded user message sender window \"") else { continue };
         if !prefix.contains(" agentbrowser.go:") || window.is_empty() || window.contains('"') {
-            return false;
+            continue;
         }
-        let Some((time, rest)) = prefix.split_once('.') else { return false };
-        let Some((micros, _)) = rest.split_once(' ') else { return false };
+        let Some((time, rest)) = prefix.split_once('.') else { continue };
+        let Some((micros, _)) = rest.split_once(' ') else { continue };
         if micros.len() != 6 || !micros.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
+            continue;
+        }
+        let sent = format!("{time}.{micros}");
+        if used.get(&sent).is_some_and(|&other| other != by) {
+            continue;
+        }
+        if time == second {
+            used.insert(sent, by);
+            return true;
         }
         // The transcript drops fractional seconds. Allow 100 ms for the two writes to straddle a second.
-        time == second
-            || (micros >= "900000" && at.checked_sub_signed(chrono::Duration::seconds(1)).is_some_and(|t| time == stamp(t)))
+        if (micros >= "900000" && at.checked_sub_signed(chrono::Duration::seconds(1)).is_some_and(|t| time == stamp(t)))
             || (micros < "100000" && at.checked_add_signed(chrono::Duration::seconds(1)).is_some_and(|t| time == stamp(t)))
-    })
+        {
+            near.get_or_insert(sent);
+        }
+    }
+    near.map(|sent| used.insert(sent, by)).is_some()
 }
 
 fn workspace_from_history(root: &Path, id: &str) -> Option<PathBuf> {
@@ -335,6 +349,8 @@ struct Conv {
     woke: Option<f64>,
     // The history lines that vouched for its prompts, by when they were written.
     vouched: BTreeSet<i64>,
+    // The desktop app's log lines that did.
+    app_sends: BTreeMap<String, i64>,
 }
 
 impl Conv {
@@ -343,7 +359,7 @@ impl Conv {
             "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
             "writes": self.writes, "waiting": self.waiting, "t3_prompt": self.t3_prompt, "resumable": self.resumable, "woke": self.woke,
-            "vouched": self.vouched,
+            "vouched": self.vouched, "app_sends": self.app_sends,
         })
     }
 
@@ -373,6 +389,7 @@ impl Conv {
             resumable: v.get("resumable").and_then(Value::as_bool).unwrap_or(false),
             woke: v.get("woke").and_then(Value::as_f64),
             vouched: v.get("vouched").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect(),
+            app_sends: v.get("app_sends").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default(),
             ..Conv::default()
         }
     }
@@ -581,7 +598,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
         if c.sub {
             return;
         }
-        let desktop = t3.is_none() && !wsl && c.root.ends_with("antigravity") && desktop_log().is_some_and(|p| from_desktop(&p, &c.id, ts));
+        let desktop = t3.is_none() && !wsl && c.root.ends_with("antigravity") && desktop_log().is_some_and(|p| from_desktop(&p, &c.id, ts, &mut c.app_sends));
         let mut req = request(content);
         let mut sent = None;
         if !desktop && c.root.join("history.jsonl").is_file() {
@@ -959,25 +976,33 @@ mod tests {
             "{}.269468    1660 agentbrowser.go:817] Recorded user message sender window \"win\" for root_conversation_id=\"c1\"",
             at.format("I%m%d %H:%M:%S")
         );
-        assert!(!from_desktop(&log, "c1", ts));
+        let named = |id: &str, ts: f64| from_desktop(&log, id, ts, &mut BTreeMap::new());
+        assert!(!named("c1", ts));
         write(&log, &format!("ERROR: logging before google.Init: {line}\r\n"));
-        assert!(from_desktop(&log, "c1", ts));
-        assert!(!from_desktop(&log, "c2", ts));
-        assert!(!from_desktop(&log, "c1", ts + 60.0));
+        assert!(named("c1", ts));
+        assert!(!named("c2", ts));
+        assert!(!named("c1", ts + 60.0));
         write(&log, &line.replace("\"win\"", "\"\""));
-        assert!(!from_desktop(&log, "c1", ts));
+        assert!(!named("c1", ts));
         write(&log, &line);
-        assert!(from_desktop(&log, "c1", ts));
-        assert!(!from_desktop(&log, "c1", ts - 1.0));
-        assert!(!from_desktop(&log, "c1", ts + 1.0));
+        assert!(named("c1", ts));
+        assert!(!named("c1", ts - 1.0));
+        assert!(!named("c1", ts + 1.0));
         write(&log, &line.replace(".269468", ".999980"));
-        assert!(from_desktop(&log, "c1", ts + 1.0));
-        assert!(!from_desktop(&log, "c1", ts + 2.0));
+        assert!(named("c1", ts + 1.0));
+        assert!(!named("c1", ts + 2.0));
         write(&log, &line.replace(".269468", ".000012"));
-        assert!(from_desktop(&log, "c1", ts - 1.0));
-        assert!(!from_desktop(&log, "c1", ts - 2.0));
+        assert!(named("c1", ts - 1.0));
+        assert!(!named("c1", ts - 2.0));
         write(&log, &line.replace(".269468", ".invalid"));
-        assert!(!from_desktop(&log, "c1", ts));
+        assert!(!named("c1", ts));
+
+        // Sent from the app just before a second ended, then a prompt from the IDE a second later.
+        write(&log, &line.replace(".269468", ".950000"));
+        let mut used = BTreeMap::new();
+        assert!(from_desktop(&log, "c1", ts, &mut used));
+        assert!(!from_desktop(&log, "c1", ts + 1.0, &mut used), "that line already named its prompt");
+        assert!(from_desktop(&log, "c1", ts, &mut used), "which keeps it when read again");
     }
 
     #[test]
