@@ -164,6 +164,7 @@ impl Turn {
         json!({
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
+            "errored": self.errored,
             "t3_prompt": self.t3_prompt, "open": self.open, "resumable": self.resumable, "woke": self.woke,
             "remote": self.remote, "asks": self.asks,
         })
@@ -185,6 +186,7 @@ impl Turn {
             files: v.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
             model: v.get("model").and_then(Value::as_str).map(str::to_string),
             error_at: v.get("error_at").and_then(Value::as_f64),
+            errored: v.get("errored").and_then(Value::as_bool).unwrap_or(false),
             t3_prompt: v.get("t3_prompt").and_then(Value::as_f64),
             ..Turn::new(path)
         }
@@ -1895,6 +1897,20 @@ mod tests {
         assert_eq!((*reply_words, *tools, *files_changed), (4, 1, 1));
         append(&f, &[DONE.replace("10:01:00", "10:04:00")]);
         assert!(src.poll_at(base("10:04:05")).is_empty(), "runs again once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_turn_an_api_error_closed_still_runs_again_after_a_restart() {
+        let (dir, f, mut src) = source("api-error-restart");
+        append(&f, &[P, TOOL, RES, ERR].map(String::from));
+        src.poll_at(base("10:00:30"));
+        assert_eq!(at(&src.poll_at(base("10:01:30"))), [("reply_done", base("10:00:10"))]);
+        let state = src.state();
+        let mut src = Claude::without_t3(vec![dir.join("projects")]);
+        src.restore(&state);
+        append(&f, &[TOOL.replace("10:00:05", "10:02:00"), DONE.replace("10:01:00", "10:03:00")]);
+        assert_eq!(at(&src.poll_at(base("10:03:05"))), [("agent_start", base("10:02:00")), ("reply_done", base("10:03:00"))]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
