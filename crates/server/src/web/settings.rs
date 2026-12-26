@@ -490,8 +490,8 @@ pub async fn merge(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form(f
         return bad(msg).await;
     }
     aliases::link(&tx, s.user.id, &[(f.from.clone(), f.into.clone(), now())], "merge").await?;
-    aliases::refresh(&tx, s.user.id).await?;
-    credit::rebuild_all(&tx, s.user.id, tz).await?;
+    let ids = aliases::refresh(&tx, s.user.id).await?;
+    credit::rebuild_renamed(&tx, s.user.id, tz, &ids).await?;
     audit::log(&tx, Some(s.user.id), "project.merge", Some(s.user.id), json!({ "from": f.from, "into": f.into })).await?;
     tx.commit().await?;
     drop(c);
@@ -518,8 +518,8 @@ pub async fn unmerge(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form
         return show(&st, &ctx, &s, StatusCode::BAD_REQUEST, None, Some("That project isn't merged into another one.".into()), None).await;
     };
     aliases::link(&tx, s.user.id, &[(f.alias.clone(), into.clone(), now())], "split").await?;
-    aliases::refresh(&tx, s.user.id).await?;
-    credit::rebuild_all(&tx, s.user.id, tz).await?;
+    let ids = aliases::refresh(&tx, s.user.id).await?;
+    credit::rebuild_renamed(&tx, s.user.id, tz, &ids).await?;
     audit::log(&tx, Some(s.user.id), "project.unmerge", Some(s.user.id), json!({ "from": f.alias, "into": into })).await?;
     tx.commit().await?;
     drop(c);

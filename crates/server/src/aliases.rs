@@ -90,9 +90,9 @@ pub async fn link(tx: &impl GenericClient, user_id: i64, links: &[(String, Strin
     Ok(())
 }
 
-/// A group with a hidden project is hidden under its canonical id too, and nothing is ever unhidden here.
-/// The caller holds the user row lock.
-pub async fn refresh(tx: &impl GenericClient, user_id: i64) -> Result<bool> {
+/// The ids that now go by another name. A group with a hidden project is hidden under its canonical id too, and nothing is
+/// ever unhidden here. The caller holds the user row lock.
+pub async fn refresh(tx: &impl GenericClient, user_id: i64) -> Result<Vec<String>> {
     let links: Vec<Link> = tx
         .query("SELECT from_id, to_id, source, at FROM project_links WHERE user_id = $1", &[&user_id])
         .await?
@@ -101,8 +101,8 @@ pub async fn refresh(tx: &impl GenericClient, user_id: i64) -> Result<bool> {
         .collect();
     let wanted = resolve(&links);
     let have: BTreeMap<String, String> = map(tx, user_id).await?.into_iter().collect();
-    let changed = wanted != have;
-    if changed {
+    let changed: Vec<String> = wanted.keys().chain(have.keys()).filter(|id| wanted.get(*id) != have.get(*id)).cloned().collect();
+    if !changed.is_empty() {
         let aliases: Vec<&str> = wanted.keys().map(String::as_str).collect();
         let canonicals: Vec<&str> = wanted.values().map(String::as_str).collect();
         tx.execute("DELETE FROM project_aliases WHERE user_id = $1", &[&user_id]).await?;

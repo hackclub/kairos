@@ -6,11 +6,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{upload, user_id, TestApp};
-use kairos_core::credit::{agent_turns, filled_projects, Rule};
-use kairos_core::event::{App, Class, Event, Kind, GENESIS, VERSION};
+use common::{upload, user_id, Browser, TestApp};
+use kairos_core::credit::{agent_turns_renamed, filled_projects_renamed, with_late, Renames, Rule};
+use kairos_core::event::{App, Class, Event, Kind, SentFrom, GENESIS, VERSION};
 use kairos_core::union;
-use kairos_server::credit::{local_day, rebuild_user};
+use kairos_server::credit::{local_day, rebuild_user, recount_later};
 use propgen::{generate, measure, minus, norm, run_cases_from, Iv, Profile, Rng, BASE};
 use serde_json::Value;
 
@@ -123,7 +123,7 @@ async fn tool_days(app: &TestApp, user: i64) -> ToolDays {
 }
 
 // Each prompt counts once, as first sent, under the project the rule labels it with.
-async fn reference_tool_days(app: &TestApp, user: i64, devices: &[(i64, Vec<Event>)]) -> ToolDays {
+async fn reference_tool_days(app: &TestApp, user: i64, devices: &[(i64, Vec<Event>)], renames: &Renames) -> ToolDays {
     let c = app.st.pool.get().await.unwrap();
     let zone: String = c.query_one("SELECT timezone FROM users WHERE id = $1", &[&user]).await.unwrap().get(0);
     let tz: chrono_tz::Tz = zone.parse().unwrap();
@@ -132,11 +132,12 @@ async fn reference_tool_days(app: &TestApp, user: i64, devices: &[(i64, Vec<Even
     let mut seen = HashSet::new();
     let mut out = ToolDays::new();
     for (_, events) in order {
-        for (e, label) in events.iter().zip(filled_projects(events)) {
+        for (e, label) in events.iter().zip(filled_projects_renamed(events, renames)) {
             let (Kind::Prompt { words, shape, .. }, Some(harness)) = (&e.kind, e.harness.as_deref()) else { continue };
             let key = (e.ts.to_bits(), *words, serde_json::to_string(shape).unwrap(), harness.to_string());
             if seen.insert(key) {
-                *out.entry((local_day(tz, e.ts).to_string(), label.unwrap_or("").to_string(), harness.to_string())).or_default() += 1;
+                let label = label.map_or("", |p| renames.get(p).map_or(p, String::as_str));
+                *out.entry((local_day(tz, e.ts).to_string(), label.to_string(), harness.to_string())).or_default() += 1;
             }
         }
     }
@@ -144,9 +145,13 @@ async fn reference_tool_days(app: &TestApp, user: i64, devices: &[(i64, Vec<Even
 }
 
 fn reference(events: &[Event], elsewhere: &[Vec<Event>]) -> (Vec<Row>, Vec<Row>) {
-    let credits = coalesce(Rule::CURRENT.apply_with(events, elsewhere).into_iter().map(|c| (c.start, c.end, c.project, c.class.as_str().to_string())).collect());
+    reference_renamed(events, elsewhere, &Renames::new())
+}
+
+fn reference_renamed(events: &[Event], elsewhere: &[Vec<Event>], renames: &Renames) -> (Vec<Row>, Vec<Row>) {
+    let credits = coalesce(Rule::CURRENT.apply_renamed(events, elsewhere, renames).into_iter().map(|c| (c.start, c.end, c.project, c.class.as_str().to_string())).collect());
     let mut by_project: BTreeMap<Option<String>, Vec<(f64, f64)>> = BTreeMap::new();
-    for (iv, p) in agent_turns(events) {
+    for (iv, p) in agent_turns_renamed(events, renames) {
         by_project.entry(p.map(str::to_string)).or_default().push(iv);
     }
     let agents = by_project
@@ -156,10 +161,10 @@ fn reference(events: &[Event], elsewhere: &[Vec<Event>]) -> (Vec<Row>, Vec<Row>)
     (credits, coalesce(agents))
 }
 
-fn stored_vs_reference(with_agents: bool, stage: &str, spans: &BTreeMap<i64, Vec<Row>>, agents: &BTreeMap<i64, Vec<Row>>, devices: &[(i64, Vec<Event>)]) -> Result<(), String> {
+fn stored_vs_reference(with_agents: bool, stage: &str, spans: &BTreeMap<i64, Vec<Row>>, agents: &BTreeMap<i64, Vec<Row>>, devices: &[(i64, Vec<Event>)], renames: &Renames) -> Result<(), String> {
     for (n, (id, events)) in devices.iter().enumerate() {
         let elsewhere: Vec<Vec<Event>> = devices.iter().enumerate().filter(|(k, _)| *k != n).map(|(_, d)| d.1.clone()).collect();
-        let (credits, runtime) = reference(events, &elsewhere);
+        let (credits, runtime) = reference_renamed(events, &elsewhere, renames);
         let empty = Vec::new();
         if let Some(d) = diff(&format!("device {n} spans"), stage, spans.get(id).unwrap_or(&empty), "the rule over all events", &credits) {
             return Err(d);
@@ -176,6 +181,11 @@ fn stored_vs_reference(with_agents: bool, stage: &str, spans: &BTreeMap<i64, Vec
 
 /// A user in `zone` with `wanted` paired devices: the user id, the devices' tokens and their ids.
 async fn account(app: &TestApp, zone: &str, wanted: usize) -> (i64, Vec<String>, Vec<i64>) {
+    let (_, user, tokens, ids) = signed_in(app, zone, wanted).await;
+    (user, tokens, ids)
+}
+
+async fn signed_in<'a>(app: &'a TestApp, zone: &str, wanted: usize) -> (Browser<'a>, i64, Vec<String>, Vec<i64>) {
     let n = USERS.fetch_add(1, Ordering::SeqCst);
     let name = format!("Case{n}");
     let mut b = app.browser();
@@ -188,14 +198,14 @@ async fn account(app: &TestApp, zone: &str, wanted: usize) -> (i64, Vec<String>,
     }
     let c = app.st.pool.get().await.unwrap();
     let ids = c.query("SELECT id FROM devices WHERE user_id = $1 ORDER BY id", &[&user]).await.unwrap().iter().map(|r| r.get(0)).collect();
-    (user, tokens, ids)
+    (b, user, tokens, ids)
 }
 
-async fn case(app: &TestApp, events: &[Event], seed: u64, two: bool, with_agents: bool) -> Result<(), String> {
+async fn case(app: &TestApp, events: &[Event], seed: u64, two: bool, with_agents: bool, settings: bool) -> Result<(), String> {
     let mut rng = Rng::new(seed);
     let wanted = if two { 2 } else { 1 };
     let zone = rng.pick(&ZONES);
-    let (user, tokens, ids) = account(app, zone, wanted).await;
+    let (mut browser, user, tokens, ids) = signed_in(app, zone, wanted).await;
     let devices: Vec<(i64, Vec<Event>)> = (0..wanted)
         .map(|k| (ids[k], events.iter().filter(|e| (e.v as usize).saturating_sub(1).min(wanted - 1) == k).cloned().collect()))
         .collect();
@@ -230,22 +240,67 @@ async fn case(app: &TestApp, events: &[Event], seed: u64, two: bool, with_agents
         if up.status != axum::http::StatusCode::OK {
             return Err(format!("upload of {} events for device {k} refused: {} {}", es.len(), up.status, up.body));
         }
+        if settings && rng.chance(0.3) {
+            change_something(app, &mut browser, user, ids[k], &mut rng).await;
+        }
     }
     matches_full_rebuild(app, user, &devices, with_agents).await
 }
 
+/// What else moves stored credit between two uploads.
+async fn change_something(app: &TestApp, b: &mut Browser<'_>, user: i64, device: i64, rng: &mut Rng) {
+    let (one, other) = (rng.pick(&NAMES), rng.pick(&NAMES));
+    match rng.below(5) {
+        0 | 1 => {
+            let csrf = b.csrf().await;
+            b.post("/settings/projects/merge", &[("csrf", &csrf), ("from", one), ("into", other)]).await;
+        }
+        2 => {
+            let csrf = b.csrf().await;
+            b.post("/settings/projects/unmerge", &[("csrf", &csrf), ("alias", one)]).await;
+        }
+        3 => {
+            let csrf = b.csrf().await;
+            let name = app.st.pool.get().await.unwrap().query_one("SELECT username FROM users WHERE id = $1", &[&user]).await.unwrap().get::<_, String>(0);
+            let saved = b.post("/settings/profile", &[("csrf", &csrf), ("username", &name), ("timezone", rng.pick(&ZONES))]).await;
+            assert_eq!(saved.status, axum::http::StatusCode::SEE_OTHER, "{}", saved.body);
+        }
+        _ => {
+            let yes = rng.chance(0.7);
+            app.exec(&format!(
+                "INSERT INTO late_prompts (device_id, seq, approved) SELECT device_id, seq, {yes} FROM events WHERE device_id = {device} AND kind = 'late_prompt'
+                 ON CONFLICT (device_id, seq) DO UPDATE SET approved = EXCLUDED.approved, counted = false"
+            ))
+            .await;
+            recount_later(&app.st).await.unwrap();
+        }
+    }
+}
+
 /// What the uploads stored equals the rule over all events, and a full rebuild stores the same.
 async fn matches_full_rebuild(app: &TestApp, user: i64, devices: &[(i64, Vec<Event>)], with_agents: bool) -> Result<(), String> {
+    let c = app.st.pool.get().await.unwrap();
+    let rows = c.query("SELECT alias, canonical FROM project_aliases WHERE user_id = $1", &[&user]).await.unwrap();
+    let renames: &Renames = &rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let sent = devices;
+    let mut devices = devices.to_vec();
+    for (id, events) in &mut devices {
+        let rows = c.query("SELECT seq FROM late_prompts WHERE device_id = $1 AND approved ORDER BY seq", &[&*id]).await.unwrap();
+        let late: Vec<Event> = rows.iter().map(|r| events[r.get::<_, i64>(0) as usize - 1].clone()).collect();
+        with_late(events, &late);
+    }
+    drop(c);
+    let devices = &devices[..];
     let (spans, agents, live_days) = (stored(app, user, "spans").await, stored(app, user, "agent_spans").await, days(app, user, with_agents).await);
-    stored_vs_reference(with_agents, "the incremental recompute", &spans, &agents, devices)?;
-    let (live_tools, expected_tools) = (tool_days(app, user).await, reference_tool_days(app, user, devices).await);
+    stored_vs_reference(with_agents, "the incremental recompute", &spans, &agents, devices, renames)?;
+    let (live_tools, expected_tools) = (tool_days(app, user).await, reference_tool_days(app, user, sent, renames).await);
     if live_tools != expected_tools {
         return Err(format!("user_tool_days after the uploads {live_tools:?} are not what the rule gives all the events {expected_tools:?}"));
     }
 
     rebuild_user(&app.st.pool, user).await.map_err(|e| format!("rebuild failed: {e:#}"))?;
     let (rspans, ragents, rdays) = (stored(app, user, "spans").await, stored(app, user, "agent_spans").await, days(app, user, with_agents).await);
-    stored_vs_reference(with_agents, "the full rebuild", &rspans, &ragents, devices)?;
+    stored_vs_reference(with_agents, "the full rebuild", &rspans, &ragents, devices, renames)?;
     if let Some(d) = diff("user_days", "the incremental recompute", &live_days, "the full rebuild", &rdays) {
         return Err(d);
     }
@@ -289,10 +344,10 @@ fn run(name: &str, default_cases: usize, p: Profile, two: bool, agents: bool) ->
         }
         all
     };
-    run_made(name, default_cases, p, make, two, agents)
+    run_made(name, default_cases, p, make, two, agents, false)
 }
 
-fn run_made(name: &str, default_cases: usize, p: Profile, make: impl Fn(&mut Rng, Profile) -> Vec<Event>, two: bool, agents: bool) -> Result<(), String> {
+fn run_made(name: &str, default_cases: usize, p: Profile, make: impl Fn(&mut Rng, Profile) -> Vec<Event>, two: bool, agents: bool, settings: bool) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let app = RefCell::new(rt.block_on(TestApp::new()));
     let used = Cell::new(0);
@@ -303,7 +358,7 @@ fn run_made(name: &str, default_cases: usize, p: Profile, make: impl Fn(&mut Rng
             used.set(0);
         }
         used.set(used.get() + 1);
-        rt.block_on(case(&app.borrow(), events, seed, two, agents))
+        rt.block_on(case(&app.borrow(), events, seed, two, agents, settings))
     });
     rt.block_on(app.into_inner().finish());
     result
@@ -316,6 +371,98 @@ fn check(name: &str, default_cases: usize, p: Profile, two: bool, agents: bool) 
 }
 
 const HOSTILE: Profile = Profile { hostile: true, ..REALISTIC };
+
+const NAMES: [&str; 6] = ["ada/site", "ada/api", "ada/lib", "ada/shop", "ada/web", "shop"];
+
+/// A log the way real ones get messy: projects renamed halfway (some of it still under the old id), pictures deleted or put
+/// in another project, prompts found late, and stretches that reach the log long after what came next.
+fn messy(rng: &mut Rng, events: Vec<Event>, device: u32) -> Vec<Event> {
+    let mut events = events;
+    let (lo, hi) = (events[0].ts, events[events.len() - 1].ts);
+    for _ in 0..rng.below(4) {
+        let (from, to, at) = (rng.pick(&NAMES), rng.pick(&NAMES), rng.range(lo, hi));
+        if from == to {
+            continue;
+        }
+        for e in &mut events {
+            if e.ts > at && e.project.as_deref() == Some(from) && rng.chance(0.85) {
+                e.project = Some(to.into());
+            }
+        }
+        events.push(Event::new(at, Some(to.into()), Kind::ProjectAlias { from: from.into() }));
+    }
+    let presents: Vec<f64> = events.iter().filter(|e| matches!(e.kind, Kind::Present { .. })).map(|e| e.ts).collect();
+    for i in 0..if presents.is_empty() { 0 } else { rng.below(12) } {
+        let (at, picture) = (rng.pick(&presents), format!("{device:032x}{i:032x}"));
+        let frame = Kind::Frame { app: "krita".into(), change: Some(0.5), picture: Some(picture.clone()), front: Some(30.0), pointer: None };
+        events.push(Event::new(at, Some(rng.pick(&NAMES).into()), frame));
+        let later = at + rng.range(1.0, 40.0 * 3600.0);
+        if rng.chance(0.3) {
+            events.push(Event::new(later, None, Kind::FrameDeleted { picture, at }));
+        } else if rng.chance(0.3) {
+            events.push(Event::new(later, None, Kind::FrameProject { pictures: vec![picture], at, to: rng.pick(&NAMES).into() }));
+        }
+    }
+    let replies: Vec<f64> = events.iter().filter(|e| matches!(e.kind, Kind::ReplyDone { .. })).map(|e| e.ts).collect();
+    for _ in 0..if replies.is_empty() { 0 } else { rng.below(3) } {
+        let at = rng.pick(&replies) + rng.range(20.0, 900.0);
+        let kind = Kind::LatePrompt { at, session: "s1".into(), words: 40, pasted: false, sent: None, sent_from: SentFrom::Phone, reply_at: None, reply_words: None, done_at: None, done_words: None };
+        events.push(Event::new(at + rng.range(100.0, 30.0 * 3600.0), Some(rng.pick(&NAMES).into()), kind));
+    }
+    events.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    for _ in 0..rng.below(4) {
+        let from = rng.below(events.len());
+        let moved: Vec<Event> = events.drain(from..(from + 1 + rng.below(15)).min(events.len())).collect();
+        let to = (from + rng.below(80)).min(events.len());
+        events.splice(to..to, moved);
+    }
+    events.iter_mut().for_each(|e| e.v = device);
+    events
+}
+
+fn check_messy(name: &str, default_cases: usize, two: bool, t3: bool) {
+    let make = |rng: &mut Rng, p: Profile| {
+        let p = Profile {
+            parent_folder: rng.chance(0.7),
+            long_turns: rng.chance(0.5),
+            projectless_replies: rng.chance(0.3),
+            queued_heartbeats: rng.chance(0.3),
+            long_pauses: rng.chance(0.3),
+            crashed_turns: rng.chance(0.3),
+            gaps_of_days: rng.chance(0.2),
+            ..p
+        };
+        let logs: Vec<Vec<Event>> = if t3 {
+            let (here, there) = split_by_t3_code(generate(rng, p)).into_iter().partition(|e| e.v != 2);
+            vec![here, there]
+        } else {
+            (0..if two { 2 } else { 1 }).map(|_| generate(rng, p)).collect()
+        };
+        let mut all = Vec::new();
+        for (log, device) in logs.into_iter().zip(1..).filter(|(log, _)| !log.is_empty()) {
+            all.extend(messy(rng, log, device));
+        }
+        all
+    };
+    if let Err(e) = run_made(name, default_cases, REALISTIC, make, two, true, true) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn incremental_equals_full_for_a_messy_history() {
+    check_messy("messy", 40, false, false);
+}
+
+#[test]
+fn incremental_equals_full_for_a_messy_history_on_two_devices() {
+    check_messy("messy_two", 30, true, false);
+}
+
+#[test]
+fn incremental_equals_full_for_a_messy_history_with_agents_on_another_device() {
+    check_messy("messy_t3", 30, true, true);
+}
 
 #[test]
 fn incremental_equals_full_on_one_device() {
@@ -357,7 +504,7 @@ fn split_by_t3_code(events: Vec<Event>) -> Vec<Event> {
 
 fn check_t3(name: &str, default_cases: usize, p: Profile, two: bool) {
     let make = |rng: &mut Rng, p: Profile| if two { split_by_t3_code(generate(rng, p)) } else { in_t3_code(generate(rng, p)) };
-    if let Err(e) = run_made(name, default_cases, p, make, two, true) {
+    if let Err(e) = run_made(name, default_cases, p, make, two, true, false) {
         panic!("{e}");
     }
 }

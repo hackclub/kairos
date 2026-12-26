@@ -356,16 +356,15 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     let mut renamed = None;
     if !moves.is_empty() {
         aliases::link(&tx, dev.user_id, moves, "device").await?;
-        if aliases::refresh(&tx, dev.user_id).await? {
-            renamed = Some(tz);
-        }
+        let ids = aliases::refresh(&tx, dev.user_id).await?;
+        renamed = (!ids.is_empty()).then_some((tz, ids));
     }
     credit::recompute_device(&tx, dev.id, dev.user_id, from, hi).await?;
     if let Some(at) = later {
         tx.execute("UPDATE devices SET recount_from = LEAST(COALESCE(recount_from, $2), $2) WHERE id = $1", &[&dev.id, &at]).await?;
     }
-    if let Some(tz) = renamed {
-        credit::rebuild_all(&tx, dev.user_id, tz).await?;
+    if let Some((tz, ids)) = renamed {
+        credit::rebuild_renamed(&tx, dev.user_id, tz, &ids).await?;
     }
     phases.mark("credit");
     tx.commit().await?;
