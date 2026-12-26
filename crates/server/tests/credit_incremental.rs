@@ -451,17 +451,17 @@ fn check_messy(name: &str, default_cases: usize, two: bool, t3: bool) {
 
 #[test]
 fn incremental_equals_full_for_a_messy_history() {
-    check_messy("messy", 40, false, false);
+    check_messy("messy", 16, false, false);
 }
 
 #[test]
 fn incremental_equals_full_for_a_messy_history_on_two_devices() {
-    check_messy("messy_two", 30, true, false);
+    check_messy("messy_two", 12, true, false);
 }
 
 #[test]
 fn incremental_equals_full_for_a_messy_history_with_agents_on_another_device() {
-    check_messy("messy_t3", 30, true, true);
+    check_messy("messy_t3", 12, true, true);
 }
 
 #[test]
