@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn a_project_renamed_today_is_listed_once() {
         let today = Local::now().date_naive();
-        let m = midnight(today);
+        let m = day_start(&Local, today);
         let ev = |ts: f64, project: &str, kind: Kind| Event::new(m + ts, Some(project.into()), kind);
         let editor = || Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None };
         let present = |ts: f64| Event::new(m + ts, None, Kind::Present { input: Some(input_bits(m + ts, &[m + ts - 30.0])), keys: None, injected: None });
