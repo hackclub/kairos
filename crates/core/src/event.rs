@@ -191,11 +191,20 @@ pub enum NoRelay {
 
 /// The only kinds of skipped session a reader event names. A harness lets any program put its own text where the kind goes,
 /// so that text is never sent.
-pub const SKIPPED_KINDS: [&str; 10] = [
+pub const SKIPPED_KINDS: [&str; 19] = [
     "thread:subagent",
     "thread:guardian_review",
     "thread:memory_consolidation",
     "thread:voice_chat",
+    "thread:agent_created_thread",
+    "thread:ambient_suggestions",
+    "thread:automated_review",
+    "thread:automation",
+    "thread:composer_predictions",
+    "thread:system",
+    "thread:temporary",
+    "thread:thread_sample",
+    "thread:thread_title",
     "thread:other",
     "source:exec",
     "source:custom",

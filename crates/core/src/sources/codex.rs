@@ -1152,6 +1152,7 @@ mod tests {
             ("i", r#""source":{"subagent":"review"},"thread_source":"subagent""#),
             ("j", r#""source":"cli","thread_source":"guardian_review""#),
             ("k", r#""source":"cli","thread_source":"memory_consolidation""#),
+            ("l", r#""source":"vscode","thread_source":"agent_created_thread""#),
             ("person", r#""source":{"custom":"chatgpt"},"thread_source":"user""#),
         ] {
             write(id, from);
@@ -1167,6 +1168,7 @@ mod tests {
                 ("source:internal", 1),
                 ("source:other", 1),
                 ("source:subagent", 2),
+                ("thread:agent_created_thread", 1),
                 ("thread:guardian_review", 1),
                 ("thread:memory_consolidation", 1),
                 ("thread:other", 1),
