@@ -25,9 +25,11 @@ fn accept(line: &str) -> Option<Event> {
     Some(e)
 }
 
-pub fn listen(sock: PathBuf, tx: Sender<Msg>) -> Result<()> {
+/// `replacing`: this one took over from another kairosd, which can still hold its socket for a moment, or for good when a
+/// driver keeps one of its threads.
+pub fn listen(sock: PathBuf, replacing: bool, tx: Sender<Msg>) -> Result<()> {
     if sock.exists() {
-        if UnixStream::connect(&sock).is_ok() {
+        if !replacing && UnixStream::connect(&sock).is_ok() {
             bail!("another kairosd is already listening on {}", sock.display());
         }
         let _ = fs::remove_file(&sock);
@@ -79,6 +81,21 @@ mod tests {
     #[test]
     fn tracking_goes_on_without_a_place_for_the_socket() {
         let gone = std::env::temp_dir().join(format!("kairos-no-runtime-{}", std::process::id()));
-        assert!(listen(gone.join("kairos.sock"), std::sync::mpsc::channel().0).is_ok());
+        assert!(listen(gone.join("kairos.sock"), false, std::sync::mpsc::channel().0).is_ok());
+    }
+
+    #[test]
+    fn one_that_takes_over_gets_the_socket_the_old_one_still_holds() {
+        use std::io::Write;
+        let sock = std::env::temp_dir().join(format!("kairos-held-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let _old = UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(listen(sock.clone(), false, tx.clone()).is_err(), "another one is running");
+        listen(sock.clone(), true, tx).unwrap();
+        let hook = Event::new(5.0, None, Kind::AgentStart { session: "s".into() });
+        writeln!(UnixStream::connect(&sock).unwrap(), "{}", serde_json::to_string(&hook).unwrap()).unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Msg::Hook(_))));
+        let _ = fs::remove_file(&sock);
     }
 }
