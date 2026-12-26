@@ -1520,8 +1520,9 @@ fn reading_credits_v6<'a>(
 }
 
 // credit_v19: the person can send the next prompt first and read the reply after. What is left for its words, without the
-// time to think, goes to seconds with input in the agent's window until the session's next reply. A window that shows no
-// project is the reply's until the person sends to another project's chat from it. `read` is taken already.
+// time to think, goes to seconds with input in the agent's window, or in an editor as the agent can be in there, until the
+// session's next reply. A window that shows no project is the reply's until the person sends to another project's chat from
+// it. `read` is taken already.
 #[allow(clippy::too_many_arguments)]
 fn late_reading<'a>(ev: &[&'a Event], labels: &[Option<&'a str>], spans: &[Span], input: &[Interval], typed: &Typed, replies: &[Reply<'a>], left: &[f64], read: &Labeled<'a>, params: &V6Params) -> Labeled<'a> {
     let mut done: HashMap<&str, Vec<f64>> = HashMap::new();
