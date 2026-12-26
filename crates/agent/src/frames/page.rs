@@ -464,6 +464,14 @@ mod tests {
     }
 
     #[test]
+    fn what_the_page_moves_at_once_fits_in_a_request() {
+        let at_once: usize = JS.split("const MOVE_AT_ONCE = ").nth(1).and_then(|s| s.split(';').next()).unwrap().parse().unwrap();
+        let body = json!({ "day": "2026-01-01", "pictures": vec!["a".repeat(64); at_once], "project": "\"".repeat(200) }).to_string();
+        assert!(at_once <= MAX_PICTURES && body.len() as u64 <= MAX_BODY, "{} bytes", body.len());
+        assert!(JS.contains("pictures.slice(i, i + MOVE_AT_ONCE)"));
+    }
+
+    #[test]
     fn every_file_the_page_loads_is_served() {
         let dir = std::env::temp_dir().join(format!("kairos-page-files-{}", std::process::id()));
         let (p, _rx) = page(&dir);
