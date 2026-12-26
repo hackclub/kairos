@@ -522,7 +522,7 @@ mod tests {
         #[cfg(not(windows))]
         let base = base.canonicalize().unwrap();
         let (mut saved, dirs) = (serde_json::Map::new(), ["game", "site"]);
-        for (dir, url, old) in [("game", r"C:\\Users\\Ada L\\game.git", r"\\Users\\Ada L\\game"), ("site", "/home/ada/site", "ada/site")] {
+        for (dir, url, old) in [("game", r"C:\\Users\\Ada L\\game.git", r"\\Users\\Ada L\\game"), ("site", "/home/ada/site", "ada/site"), ("app", "https://github.com/bri/app", r"\\Users\\Ada L\\app")] {
             fs::create_dir_all(base.join(dir).join(".git")).unwrap();
             fs::write(base.join(dir).join(".git/config"), format!("[remote \"origin\"]\n\turl = {url}\n")).unwrap();
             saved.insert(base.join(dir).to_string_lossy().into(), serde_json::json!({ "id": old, "at": 1.0 }));
@@ -537,6 +537,7 @@ mod tests {
             p.id
         };
         assert_eq!(dirs.map(look), dirs);
+        assert_eq!(look("app"), "bri/app", "it got its remote before the update");
         // Then they get a remote of their own.
         std::thread::sleep(Duration::from_millis(300));
         for dir in dirs {

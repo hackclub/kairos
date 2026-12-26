@@ -112,7 +112,9 @@ impl Turns {
         match &e.kind {
             Kind::Prompt { session, .. } | Kind::AgentStart { session } => {
                 self.0.retain(|_, t| e.ts - t.from < TURN_MAX_SECS);
-                self.0.insert(session.clone(), Turn { from: e.ts, project: e.project.clone(), harness: e.harness.clone() });
+                // Before 0.1.68 a project could go by its folder's whole Windows path.
+                let project = e.project.clone().filter(|p| !p.contains('\\'));
+                self.0.insert(session.clone(), Turn { from: e.ts, project, harness: e.harness.clone() });
             }
             Kind::ReplyDone { session, .. } => {
                 self.0.remove(session);
@@ -1074,6 +1076,15 @@ mod tests {
 
         rec.handle(Msg::Event(Event::new(3050.0, None, Kind::Receipt { token: "u".into() })));
         assert_eq!(rec.today.events.last().map(|e| e.kind.name()), Some("receipt"), "in a session a receipt goes out");
+    }
+
+    #[test]
+    fn the_end_of_a_turn_from_before_an_update_has_no_folder_path() {
+        let mut turns = Turns::default();
+        for (project, named) in [(r"\\Users\\Ada L\\game", None), ("ada/game", Some("ada/game"))] {
+            turns.note(&Event::new(10.0, Some(project.into()), Kind::AgentStart { session: "s".into() }));
+            assert_eq!(turns.end("s", 20.0).unwrap().project.as_deref(), named);
+        }
     }
 
     fn agent(ts: f64, session: &str, kind: &str) -> Event {
