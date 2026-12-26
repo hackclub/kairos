@@ -263,6 +263,7 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             data="$HOME/Library/Application Support/Kairos"
             bin="$data/bin"
+            log() { cat "$data/kairosd.log"; }
             restart() { launchctl kickstart -k "gui/$uid/dev.obayy.kairos"; }
             running() { launchctl print "gui/$uid/dev.obayy.kairos" | grep 'state = running' > /dev/null; }
           else
@@ -271,10 +272,11 @@ jobs:
             sudo loginctl enable-linger "$USER"
             export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
             for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
+            log() { sudo journalctl --no-pager -o cat _UID="$uid" | grep kairosd; }
             restart() { systemctl --user restart kairosd.service; }
             running() { systemctl --user is-active --quiet kairosd.service; }
           fi
-          fail() { echo "$1"; tail -40 "$data/kairosd.log"; ls -l "$bin"; exit 1; }
+          fail() { echo "$1"; log | tail -40; ls -l "$bin"; exit 1; }
           hash() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
           # Stands in for the server: says servers were turned on in settings, which has kairosd start again the way it
           # does after an update.
@@ -318,7 +320,7 @@ jobs:
           [ "$(cat "$data/update-skip")" = "$version" ] || fail 'the version that died is not skipped'
           [ ! -e "$bin/kairos.old-trial.json" ] || fail 'the update is still on trial after the roll back'
           running || fail 'the kairosd that was put back does not run under its supervisor'
-          grep -q 'put the previous version back' "$data/kairosd.log" || fail 'the log says nothing about the roll back'
+          log | grep 'is not running, put the previous version back' > /dev/null || fail 'the log says nothing about the roll back'
 
           stage
           restart
@@ -327,7 +329,7 @@ jobs:
           sleep 80
           [ -e "$bin/kairos.old-trial.json" ] && [ ! -e "$data/update-skip" ] || fail 'a kairosd that stayed up was replaced'
           running || fail 'kairosd does not run after an update that stayed up'
-          tail -20 "$data/kairosd.log"
+          log | tail -20
           "$bin/kairos" uninstall
           sleep 1
           ! running 2> /dev/null || fail 'kairosd runs after the uninstall'
