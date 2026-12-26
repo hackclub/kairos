@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -16,7 +16,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{account, paths};
+use crate::{account, child, paths};
 
 /// Release signing keys, newest first. Add the next key here one release before signing with it.
 pub const TRUSTED_KEYS: &[&str] = &["L0WyV4HaTE6v2Ey0dGMbi2J/yBB0vH2HE4/tb5CZhhg="];
@@ -424,40 +424,22 @@ fn download(mut body: impl Read, path: &Path, want: &FileInfo) -> Result<()> {
 
 pub fn binary_version(exe: &Path) -> Result<String> {
     let mut cmd = Command::new(exe);
-    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg("--version").stdin(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let mut tries = 0;
-    let mut child = loop {
-        match cmd.spawn() {
+    let done = loop {
+        match child::output(&mut cmd, VERSION_TIMEOUT) {
             Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 20 => {
                 tries += 1;
                 thread::sleep(Duration::from_millis(50));
             }
-            r => break r.with_context(|| format!("running {}", exe.display()))?,
+            r => break r.with_context(|| format!("running {}", exe.display())),
         }
     };
-    let mut out = child.stdout.take().expect("piped stdout");
-    let reader = thread::spawn(move || {
-        let mut text = String::new();
-        let _ = (&mut out).take(4096).read_to_string(&mut text);
-        text
-    });
-    let deadline = Instant::now() + VERSION_TIMEOUT;
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("{} did not answer --version in time", exe.display());
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    let text = reader.join().unwrap_or_default();
+    let Some((status, text)) = done? else { bail!("{} did not answer --version in time", exe.display()) };
     ensure!(status.success(), "{} --version failed ({status})", exe.display());
-    Ok(text.trim().to_string())
+    Ok(String::from_utf8_lossy(&text).trim().to_string())
 }
 
 pub fn installed_version(daemon: &Path) -> Option<Version> {

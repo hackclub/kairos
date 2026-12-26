@@ -7,13 +7,15 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+use kairos_core::child;
+
 const READY: &[u8] = b"kairos-ready";
 const DONE: &[u8] = b"kairos-done";
 const SIGN_IN: Duration = Duration::from_secs(15);
 const LONGEST_LINE: u64 = 1 << 20;
 
 pub struct Link {
-    child: Child,
+    child: Option<Child>,
     stdin: ChildStdin,
     out: BufReader<Pipe>,
 }
@@ -32,7 +34,7 @@ impl Link {
             let _ = said.send(String::from_utf8_lossy(&text).trim().to_string());
             let _ = std::io::copy(&mut err, &mut std::io::sink());
         });
-        let mut link = Link { child, stdin, out: BufReader::new(Pipe::new(out, SIGN_IN)) };
+        let mut link = Link { child: Some(child), stdin, out: BufReader::new(Pipe::new(out, SIGN_IN)) };
         match link.start() {
             Ok(()) => Ok(link),
             Err(e) => {
@@ -62,8 +64,9 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(c) = self.child.take() {
+            child::stop(c);
+        }
     }
 }
 

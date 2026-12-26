@@ -6,11 +6,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::child;
 use crate::sources::wsl::{distro_root, windows_path};
 
 /// On localhost inside WSL.
@@ -66,16 +67,7 @@ pub fn run(distro: &str, home: &str, script: &str, args: &[&str]) -> Result<i32>
     let mut stdin = child.stdin.take().context("no stdin for wsl.exe")?;
     let script = script.to_string();
     thread::spawn(move || stdin.write_all(script.as_bytes()));
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait()? {
-            return status.code().context("wsl.exe was stopped");
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    bail!("wsl.exe did not finish")
+    child::finish(child, WAIT)?.context("wsl.exe did not finish")?.code().context("wsl.exe was stopped")
 }
 
 /// The share of the distro a request names, when the name can only be a distro's.
@@ -399,7 +391,7 @@ true"#;
         assert_eq!((kept.len(), kept.last().map(String::as_str)), (3, Some(URL)), "Kairos was quit, so the plugin keeps its heartbeats");
         assert!(d.path(EXT).exists());
         d.program("c/Kairos/kairos.exe", "exec sleep 60");
-        let asked = Instant::now();
+        let asked = std::time::Instant::now();
         assert_eq!(d.env().len(), 3);
         assert!(asked.elapsed() < Duration::from_secs(20), "VS Code waits for it");
         d.program("c/Kairos/kairos.exe", "exit 3");

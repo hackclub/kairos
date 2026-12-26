@@ -1,5 +1,6 @@
 pub mod account;
 pub mod brand;
+pub mod child;
 pub mod credit;
 pub mod event;
 pub mod exclude;

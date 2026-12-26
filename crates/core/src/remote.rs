@@ -8,9 +8,14 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::child;
+
+/// ssh's config can run programs of the person's own (`Match exec`).
+const CONFIG_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct Remotes {
@@ -109,8 +114,9 @@ pub struct Endpoint {
 
 /// Where ssh would go with `args`, from its own reading of its config (`ssh -G`, which connects to nothing).
 pub fn endpoint(args: &[String]) -> Option<Endpoint> {
-    let out = ssh().arg("-G").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cmd = ssh();
+    cmd.arg("-G").args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    let text = child::text(&mut cmd, CONFIG_LIMIT)?;
     let value = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ').map(str::to_lowercase));
     Some(Endpoint { user: value("user")?, host: value("hostname")?, port: value("port")? })
 }

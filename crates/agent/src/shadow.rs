@@ -5,9 +5,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
+use kairos_core::child;
 use kairos_core::event::{Event, Kind, NoRelay};
 use kairos_core::paths::API_PORT;
 use kairos_core::wakatime::{self, Points};
@@ -211,37 +211,20 @@ fn command(cli: &Path, dir: &Path, claude: Option<&Path>) -> Command {
     cmd
 }
 
-fn execute(cmd: Command, cli: &Path) -> Result<()> {
-    let mut child = start(cmd, Stdio::null()).context("starting it")?;
-    match finish(&mut child, TIMEOUT)? {
-        Some(0) => Ok(()),
-        Some(code) => bail!("{} --sync-ai-activity exited with {code}", cli.display()),
+fn execute(mut cmd: Command, cli: &Path) -> Result<()> {
+    let child = unseen(&mut cmd).stdout(Stdio::null()).spawn().context("starting it")?;
+    match child::finish(child, TIMEOUT)? {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => bail!("{} --sync-ai-activity exited with {}", cli.display(), status.code().unwrap_or(-1)),
         None => bail!("{} --sync-ai-activity was stopped after {}s", cli.display(), TIMEOUT.as_secs()),
     }
 }
 
-/// Starts `cmd` with no window, no input and nothing on stderr.
-fn start(mut cmd: Command, stdout: Stdio) -> std::io::Result<Child> {
-    cmd.stdin(Stdio::null()).stdout(stdout).stderr(Stdio::null());
+/// `cmd` with no window, no input and nothing on stderr.
+fn unseen(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-    cmd.spawn()
-}
-
-/// Waits for `child`, stopping it after `max`. Its exit code, `None` if it was stopped.
-fn finish(child: &mut Child, max: Duration) -> Result<Option<i32>> {
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status.code().unwrap_or(-1)));
-        }
-        if started.elapsed() >= max {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0800_0000);
+    cmd.stdin(Stdio::null()).stderr(Stdio::null())
 }
 
 /// `wakatime-cli --version` of each file, asked again only when the file changes.
@@ -267,12 +250,7 @@ impl Versions {
 fn version(cli: &Path) -> Option<String> {
     let mut cmd = Command::new(cli);
     cmd.arg("--version");
-    let mut child = start(cmd, Stdio::piped()).ok()?;
-    if finish(&mut child, VERSION_TIMEOUT).ok()?? != 0 {
-        return None;
-    }
-    let mut text = String::new();
-    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    let text = child::text(unseen(&mut cmd), VERSION_TIMEOUT)?;
     let v: String = text.split_whitespace().next()?.chars().filter(|c| !c.is_control()).take(40).collect();
     (!v.is_empty()).then_some(v)
 }
