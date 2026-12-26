@@ -1,18 +1,19 @@
 use std::time::Duration;
 
+use kairos_core::http;
 use reqwest::blocking::Client;
 
 /// reqwest reads the system proxy once, when a client is built. After a connect failure or a timeout (a proxy that went
 /// away or came up since) the client is built again, so the next attempt reads the setting afresh.
 pub struct Fresh {
-    client: Client,
+    client: http::Client,
     build: Box<dyn Fn() -> reqwest::Result<Client> + Send>,
     stale: bool,
 }
 
 impl Fresh {
     pub fn new(build: impl Fn() -> reqwest::Result<Client> + Send + 'static) -> reqwest::Result<Fresh> {
-        Ok(Fresh { client: build()?, build: Box::new(build), stale: false })
+        Ok(Fresh { client: build()?.into(), build: Box::new(build), stale: false })
     }
 
     pub fn mark(&mut self) {
@@ -20,9 +21,10 @@ impl Fresh {
     }
 
     pub fn get(&mut self) -> &Client {
-        if std::mem::take(&mut self.stale) {
+        if self.stale && !http::crowded() {
+            self.stale = false;
             if let Ok(client) = (self.build)() {
-                self.client = client;
+                self.client = client.into();
             }
         }
         &self.client
@@ -35,9 +37,13 @@ pub fn client() -> reqwest::Result<Client> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::{Arc, Mutex};
+
+    use reqwest::dns::{Name, Resolve, Resolving};
 
     use super::*;
 
@@ -57,6 +63,33 @@ mod tests {
         assert!(proxied.is_connect());
         let other = Client::new().get("not a url").send().unwrap_err();
         assert!(!other.is_connect());
+    }
+
+    #[test]
+    fn a_client_stuck_in_a_lookup_is_replaced_without_waiting_for_it() {
+        struct Stuck(Mutex<Receiver<()>>);
+        impl Resolve for Stuck {
+            fn resolve(&self, _: Name) -> Resolving {
+                let _ = self.0.lock().unwrap().recv();
+                Box::pin(ready(Err("the test is over".into())))
+            }
+        }
+        let (_until, over) = channel();
+        let resolver = Arc::new(Stuck(Mutex::new(over)));
+        let mut fresh = Fresh::new(move || {
+            Client::builder().no_proxy().dns_resolver(resolver.clone()).timeout(Duration::from_millis(100)).build()
+        })
+        .unwrap();
+        let (tx, tries) = channel();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let _ = tx.send(fresh.get().get("http://kairos.invalid/").send().unwrap_err().is_timeout());
+                fresh.mark();
+            }
+        });
+        for _ in 0..3 {
+            assert_eq!(tries.recv_timeout(Duration::from_secs(5)), Ok(true));
+        }
     }
 
     #[test]

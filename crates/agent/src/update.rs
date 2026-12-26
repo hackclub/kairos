@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
-use kairos_core::{paths, update};
+use kairos_core::{http, paths, update};
 
 use crate::diag::diag;
 use crate::status::{self, Shared};
@@ -50,13 +50,17 @@ pub fn spawn(dir: PathBuf, status: Shared) {
         if let Ok(Some(_lock)) = update::lock(&dir) {
             update::cleanup(&install_dir);
         }
-        let mut failures = 0;
+        let (mut failures, mut client) = (0, None);
         loop {
-            match check(&dir, &install_dir, target, &status) {
+            match check(&dir, &install_dir, target, &status, &mut client) {
                 Ok(Some(version)) => restart(&dir, &install_dir, target, &format!("updated to {version}")),
                 Ok(None) => failures = 0,
                 Err(e) => {
                     failures += 1;
+                    // The next one reads the proxy setting afresh.
+                    if !http::crowded() {
+                        client = None;
+                    }
                     diag!("kairosd: update failed: {e:#}");
                 }
             }
@@ -65,8 +69,13 @@ pub fn spawn(dir: PathBuf, status: Shared) {
     });
 }
 
-fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared) -> Result<Option<String>> {
-    let client = update::Client::new(&update::server_for(dir))?;
+fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared, client: &mut Option<update::Client>) -> Result<Option<String>> {
+    let server = update::server_for(dir);
+    client.take_if(|c| c.server() != server.trim_end_matches('/'));
+    let client = match client {
+        Some(c) => c,
+        None => client.insert(update::Client::new(&server)?),
+    };
     let release = client.latest()?;
     let Some(version) = release.newer_than(env!("CARGO_PKG_VERSION"))?.map(|v| v.to_string()) else {
         return Ok(None);
