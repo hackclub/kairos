@@ -28,6 +28,7 @@
 {% block body %}
   {% if let Some(c) = connected %}<p class="hint px">{{ c }}</p>{% endif %}
   <p class="hint px" id="tzhint" data-tz="{{ timezone }}"{% if !timezone_set %} data-auto="1" data-csrf="{{ base.csrf }}"{% endif %} hidden>Your days are counted in {{ timezone }}, but your browser is in <b id="tzname"></b>. <a href="/settings#profile">Change your timezone</a></p>
+  {% if let Some((device, off)) = wrong_clock %}<p class="hint px">The clock on {{ device }} is {{ off }}. Set it right and your time lands at the right hour.</p>{% endif %}
   {% if devices.is_empty() %}
     <section id="setup">
       <h2>Set up your first computer</h2>

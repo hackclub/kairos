@@ -16,6 +16,13 @@ use crate::util::now;
 /// A clock this much off from the last row's starts a new one.
 const SKEW_STEP_SECS: f64 = 120.0;
 
+/// A clock is wrong when it's at least this far off, by the same amount in each of the last hours with uploads. An upload
+/// a sleep held up looks like a clock that is behind, but never by the same amount for hours.
+const WRONG_SECS: f64 = 300.0;
+const WRONG_HOURS: i64 = 3;
+const WRONG_SPREAD_SECS: f64 = 10.0;
+const WRONG_SEEN_DAYS: i32 = 7;
+
 type Range<T> = (T, T, u32, [u8; 2]);
 
 #[derive(Default)]
@@ -182,6 +189,24 @@ pub async fn clock(c: &impl GenericClient, device_id: i64, skew: f64) -> Result<
     )
     .await?;
     Ok(())
+}
+
+/// The person's device whose clock is off the most, by name, and how many seconds it's behind. Its last upload has to say
+/// so too, so a clock set right is off the list at once.
+pub async fn wrong_clock(c: &impl GenericClient, user_id: i64) -> Result<Option<(String, f64)>> {
+    let row = c
+        .query_opt(
+            "SELECT d.name, h.lo FROM devices d
+             CROSS JOIN LATERAL (SELECT clock_skew FROM device_networks WHERE device_id = d.id ORDER BY since DESC LIMIT 1) n
+             CROSS JOIN LATERAL (SELECT count(*) hours, min(skew) lo, max(skew) hi FROM
+                (SELECT skew FROM device_clocks WHERE device_id = d.id ORDER BY since + skew DESC LIMIT $2) l) h
+             WHERE d.user_id = $1 AND d.revoked_at IS NULL AND d.last_seen_at > now() - make_interval(days => $3)
+                AND h.hours = $2 AND h.hi - h.lo <= $4 AND abs(h.lo) >= $5 AND abs(n.clock_skew - h.lo) <= $6
+             ORDER BY abs(h.lo) DESC LIMIT 1",
+            &[&user_id, &WRONG_HOURS, &WRONG_SEEN_DAYS, &WRONG_SPREAD_SECS, &WRONG_SECS, &SKEW_STEP_SECS],
+        )
+        .await?;
+    Ok(row.map(|r| (r.get(0), r.get(1))))
 }
 
 pub async fn record(c: &impl GenericClient, device_id: i64, s: &Seen<'_>) -> Result<()> {
