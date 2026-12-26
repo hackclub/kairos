@@ -3,6 +3,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use serde_json::{json, Value};
+use tokio_postgres::error::SqlState;
 
 #[derive(Debug)]
 pub struct AppError {
@@ -31,6 +32,10 @@ impl IntoResponse for AppError {
 impl<E: Into<anyhow::Error>> From<E> for AppError {
     fn from(e: E) -> AppError {
         let e: anyhow::Error = e.into();
+        // Postgres takes no NUL in text, and a name in a URL can have one.
+        if e.downcast_ref::<tokio_postgres::Error>().and_then(|e| e.code()) == Some(&SqlState::CHARACTER_NOT_IN_REPERTOIRE) {
+            return err(StatusCode::BAD_REQUEST, "not a name");
+        }
         tracing::error!(error = format!("{e:#}"), "request failed");
         AppError { status: StatusCode::INTERNAL_SERVER_ERROR, body: json!({ "error": "internal" }), retry_after: None }
     }
