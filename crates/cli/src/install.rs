@@ -65,6 +65,15 @@ fn place(from: &Path, to: &Path) -> Result<()> {
     swapped.with_context(|| format!("writing {}", to.display()))
 }
 
+/// Without one to place, an app from an earlier install goes away, so it never runs beside a newer kairosd. Kairosd gets
+/// an app that is missing here by itself, so nothing that goes wrong with it holds up the install.
+fn place_app(from: &Path, to: &Path, desktop: bool) {
+    let wanted = from.is_file() && (desktop || to.exists());
+    if !(wanted && place(from, to).is_ok()) && !remove(to) {
+        let _ = fs::rename(to, to.with_extension("old"));
+    }
+}
+
 /// Moves `tmp` over `to`. A file that is in use can't be replaced but can be renamed, so `to` goes aside to `.old` once;
 /// if `tmp` never gets there, `to` is put back.
 fn swap_in(tmp: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>, pause: Duration) -> std::io::Result<()> {
@@ -116,6 +125,14 @@ pub fn daemon_pid() -> Option<u32> {
         return None;
     }
     fs::read_to_string(paths::data_dir().join("kairosd.pid")).ok()?.trim().parse().ok()
+}
+
+fn close_app() {
+    if cfg!(windows) {
+        run("taskkill", &["/IM", "kairos-app.exe", "/F"]);
+    }
+    #[cfg(unix)]
+    run("pkill", &["-x", "-U", &unsafe { libc::getuid() }.to_string(), "kairos-app"]);
 }
 
 fn terminate(pid: u32) {
@@ -540,7 +557,7 @@ mod os {
     }
 
     fn write_entry(dir: &Path, version: &str) -> Result<()> {
-        let size: u64 = ["kairos.exe", "kairosd.exe"].iter().filter_map(|n| fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
+        let size: u64 = ["kairos.exe", "kairosd.exe", "kairos-app.exe"].iter().filter_map(|n| fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
         let size_kb = u32::try_from(size / 1024).unwrap_or(u32::MAX);
         reg::set(gen::UNINSTALL_KEY, &gen::uninstall_values(dir, version, size_kb))
             .context("could not add Kairos to Apps & features")
@@ -1032,10 +1049,10 @@ pub fn at_login(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-struct Here {
+pub struct Here {
     wsl: bool,
     gnome: bool,
-    desktop: bool,
+    pub desktop: bool,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1049,7 +1066,7 @@ fn has_local_desktop(display: Option<&str>, wayland: Option<&str>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn here() -> Here {
+pub fn here() -> Here {
     Here {
         wsl: is_wsl(fs::read_to_string("/proc/version").ok().as_deref(), std::env::var("WSL_DISTRO_NAME").ok().as_deref()),
         gnome: kairos_core::gnome_extension::is_gnome_session(),
@@ -1058,7 +1075,7 @@ fn here() -> Here {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn here() -> Here {
+pub fn here() -> Here {
     Here { wsl: false, gnome: false, desktop: true }
 }
 
@@ -1190,6 +1207,7 @@ pub fn install(args: &[String]) -> Result<()> {
     place(&me, &dir.join(exe("kairos")))?;
     let daemon = dir.join(exe("kairosd"));
     place(&daemon_src, &daemon)?;
+    place_app(&me.with_file_name(exe("kairos-app")), &dir.join(exe("kairos-app")), env.desktop);
     let started = os::enable(&daemon, env.desktop)?;
     desktop_integration();
     println!("{}", started_line(started, env.desktop, user_for_hint().as_deref()));
@@ -1310,6 +1328,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
         }
     }
     let dir = install_dir()?;
+    close_app();
     os::stop();
     os::disable()?;
     remove_desktop_integration();
@@ -1335,7 +1354,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
         update::cleanup(&dir);
     }
     let mut busy = Vec::new();
-    for name in ["kairos", "kairosd"] {
+    for name in ["kairos", "kairosd", "kairos-app"] {
         let path = dir.join(exe(name));
         if !remove(&path) {
             busy.push(path);

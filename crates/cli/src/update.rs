@@ -27,6 +27,15 @@ pub fn update(args: &[String]) -> Result<()> {
     let client = release::Client::new(&release::server_for(&data))?;
     let latest = client.latest().with_context(|| format!("could not check {} for updates", client.server()))?;
     let Some(version) = latest.newer_than(&installed)?.map(|v| v.to_string()) else {
+        if !check_only && install::here().desktop {
+            if let Some(_lock) = release::lock(&data)? {
+                match client.add_app(&latest, target, &dir, &installed) {
+                    Ok(release::App::Added) => println!("Added the Kairos app."),
+                    Ok(_) => {}
+                    Err(e) => println!("Note: {e:#}"),
+                }
+            }
+        }
         println!("Kairos {installed} is up to date.");
         return Ok(());
     };

@@ -85,6 +85,23 @@ fn last_run(data: &Path) -> String {
     }
 }
 
+fn app_line(app: &Path) -> String {
+    if !app.is_file() {
+        return "not installed".into();
+    }
+    let version = update::binary_version(app).unwrap_or_else(|_| "does not run".into());
+    let out = std::process::Command::new(app).arg("check").stdin(std::process::Stdio::null()).output();
+    let check = match out {
+        Ok(o) if o.status.success() => "ok".into(),
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr).split_whitespace().collect::<Vec<_>>().join(" ");
+            if said.is_empty() { o.status.to_string() } else { said.chars().take(300).collect() }
+        }
+        Err(e) => e.to_string(),
+    };
+    format!("{version} ({}), check: {check}", app.display())
+}
+
 fn duration(secs: f64) -> String {
     let m = (secs / 60.0).round() as u64;
     format!("{}h {:02}m", m / 60, m % 60)
@@ -194,6 +211,7 @@ pub fn doctor() -> Result<()> {
             None => "not installed".into(),
         },
     );
+    row("kairos-app", dir.as_ref().map_or_else(|| "not installed".into(), |d| app_line(&d.join(install::exe("kairos-app")))));
     row(
         "latest release",
         match update::Client::new(&server).and_then(|c| c.latest()) {
