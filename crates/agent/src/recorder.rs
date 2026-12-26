@@ -11,6 +11,7 @@ use kairos_core::event::{input_bits, load_events_with, log_files, Class, Event, 
 use kairos_core::paths;
 use kairos_core::project::renames;
 
+use crate::beats::Beats;
 use crate::diag::diag;
 use crate::log::Log;
 use crate::machine;
@@ -55,6 +56,7 @@ pub struct Recorder {
     held: Vec<Event>,
     /// What the log couldn't take (a full disk), in order. The readers have moved past it, so it's tried again from here.
     unwritten: VecDeque<Event>,
+    beats: Beats,
     today: Today,
     /// When kairosd last looked and what the clocks of `machine` read then.
     awake: Option<(f64, (f64, f64))>,
@@ -306,6 +308,7 @@ impl Recorder {
             left_work: None,
             held: Vec::new(),
             unwritten: VecDeque::new(),
+            beats: Beats::load(dir),
             today,
             awake: None,
             next_status: Instant::now(),
@@ -343,6 +346,7 @@ impl Recorder {
         while let Some(e) = self.unwritten.front() {
             let written = self.log.append(e.clone())?;
             self.unwritten.pop_front();
+            self.beats.add(&written);
             diag!("kairosd: {}", describe(&written));
             if let (Some(watch), Kind::ProjectAlias { .. } | Kind::ProjectRepo { .. }) = (&self.watch, &written.kind) {
                 let _ = watch.send(Watch::Written(written.clone()));
@@ -534,6 +538,7 @@ impl Recorder {
             // A receipt is stamped when it arrives, so held back it would still say when the computer was on.
             Msg::Event(e) if matches!(e.kind, Kind::Screen { .. } | Kind::Slept { .. } | Kind::Receipt { .. }) => self.send(e),
             Msg::Event(e) if is_fact(&e.kind) => self.fact(e),
+            Msg::Event(e) if self.beats.has(&e) => {}
             Msg::Event(e) | Msg::Hook(e) => self.write(e),
             Msg::PresenceReady => {
                 diag!("kairosd: presence detection active");
@@ -1163,6 +1168,41 @@ mod tests {
             load_events_with(&f, |e| out.push(e)).unwrap();
         }
         out
+    }
+
+    #[test]
+    fn a_history_of_agent_heartbeats_sent_again_is_logged_once_and_counts_the_same() {
+        use kairos_core::credit::agent_runtime;
+        let (mut rec, dir) = recorder("beats");
+        let beat = |ts: f64, at: f64, ai_lines| {
+            let kind = Kind::AiHeartbeat { at, sent: true, agent: Some("claude-code".into()), path: Some("a.rs".into()), language: None, write: false, ai_lines };
+            Event::new(ts, Some("o/r".into()), kind)
+        };
+        let mut every = vec![focus(900.0, Class::Editor)];
+        for minute in 0..30 {
+            let ts = 960.0 + f64::from(minute) * 60.0;
+            every.push(Event::new(ts, None, Kind::Present { input: None, keys: None, injected: None }));
+            match minute {
+                3 => every.push(agent(ts + 1.0, "s", "prompt")),
+                4 => every.push(agent(ts + 1.0, "s", "start")),
+                20 => every.push(agent(ts + 1.0, "s", "reply")),
+                _ => {}
+            }
+            every.extend((0..=minute).map(|n| beat(ts + 2.0, 100.0 + f64::from(n), None)));
+        }
+        every.push(beat(5000.0, 100.0, Some(4)));
+        for e in &every[1..] {
+            rec.handle(Msg::Event(e.clone()));
+        }
+        let kept = logged(&dir);
+        let beats: Vec<(f64, Option<i64>)> =
+            kept.iter().filter_map(|e| if let Kind::AiHeartbeat { at, ai_lines, .. } = &e.kind { Some((*at, *ai_lines)) } else { None }).collect();
+        let once: Vec<(f64, Option<i64>)> = (0..30).map(|n| (100.0 + f64::from(n), None)).chain([(100.0, Some(4))]).collect();
+        assert_eq!(beats, once, "and the one that says something new");
+        let credit = Rule::CURRENT.apply(&every);
+        assert!(!credit.is_empty());
+        assert_eq!(Rule::CURRENT.apply(&kept), credit);
+        assert_eq!(agent_runtime(&kept), agent_runtime(&every));
     }
 
     fn turn_ends(events: &[Event]) -> Vec<(f64, &str, usize)> {

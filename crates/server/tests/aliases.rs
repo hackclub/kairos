@@ -538,5 +538,8 @@ async fn the_newest_address_stays_when_an_older_log_arrives_after_it() {
     old.push(t - 90_000.0, Some("ada/site"), repo("https://gitlab.com/ada/site"));
     assert_eq!(upload(&app, &desktop, old.take()).await.status, StatusCode::OK);
     assert_eq!(links(&app).await["ada/site"], "https://codeberg.org/ada/site");
+    chain.push(t - 4800.0, Some("ada/site"), repo("https://github.com/ada/site"));
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    assert_eq!(links(&app).await["ada/site"], "https://github.com/ada/site", "GitHub is an address like any other");
     app.finish().await;
 }

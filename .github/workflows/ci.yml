@@ -55,6 +55,9 @@ jobs:
       - name: wakatime-cli reads an agent's log
         shell: bash
         run: cargo test --locked -p kairos-agent -- --ignored --exact api::tests::the_real_wakatime_cli_sends_what_it_makes_of_a_claude_log --nocapture
+      - name: wakatime-cli sends to both trackers while Kairos is quit
+        shell: bash
+        run: cargo test --locked -p kairos-agent -- --ignored --exact api::tests::the_real_wakatime_cli_sends_to_both_trackers_while_kairos_is_quit --nocapture
       - name: the official wakatime-cli replaces an older one Kairos got
         shell: bash
         run: cargo test --locked -p kairos-core --features client -- --ignored --exact wakatime_cli::tests::the_official_wakatime_cli_replaces_an_older_one_kairos_got --nocapture
@@ -250,6 +253,87 @@ jobs:
           Start-Sleep -Seconds 12
           if (Get-Process kairosd -ErrorAction SilentlyContinue) { Fail 'kairosd is still running' }
           if (Test-Path $dir) { Fail 'install folder was not cleaned up' }
+      - name: update roll back under systemd and launchd
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          built="$PWD/target/dist"
+          uid=$(id -u)
+          if [ "$RUNNER_OS" = macOS ]; then
+            data="$HOME/Library/Application Support/Kairos"
+            bin="$data/bin"
+            log() { cat "$data/kairosd.log"; }
+            restart() { launchctl kickstart -k "gui/$uid/dev.obayy.kairos"; }
+            running() { launchctl print "gui/$uid/dev.obayy.kairos" | grep 'state = running' > /dev/null; }
+          else
+            data="$HOME/.local/share/kairos"
+            bin="$HOME/.local/bin"
+            sudo loginctl enable-linger "$USER"
+            export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+            for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
+            log() { sudo journalctl --no-pager -o cat _UID="$uid" | grep kairosd; }
+            restart() { systemctl --user restart kairosd.service; }
+            running() { systemctl --user is-active --quiet kairosd.service; }
+          fi
+          fail() { echo "$1"; log | tail -40; ls -l "$bin"; exit 1; }
+          hash() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+          # Stands in for the server: says servers were turned on in settings, which has kairosd start again the way it
+          # does after an update.
+          cat > "$RUNNER_TEMP/settings.py" <<'EOF'
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  known = self.path == "/api/v1/labels"
+                  body = b'{"on":false,"remote_on":true}' if known else b"{}"
+                  self.send_response(200 if known else 404)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *a): pass
+          HTTPServer(("127.0.0.1", 8098), H).serve_forever()
+          EOF
+          python3 "$RUNNER_TEMP/settings.py" &
+          trap "kill $!" EXIT
+          mkdir -p "$data"
+          echo '{"server":"http://127.0.0.1:8098","token":"t","username":"u"}' > "$data/account.json"
+          version=$("$built/kairosd" --version | cut -d ' ' -f 2)
+          # The state an update leaves: the pair before it set aside, the new one in its place.
+          stage() {
+            rm -f "$bin"/kairos*.old* "$data/update-skip" "$data/remotes.json"
+            for n in kairos kairosd; do mv "$bin/$n" "$bin/$n.old"; cp "$built/$n" "$bin/$n"; done
+            echo '{"version":"'"$version"'","starts":0,"backups":[["kairos","kairos.old"],["kairosd","kairosd.old"]]}' > "$bin/kairos.old-trial.json"
+          }
+
+          "$built/kairos" install --no-login
+          running || fail 'kairosd does not run under its supervisor'
+          stage
+          # Fails once, then ends as if all was well, which a supervisor takes for a kairosd that was quit.
+          rm -f "$bin/kairosd"
+          printf '#!/bin/sh\necho start >> "%s"\n[ "$(wc -l < "%s")" -gt 1 ]\n' "$RUNNER_TEMP/starts" "$RUNNER_TEMP/starts" > "$bin/kairosd"
+          chmod +x "$bin/kairosd"
+          for i in $(seq 30); do [ -s "$RUNNER_TEMP/starts" ] && break; sleep 2; done
+          [ -s "$RUNNER_TEMP/starts" ] || fail 'the updated kairosd was never started'
+          for i in $(seq 65); do [ -e "$data/update-skip" ] && break; sleep 2; done
+          sleep 5
+          [ "$(hash "$bin/kairosd")" = "$(hash "$built/kairosd")" ] || fail 'the kairosd before the update was not put back'
+          [ "$(cat "$data/update-skip")" = "$version" ] || fail 'the version that died is not skipped'
+          [ ! -e "$bin/kairos.old-trial.json" ] || fail 'the update is still on trial after the roll back'
+          running || fail 'the kairosd that was put back does not run under its supervisor'
+          log | grep 'is not running, put the previous version back' > /dev/null || fail 'the log says nothing about the roll back'
+
+          stage
+          restart
+          for i in $(seq 30); do pgrep -f watch-update > /dev/null && break; sleep 2; done
+          pgrep -f watch-update > /dev/null || fail 'nothing watches the update'
+          sleep 80
+          [ -e "$bin/kairos.old-trial.json" ] && [ ! -e "$data/update-skip" ] || fail 'a kairosd that stayed up was replaced'
+          running || fail 'kairosd does not run after an update that stayed up'
+          log | tail -20
+          "$bin/kairos" uninstall
+          sleep 1
+          ! running 2> /dev/null || fail 'kairosd runs after the uninstall'
+          rm -rf "$data/account.json" "$data/remotes.json"
       - name: windows install.ps1 test
         if: runner.os == 'Windows'
         shell: powershell

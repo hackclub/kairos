@@ -1364,6 +1364,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// What an editor's save does while Kairos is quit.
+    #[test]
+    #[ignore = "downloads the official wakatime-cli and runs it"]
+    fn the_real_wakatime_cli_sends_to_both_trackers_while_kairos_is_quit() {
+        use kairos_core::wakatime::{connect_hackatime, park, take, HACKATIME_API_URL};
+        let tmp = std::env::temp_dir().join(format!("kairos-api-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cli = kairos_core::wakatime_cli::install_in(&tmp.join("cli")).unwrap();
+        let (hackatime_key, their_key) = ("11111111-2222-4333-8444-555555555555", "99999999-8888-4777-8666-555555555555");
+        let took = r#"{"responses":[[{"data":{}},201]]}"#;
+        let ((hackatime, first), (splitter, second)) = (wakatime_server(202, took), wakatime_server(202, took));
+        let (data, cfg, file) = (tmp.join("data"), tmp.join(".wakatime.cfg"), tmp.join("main.rs"));
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        std::fs::write(&cfg, format!("[settings]\napi_url = {splitter}\napi_key = {their_key}\n")).unwrap();
+        take(&data, &cfg).unwrap();
+        connect_hackatime(&data, &cfg, hackatime_key).unwrap();
+        park(&data).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains(HACKATIME_API_URL), "{text}");
+        std::fs::write(&cfg, text.replace(HACKATIME_API_URL, &hackatime)).unwrap();
+        let out = std::process::Command::new(&cli)
+            .args(["--write", "--verbose", "--plugin", "vscode/1.106.0 vscode-wakatime/25.3.0", "--entity"])
+            .arg(&file)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--log-file")
+            .arg(tmp.join("wakatime.log"))
+            .env("WAKATIME_HOME", &tmp)
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(tmp.join("wakatime.log")).unwrap_or_default();
+        for (seen, key) in [(first, hackatime_key), (second, their_key)] {
+            let (path, auth, _) = seen.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{out:?}\n{log}"));
+            assert!(path.contains("/heartbeats"), "{path}");
+            assert_eq!(auth, Some(format!("Basic {}", BASE64.encode(key))));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn heartbeats_from_an_excluded_folder_are_answered_and_not_recorded() {
         let data = std::env::temp_dir().join(format!("kairos-api-excluded-{}", std::process::id()));
