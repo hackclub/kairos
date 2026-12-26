@@ -27,7 +27,7 @@ release() {
     swap "s#\"L0WyV4HaTE6v2Ey0dGMbi2J/yBB0vH2HE4/tb5CZhhg=\"#\"$pub\"#" "$src/crates/core/src/update.rs"
     swap 's/^(const FIRST: Duration = ).*/$1Duration::from_secs(5);/; s/^(const EVERY: Duration = ).*/$1Duration::from_secs(8);/; s/^(const RETRY: Duration = ).*/$1Duration::from_secs(4);/' "$src/crates/agent/src/update.rs"
     for f in Cargo.toml crates/server/Cargo.toml crates/app/Cargo.toml; do
-        [ ! -f "$src/$f" ] || swap "s/^version = \"0\.1\.66\"/version = \"$v\"/" "$src/$f"
+        [ ! -f "$src/$f" ] || swap "s/^version = \"[0-9.]+\"/version = \"$v\"/" "$src/$f"
     done
     if [ "${3:-}" = broken ]; then
         swap 's/^(    if std::env::args\(\)\.nth\(1\)\.as_deref\(\) == Some\("--watch-update"\) \{)/    if true { std::process::exit(1); }\n$1/' "$src/crates/agent/src/main.rs"
