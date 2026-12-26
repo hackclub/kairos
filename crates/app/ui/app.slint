@@ -231,6 +231,7 @@ component Head inherits HorizontalLayout {
 
 component SessionView inherits VerticalLayout {
     in property <SessionRow> item;
+    in property <bool> tracking;
     callback hover(bool);
     if root.item.gap != "": HorizontalLayout { height: 32px; padding-left: 102px; Text { text: root.item.gap; font-size: 13px; color: Look.soft; vertical-alignment: center; } }
     if root.item.gap == "": Rectangle { height: 8px; }
@@ -257,7 +258,7 @@ component SessionView inherits VerticalLayout {
             VerticalLayout {
                 alignment: start; spacing: 5px;
                 Text { text: root.item.total; font-family: Look.head; font-weight: 600; font-size: 20px; color: Look.ink; horizontal-alignment: right; }
-                if root.item.live: HorizontalLayout { alignment: end; spacing: 7px; Live { } Text { text: "Tracking"; font-size: 14px; color: Look.field; } }
+                if root.item.live && root.tracking: HorizontalLayout { alignment: end; spacing: 7px; Live { } Text { text: "Tracking"; font-size: 14px; color: Look.field; } }
             }
         }
         touch := TouchArea { changed has-hover => { root.hover(self.has-hover); } }
@@ -289,6 +290,7 @@ export component App inherits Window {
     in property <string> total: "0m";
     in property <string> caption: "focus time today";
     in property <string> trouble;
+    in property <bool> tracking;
     in property <[KindRow]> kinds;
     in property <string> agents: "0m";
     in property <string> day;
@@ -407,7 +409,7 @@ export component App inherits Window {
                     if root.tab == 0: VerticalLayout {
                         Head { text: root.day; steps: true; has-next: root.day-next; unit: "day"; step(n) => { root.step-day(n); } }
                         Rectangle { height: 8px; }
-                        for s[i] in root.sessions: SessionView { item: s; hover(on) => { root.hover(on ? i : -1); } }
+                        for s[i] in root.sessions: SessionView { item: s; tracking: root.tracking; hover(on) => { root.hover(on ? i : -1); } }
                         if root.sessions.length == 0: Text { height: 60px; text: root.empty; color: Look.soft; font-size: 16px; vertical-alignment: center; }
                     }
                     if root.tab == 1: VerticalLayout {

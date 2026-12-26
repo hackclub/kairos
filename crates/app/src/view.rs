@@ -43,6 +43,10 @@ pub fn trouble(status: Option<&Status>, now: f64) -> Option<String> {
     s.signed_out().then(|| "Not signed in".into())
 }
 
+pub fn tracking(status: Option<&Status>, now: f64) -> bool {
+    status.is_some_and(|s| s.paused_until.is_none_or(|u| u <= now))
+}
+
 pub fn kinds(work: &ByWork) -> ModelRc<KindRow> {
     let shown = |w: &Work| matches!(w, Work::Typing | Work::Reading | Work::Editing | Work::Testing) || work.get(w).is_some_and(|s| *s >= SHOWN);
     model(

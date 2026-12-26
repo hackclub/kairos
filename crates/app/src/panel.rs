@@ -244,7 +244,7 @@ fn show(p: &Panel, day: &Day, status: Option<&Status>) {
     p.set_signed_out(status.is_some_and(|s| paused.is_none() && s.signed_out() && !matches!(s.signin, Signin::Waiting { .. })));
     p.set_offline(status.is_none());
     p.set_paused(paused.is_some());
-    p.set_tracking(status.is_some() && paused.is_none());
+    p.set_tracking(view::tracking(status, now()));
     p.set_now_project(now_project.into());
     p.set_now_tool(tool.into());
     p.set_total(duration(day.secs).into());

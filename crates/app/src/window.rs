@@ -148,7 +148,10 @@ fn to_front(app: &App) {
 fn load_status(weak: Weak<App>) {
     thread::spawn(move || {
         let status = Api::new().and_then(|a| a.status()).ok();
-        let _ = weak.upgrade_in_event_loop(move |app| app.set_trouble(view::trouble(status.as_ref(), now()).unwrap_or_default().into()));
+        let _ = weak.upgrade_in_event_loop(move |app| {
+            app.set_trouble(view::trouble(status.as_ref(), now()).unwrap_or_default().into());
+            app.set_tracking(view::tracking(status.as_ref(), now()));
+        });
     });
 }
 

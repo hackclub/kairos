@@ -2,6 +2,7 @@
 set -u
 export DISPLAY=:9 TZ=Etc/GMT-11 KAIROS_SERVER=http://127.0.0.1:9 KAIROS_DIR="${RUNNER_TEMP:-/tmp}/demo" XDG_CURRENT_DESKTOP=XFCE
 unset WAYLAND_DISPLAY; mkdir -p shots; failed=0
+trap 'kill $(jobs -p) 2> /dev/null' EXIT
 is() { echo "$1: $2"; [ "$2" = "$3" ] || { echo "  expected $3"; failed=1; }; }
 shot() { import -window root "shots/$1.png"; }
 open() { pgrep -x kairos-app | wc -l; }
