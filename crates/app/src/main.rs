@@ -32,8 +32,9 @@ fn main() -> ExitCode {
             println!("kairos-app {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        // Whether windows can open here at all. On Linux that takes libraries a desktop may not have.
-        Some("check") => panel::select_backend(),
+        // Whether windows can open here at all. On Linux that takes libraries a desktop may not have. They always can on
+        // macOS, where trying would put Kairos in the Dock, and whoever opened it just then would get nothing.
+        Some("check") => if cfg!(target_os = "macos") { Ok(()) } else { panel::select_backend() },
         Some("panel") => match panel::run(&args[1..]) {
             Ok(panel::Left::ToSignIn) => return ExitCode::from(SIGN_IN),
             Ok(panel::Left::Closed) => Ok(()),

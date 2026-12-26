@@ -12,6 +12,8 @@ mkdir -p "$out/shots"; shot() { screencapture -x "$out/shots/$1.png"; }
 started=$(date '+%Y-%m-%d %H:%M:%S')
 asked() { log show --style compact --start "$started" --predicate 'process == "tccd" AND eventMessage CONTAINS "SystemPolicyAppBundles"' 2>/dev/null | grep -c SystemPolicyAppBundles; }
 tcc() { echo "     App Management lines in the log after $1: $(asked)"; }
+on_screen() { osascript -e 'tell application "System Events" to count windows of process "kairos-app"' 2>/dev/null || echo 0; }
+processes() { ps -axo pid,etime,command | grep '[k]airos-app'; }
 registered() { /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -c "path:.*$bundle "; }
 
 latest 0.1.66; sh "$repo/packaging/install.sh" --no-login; is "install of a two-file release" "$?/$(all)" 0/0.1.66/
@@ -20,21 +22,25 @@ is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" "
 is "no quarantine" "$(xattr -r "$bundle" | grep -c quarantine)" 0; tcc "adding it"
 
 open -b $id; is "found by its name right away" $? 0
-sleep 4; is "one window" "$(windows)" 1; shot window
+sleep 4; is "one window" "$(windows)/$(on_screen)" 1/1; shot window; processes
 echo "     in the Dock as: $(osascript -e 'tell application "System Events" to get name of every process whose background only is false' 2>&1)"
 echo "     Launch Services knows it: $(registered)"; wait_for 30 "$bundle" mdfind "kMDItemCFBundleIdentifier == $id"
 echo "     Spotlight finds: $(mdfind "kMDItemCFBundleIdentifier == $id")"
 
 old=$(pgrep -x kairos-app); latest 0.1.68; wait_for 60 0.1.68/0.1.68 all; is "update with the window open" "$(all)" 0.1.68/0.1.68
-sleep 8; is "the window stays" "$(pgrep -x kairos-app)" "$old"; shot window-after-update; tcc "replacing it while open"
+sleep 8; is "the window stays" "$(pgrep -x kairos-app)/$(on_screen)" "${old:-none}/1"; shot window-after-update; tcc "replacing it while open"
 open -b $id; sleep 4; new=$(pgrep -x kairos-app); is "opening Kairos closes it and opens the new one" "$([ "$new" != "$old" ] && ps -o comm= -p "${new:-0}")" "$app"; shot window-new
-open -b $id; sleep 3; is "once more leaves that one" "$(pgrep -x kairos-app)" "$new"
+open -b $id; sleep 3; is "once more leaves that one" "$(pgrep -x kairos-app)" "$new"; processes
 is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; pkill -x kairos-app
 is "nothing is left over" "$(ls "$bin" | grep -c old)" 0
 
 latest 0.1.69; wait_for 60 0.1.69/0.1.69 all; is "a broken update goes in" "$(all)" 0.1.69/0.1.69
 wait_for 150 0.1.68/0.1.68 all; is "and all three come back" "$(all)" 0.1.68/0.1.68; tcc "putting it back"
-is "the app that came back is whole" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; open -b $id; sleep 4; is "and opens" "$(windows)" 1; pkill -x kairos-app
+is "the app that came back is whole" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; open -b $id; sleep 4; is "and opens" "$(windows)/$(on_screen)" 1/1; pkill -x kairos-app
+
+"$app" panel 760 0 30 24 & panel=$!
+echo "     the panel is, every quarter of a second: $(for i in $(seq 12); do lsappinfo info -only ApplicationType $panel | cut -d '"' -f 4; sleep .25; done | uniq -c | xargs)"; shot panel
+open -b $id; sleep 4; echo "     opening Kairos over the panel gives $(on_screen) window(s):"; processes; shot over-panel; pkill -x kairos-app
 
 latest 0.1.68; mkdir -p "$out/trash"; mv "$bundle" "$out/trash/"; pkill -x kairosd; sleep 30; is "an app moved to the Trash stays there" "$(all)" 0.1.68/
 "$bin/kairos" update; is "until kairos update" "$(all)" 0.1.68/0.1.68

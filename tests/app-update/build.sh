@@ -2,7 +2,7 @@
 # Builds what macos.sh, windows.ps1 and linux.sh update between, for the system it runs on:
 #   tests/app-update/build.sh OUT
 # 0.1.66 is the real tag, from before the app. 0.1.67 and 0.1.68 are this checkout. The kairosd of 0.1.69 answers --version
-# and then ends, so it has to be put back. All trust a key made here and look for updates every few seconds.
+# and ends as soon as it has started, so it has to be put back. All trust a key made here and look for updates every few seconds.
 set -eu
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -30,7 +30,7 @@ release() {
         [ ! -f "$src/$f" ] || swap "s/^version = \"[0-9.]+\"/version = \"$v\"/" "$src/$f"
     done
     if [ "${3:-}" = broken ]; then
-        swap 's/^(    if std::env::args\(\)\.nth\(1\)\.as_deref\(\) == Some\("--watch-update"\) \{)/    if true { std::process::exit(1); }\n$1/' "$src/crates/agent/src/main.rs"
+        swap 's/^    update::begin\(&dir\);$/$&\n    if true { std::process::exit(1); }/' "$src/crates/agent/src/main.rs"
         grep -q 'if true { std::process::exit(1); }' "$src/crates/agent/src/main.rs"
     fi
     (cd "$src" && cargo build -p kairos-cli -p kairos-agent)
