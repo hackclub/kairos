@@ -88,8 +88,9 @@ struct Turn {
 // Patches and shell commands whose results the rollout logged, once each even if two event
 // generations report the same call.
 const DONE_KEPT: usize = 256;
-// Between turns only the last few can still come up again.
+// Between turns only the last few can still come up again, and only soon after.
 const DONE_AFTER: usize = 8;
+const DONE_FOR: f64 = 86400.0;
 
 const HISTORY_KEPT: usize = 2000;
 // history.jsonl is stamped in whole seconds, and as close to its rollout line as this unless the prompt waited.
@@ -136,7 +137,7 @@ const LOCK_GONE: f64 = 180.0;
 
 impl Turn {
     fn kept(&self) -> bool {
-        self.open || self.left || self.task || self.copied || !self.execs.is_empty() || !self.done.is_empty()
+        self.open || self.left || self.task || self.copied || !self.execs.is_empty()
     }
 
     fn save(&self) -> Value {
@@ -897,8 +898,9 @@ impl Source for Codex {
         state["read"] = json!(self.read);
         state["floor"] = json!(self.floor);
         state["t3_prompts"] = json!(self.t3_prompts);
+        let late = |t: &Turn| !t.done.is_empty() && self.read.get(&t.session).is_some_and(|ts| now() - ts < DONE_FOR);
         let open: Map<String, Value> =
-            self.turns.iter().filter(|(_, t)| t.kept()).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
+            self.turns.iter().filter(|(_, t)| t.kept() || late(t)).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
         state["turns"] = Value::Object(open);
         state
     }
