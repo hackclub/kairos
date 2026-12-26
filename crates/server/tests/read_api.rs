@@ -487,6 +487,11 @@ async fn project_endpoints() {
 
     let r = get(&app, &format!("/api/v1/users/pro/projects?{WINDOW}"), None).await;
     assert_eq!(r.json(), json!({ "projects": ["acme/app", "acme/web", "scratch"] }), "names only, hidden left out, heartbeat-only projects included");
+    app.exec("UPDATE users SET hide_projects = true").await;
+    for path in [format!("projects?{WINDOW}"), format!("projects/details?{w}")] {
+        assert!(!get(&app, &format!("/api/v1/users/pro/{path}"), None).await.body.contains("scratch"), "it can only be hidden with every other project");
+    }
+    app.exec("UPDATE users SET hide_projects = false").await;
     assert_eq!(get(&app, "/api/v1/users/pro/projects", None).await.json(), json!({ "projects": [] }), "the default window is the last 30 days");
     assert_eq!(get(&app, "/api/v1/users/pro/projects?since=2026-06-01&until=2026-06-03", None).await.json()["projects"].as_array().unwrap().len(), 3);
     assert_eq!(get(&app, "/api/v1/users/pro/projects?since=junk&start=2026-06-01&end=2026-06-03", None).await.json()["projects"].as_array().unwrap().len(), 3, "a bad value falls through to the next name");
