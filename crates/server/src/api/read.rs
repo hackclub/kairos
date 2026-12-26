@@ -159,7 +159,7 @@ struct Access {
 }
 
 impl Access {
-    // Project hiding is a privacy setting for the public. The owner and the programs the user joined see everything.
+    // Project hiding is a privacy setting for the public. The owner and every program with a key see everything.
     fn sees_hidden(&self) -> bool {
         self.owner || self.program
     }
