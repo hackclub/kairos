@@ -51,8 +51,9 @@ pub fn spawn(dir: PathBuf, status: Shared) {
             update::cleanup(&install_dir);
         }
         let mut failures = 0;
+        let mut app_done = false;
         loop {
-            match check(&dir, &install_dir, target, &status) {
+            match check(&dir, &install_dir, target, &status, &mut app_done) {
                 Ok(Some(version)) => restart(&dir, &install_dir, target, &format!("updated to {version}")),
                 Ok(None) => failures = 0,
                 Err(e) => {
@@ -65,11 +66,14 @@ pub fn spawn(dir: PathBuf, status: Shared) {
     });
 }
 
-fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared) -> Result<Option<String>> {
+fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared, app_done: &mut bool) -> Result<Option<String>> {
     let client = update::Client::new(&update::server_for(dir))?;
     let release = client.latest()?;
     let Some(version) = release.newer_than(env!("CARGO_PKG_VERSION"))?.map(|v| v.to_string()) else {
         status::set(status, |s| s.newest_at = Some(crate::now()));
+        if !*app_done {
+            *app_done = add_app(dir, install_dir, target, &client, &release)?;
+        }
         return Ok(None);
     };
     if update::skipped(dir).is_some_and(|v| v == release.version) {
@@ -88,6 +92,29 @@ fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared) -> Resul
         return Err(e);
     }
     Ok(Some(version))
+}
+
+/// Gets a kairos-app that is missing or another version. True once that is settled for as long as this kairosd runs: an
+/// antivirus that keeps deleting it would have it downloaded again and again.
+fn add_app(dir: &Path, install_dir: &Path, target: &str, client: &update::Client, release: &update::Release) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if crate::platform::display_env().is_empty() {
+        return Ok(false);
+    }
+    let Some(_lock) = update::lock(dir)? else { return Ok(false) };
+    match client.add_app(release, target, install_dir, env!("CARGO_PKG_VERSION")) {
+        Ok(update::App::Added) => {
+            diag!("kairosd: added kairos-app {}", release.version);
+            Ok(true)
+        }
+        Ok(update::App::Current) => Ok(true),
+        Ok(update::App::NotNow) => Ok(false),
+        Err(e) if e.is::<update::Blocked>() => {
+            diag!("kairosd: update failed: {e:#}");
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Called by a starting kairosd once it holds the instance lock. If the update that installed it keeps starting without
