@@ -83,6 +83,81 @@ async fn an_upload_records_where_it_came_from_once_per_change() {
     app.finish().await;
 }
 
+/// The hours before this one on a clock `skews` seconds behind in each, newest first.
+async fn hours_before(app: &TestApp, device: &str, skews: &[f64]) {
+    let c = app.st.pool.get().await.unwrap();
+    let id: i64 = c.query_one("SELECT id FROM devices WHERE name = $1", &[&device]).await.unwrap().get(0);
+    for (i, skew) in skews.iter().enumerate() {
+        let since = ((kairos_server::util::now() - skew) / 3600.0).floor() * 3600.0 - 3600.0 * (i + 1) as f64;
+        c.execute("INSERT INTO device_clocks (device_id, since, skew) VALUES ($1, $2, $3) ON CONFLICT (device_id, since) DO UPDATE SET skew = EXCLUDED.skew", &[&id, &since, skew])
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_dashboard_says_when_a_devices_clock_stays_wrong_and_stops_once_its_right() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let (laptop, desktop) = (b.pair("laptop").await, b.pair("desktop").await);
+    let (mut here, mut there) = (Chain::default(), Chain::default());
+    let now = kairos_server::util::now;
+    let hint = "The clock on ";
+    const AGENT: &str = "kairosd/0.1.68";
+
+    send(&app, &laptop, &mut here, "41.33.1.2", AGENT, Some(now() - 14_400.0)).await;
+    assert!(!b.get("/me").await.body.contains(hint), "one upload can be a sleep");
+    hours_before(&app, "laptop", &[14_399.8]).await;
+    assert!(!b.get("/me").await.body.contains(hint), "two hours aren't enough");
+    hours_before(&app, "laptop", &[14_399.8, 14_401.5]).await;
+    let page = b.get("/me").await.body;
+    assert!(page.contains("The clock on laptop is 4 hours behind. Set it right and your time lands at the right hour."), "{page}");
+    assert!(!b.get("/@ada").await.body.contains(hint));
+    let mut visitor = app.browser();
+    visitor.sign_in("Bea Arthur", "bea@example.com").await;
+    for path in ["/me", "/@ada"] {
+        assert!(!visitor.get(path).await.body.contains(hint), "{path}");
+    }
+
+    app.exec("UPDATE devices SET last_seen_at = now() - interval '8 days'").await;
+    assert!(!b.get("/me").await.body.contains(hint), "silent for a week");
+    app.exec("UPDATE devices SET last_seen_at = now()").await;
+    assert!(b.get("/me").await.body.contains(hint));
+    send(&app, &laptop, &mut here, "41.33.1.2", AGENT, Some(now())).await;
+    assert!(!b.get("/me").await.body.contains(hint), "set right");
+
+    // An hour whose only upload was held up by a sleep, three times in a row.
+    app.exec("DELETE FROM device_clocks").await;
+    send(&app, &laptop, &mut here, "41.33.1.2", AGENT, Some(now() - 1096.7)).await;
+    hours_before(&app, "laptop", &[1067.0, 1131.6]).await;
+    assert!(!b.get("/me").await.body.contains(hint), "asleep");
+
+    send(&app, &desktop, &mut there, "41.33.1.2", AGENT, Some(now() + 200.0)).await;
+    hours_before(&app, "desktop", &[-200.0, -200.0]).await;
+    assert!(!b.get("/me").await.body.contains(hint), "a few minutes");
+    app.exec("DELETE FROM device_clocks").await;
+    send(&app, &desktop, &mut there, "41.33.1.2", AGENT, Some(now() + 18_000.0)).await;
+    hours_before(&app, "desktop", &[-18_000.0, -18_000.0]).await;
+    assert!(b.get("/me").await.body.contains("The clock on desktop is 5 hours ahead."));
+    send(&app, &desktop, &mut there, "41.33.1.2", AGENT, Some(now())).await;
+    assert!(!b.get("/me").await.body.contains(hint), "set right");
+    // Its hour on the fast clock isn't over yet, and keeps the offset.
+    app.exec("DELETE FROM device_clocks").await;
+    send(&app, &desktop, &mut there, "41.33.1.2", AGENT, Some(now() + 391.0)).await;
+    hours_before(&app, "desktop", &[-391.0, -391.0]).await;
+    assert!(b.get("/me").await.body.contains("The clock on desktop is 7 minutes ahead."));
+    send(&app, &desktop, &mut there, "41.33.1.2", AGENT, Some(now())).await;
+    assert!(!b.get("/me").await.body.contains(hint), "set right within the hour");
+    app.exec("DELETE FROM device_clocks").await;
+    send(&app, &desktop, &mut there, "41.33.1.2", AGENT, Some(now() + 18_000.0)).await;
+    hours_before(&app, "desktop", &[-18_000.0, -18_000.0]).await;
+    assert!(b.get("/me").await.body.contains(hint));
+    app.exec("UPDATE devices SET revoked_at = now() WHERE name = 'desktop'").await;
+    assert!(!b.get("/me").await.body.contains(hint), "disconnected");
+    app.finish().await;
+}
+
 #[tokio::test]
 async fn without_a_table_or_key_uploads_still_work() {
     let app = TestApp::new().await;
