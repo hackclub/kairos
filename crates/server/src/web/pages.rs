@@ -14,7 +14,7 @@ use crate::auth::{SignedIn, User};
 use crate::credit::{day_start, local_day};
 use crate::live::{self, days_text, streak_label, Bar, Snapshot};
 use crate::streak;
-use crate::{labels, tokens};
+use crate::{labels, networks, tokens};
 use crate::util::{err, human, now, short, urlenc, Res};
 use crate::St;
 
@@ -354,6 +354,19 @@ pub fn ago(secs: f64) -> String {
     }
 }
 
+/// How far off a clock `behind` seconds behind is, like "4 hours behind".
+fn clock_off(behind: f64) -> String {
+    let m = (behind.abs() / 60.0).round() as i64;
+    let count = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let off = match (m / 60, m % 60) {
+        (0, m) => count(m, "minute"),
+        (h, _) if h >= 48 => count((behind.abs() / 86400.0).round() as i64, "day"),
+        (h, 0) => count(h, "hour"),
+        (h, m) => format!("{} {}", count(h, "hour"), count(m, "minute")),
+    };
+    format!("{off} {}", if behind > 0.0 { "behind" } else { "ahead" })
+}
+
 async fn tools(st: &St, user_id: i64, from: NaiveDate, to: NaiveDate) -> Res<Vec<Row>> {
     let c = st.pool.get().await?;
     let list: Vec<(String, f64)> = c
@@ -396,6 +409,7 @@ struct Me {
     labels: Option<labels::View>,
     devices: Vec<DeviceCard>,
     connected: Option<&'static str>,
+    wrong_clock: Option<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -450,6 +464,7 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
             }
         })
         .collect();
+    let wrong_clock = networks::wrong_clock(&c, u.id).await?.map(|(device, behind)| (device, clock_off(behind)));
     let dial_iso = dial_day.unwrap_or(today).to_string();
     let dial_prev = summary.picker.as_ref().is_some_and(|p| dial_iso > p.start);
     render(&Me {
@@ -472,6 +487,7 @@ pub async fn me(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Query(q):
             (false, true) => Some("Hackatime is set up on this computer."),
             (false, false) => None,
         },
+        wrong_clock,
     })
 }
 
@@ -557,10 +573,17 @@ pub async fn profile(State(st): State<St>, ctx: Ctx, Path(username): Path<String
 mod tests {
     use chrono::NaiveDate;
 
-    use super::{backend_note, picked, preset, range_label};
+    use super::{backend_note, clock_off, picked, preset, range_label};
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn a_clocks_offset_reads_like_a_person_would_say_it() {
+        let said = [14399.8, 391.4, -3600.4, 5400.0, -19860.0, 3599.0, 49839.8, 3.0 * 86400.0].map(clock_off);
+        let wanted = ["4 hours behind", "7 minutes behind", "1 hour ahead", "1 hour 30 minutes behind", "5 hours 31 minutes ahead", "1 hour behind", "13 hours 51 minutes behind", "3 days behind"];
+        assert_eq!(said, wanted);
     }
 
     #[test]
