@@ -548,9 +548,13 @@ fn agent_work(turn: &mut Turn, e: &Value, ts: f64, cwd: Option<&Path>, out: &mut
     }
 }
 
+// A program that runs Claude Code can let a call through by itself, and unless it says so Claude Code writes it down as the
+// person's (`decisionClassification` in the Agent SDK). Nobody reads a prompt and answers it this fast.
+const ANSWER_MIN: f64 = 0.5;
+
 // The person answering the agent: the tool_use is the ask, the tool_result with its id is the answer. Questions and plans are
 // asks themselves; any other tool call counts only if the person was shown a permission prompt for it (`config` decided it).
-fn answered(turn: &mut Turn, e: &Value, ts: f64, out: &mut Vec<Found>) {
+fn answered(turn: &mut Turn, e: &Value, ts: f64, t3: &T3Code, out: &mut Vec<Found>) {
     if sdk(e) && !turn.open {
         return;
     }
@@ -571,13 +575,21 @@ fn answered(turn: &mut Turn, e: &Value, ts: f64, out: &mut Vec<Found>) {
                 work::remember(&mut turn.asks, id.to_string(), (ts, ask, shown));
             }
             (Some("user"), Some("tool_result")) => {
-                let Some((asked, ask, shown_words)) = b.get("tool_use_id").and_then(Value::as_str).and_then(|id| turn.asks.remove(id)) else { continue };
+                let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else { continue };
+                let Some((asked, ask, shown_words)) = turn.asks.remove(id) else { continue };
+                if ts - asked < ANSWER_MIN {
+                    continue;
+                }
                 let user = source.map(|s| s.starts_with("user_"));
                 let why = match (ask, user) {
                     (Some(_), Some(false)) | (None, Some(false) | None) => continue,
                     (Some(why), _) => why,
                     (None, Some(true)) => Ask::Permission,
                 };
+                let in_t3 = e.get("entrypoint").and_then(Value::as_str) == Some("t3-code");
+                if in_t3 && why != Ask::Question && t3.asked(id) == Some(false) {
+                    continue;
+                }
                 let answer_words = match why {
                     Ask::Question => e.pointer("/toolUseResult/answers").map_or(0, |a| string_words(a, usize::MAX)),
                     _ => result_text(b).map_or(0, |t| typed_rejection(&t)),
@@ -641,7 +653,7 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         turn.errored = true;
     }
     turn.cwd = cwd;
-    answered(turn, e, ts, out);
+    answered(turn, e, ts, t3, out);
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
     if ty == "queue-operation" && e.get("operation").and_then(Value::as_str) == Some("enqueue") && e.get("content").is_none() {
         turn.remote.push(ts);
@@ -1876,6 +1888,35 @@ mod tests {
         assert!(answers(&run(&[P, TOOL, ASK, &config_question, DONE])).is_empty());
         let unmatched = decided(bash_result("other", "ok", false), "user_temporary");
         assert!(answers(&run(&[P, TOOL, &call, &unmatched, DONE])).is_empty());
+    }
+
+    #[test]
+    fn a_call_the_program_running_claude_code_let_through_is_not_an_answer() {
+        let call = bash("p1", "cargo test --all");
+        let after = |ts: &str| decided(bash_result("p1", "ok", false), "user_temporary").replace("10:00:07Z", ts);
+        assert!(answers(&run(&[P, TOOL, &call, &after("10:00:05.040Z"), DONE])).is_empty());
+        assert_eq!(answers(&run(&[P, TOOL, &call, &after("10:00:06.200Z"), DONE])).len(), 1);
+
+        // T3 Code keeps every request it showed, so a call that took a while isn't taken for a slow answer.
+        let from_t3 = |l: &str| l.replacen(r#"{"type":"#, r#"{"entrypoint":"t3-code","type":"#, 1);
+        let s = super::super::t3code::tests::store("claude-asked");
+        let count = |s: &super::super::t3code::tests::Store, lines: &[&str]| {
+            let (mut t3, mut t, mut out) = (T3Code::new(vec![s.path.clone()]), Turn::default(), Vec::new());
+            for l in lines {
+                feed(&mut t, &serde_json::from_str(&from_t3(l)).unwrap(), false, &mut t3, &mut out);
+            }
+            answers(&out).len()
+        };
+        let slow = after("10:00:30Z");
+        assert_eq!(count(&s, &[P, &call, &slow]), 1, "its store has no requests");
+        s.request("other", "resolved");
+        assert_eq!(count(&s, &[P, &call, &slow]), 0);
+        assert_eq!(count(&s, &[P, PLAN, PLAN_OK]), 0, "T3 Code turns every plan down itself");
+        assert_eq!(count(&s, &[P, ASK, ANSWER]), 1);
+        s.request("p1", "resolved");
+        assert_eq!(count(&s, &[P, &call, &slow]), 1);
+        s.request("p2", "cancelled");
+        assert_eq!(count(&s, &[P, &bash("p2", "ls"), &slow.replace("p1", "p2")]), 0);
     }
 
     #[test]
