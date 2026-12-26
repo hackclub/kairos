@@ -57,11 +57,13 @@ if ($open -ne 1 -or $left -ne 0 -or $twice -ne 1 -or $again -ne 0) { throw 'the 
 # Settings
 function Is($what, $got, $want) { "${what}: $got"; if ("$got" -ne "$want") { "  expected $want"; $script:bad = $true } }
 function Press([string]$name, $wait = 1.5) {
-  $c = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+  $named = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+  $text = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Text)
+  $c = New-Object System.Windows.Automation.AndCondition $named, (New-Object System.Windows.Automation.NotCondition $text)
   $w = [System.Windows.Automation.AutomationElement]::FromHandle((Get-Process -Id $p.Id).MainWindowHandle)
   $e = $w.FindFirst('Descendants', $c)
   if (-not $e) { Shot 'missing'; throw "$name is not on the screen" }
-  $x, $y = Middle $e; Click $x $y; Start-Sleep $wait
+  $x, $y = Middle $e; "clicks $name ($($e.Current.ControlType.ProgrammaticName)) at $x $y"; Click $x $y; Start-Sleep $wait
 }
 function Folders { (Get-Content "$env:KAIROS_DIR\exclusions.json" | ConvertFrom-Json).roots -join ' ' }
 $env:KAIROS_SERVER = 'http://127.0.0.1:8999'
@@ -73,7 +75,8 @@ $site = Start-Process python crates\app\tests\signin.py -PassThru -WindowStyle H
 $p = Start-Process bin\kairos-app.exe -PassThru; Start-Sleep 5
 Press 'Settings' 2; Shot 'settings'
 Press 'Add a folder' 3; Shot 'folder-window'
-[System.Windows.Forms.SendKeys]::SendWait($school); Start-Sleep 1; 1..2 | ForEach-Object { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2 }; Shot 'folder'
+# Typed, the dialog completes it into another path.
+Set-Clipboard $school; [System.Windows.Forms.SendKeys]::SendWait('^v'); Start-Sleep 1; 1..2 | ForEach-Object { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2 }; Shot 'folder'
 Is 'skips the folder' (Folders) $school
 Press "Remove $school"; Is 'takes it back' (Folders) ''
 Is 'starts at login' (bin\kairos autostart) 'off'
@@ -83,7 +86,7 @@ New-Item -Force $off | Out-Null; New-ItemProperty $off Kairos -PropertyType Bina
 Is 'off in Task Manager' (bin\kairos autostart) 'off'
 bin\kairos autostart on | Out-Null; Is 'and on again' (bin\kairos autostart) 'on'
 Press 'Settings' 2; Press 'Start when I log in' 2; Is 'and off' (bin\kairos autostart) 'off'
-Press 'Copy report' 25; Shot 'copied'; Is 'copies the report' ((Get-Clipboard | Select-Object -First 1) -replace '^(Kairos doctor).*', '$1') 'Kairos doctor'
+Press 'Copy report' 25; Shot 'copied'; Is 'copies the report' ((Get-Clipboard -Raw) -match '^Kairos doctor') $true
 Press 'Sign out' 2; Shot 'signed-out'; Is 'signs out' (Test-Path $account) $false
 Press 'Sign in' 12; Shot 'signed-in'; Is 'signs in' ((Get-Content $account -ErrorAction SilentlyContinue | ConvertFrom-Json).username) 'grace'
 Stop-Process -Id $p.Id, $site.Id

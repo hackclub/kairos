@@ -18,8 +18,8 @@ eval "$(dbus-launch --sh-syntax)"; xfwm4 --compositor=off > /dev/null 2>&1 & sle
 bin/kairosd 2> shots/kairosd-settings.log & bin/kairos-app & app=$!; sleep 4
 w=$(xdotool search --onlyvisible --name "^Kairos$" | tail -1); xdotool windowsize $w 1024 646; sleep .5
 click 688 34 1.5; shot settings
-click 476 198 2; shot folder-window
-printf %s "$HOME/school" | xclip -selection clipboard; xdotool key slash; sleep .5; xdotool key ctrl+a ctrl+v; sleep .5; xdotool key Return; sleep 1.5; shot folder
+click 476 198; for i in $(seq 40); do xdotool search --onlyvisible --class zenity > /dev/null && break; sleep .5; done; sleep 2; shot folder-window
+printf %s "$HOME/school" | xclip -selection clipboard > /dev/null; xdotool key slash; sleep .5; xdotool key ctrl+a ctrl+v; sleep .5; xdotool key Return; sleep 1.5; shot folder
 is "skips the folder" "$(folders)" "$HOME/school"
 click 923 213; is "takes it back" "$(folders)" ""
 is "starts at login" "$(bin/kairos autostart)" off
