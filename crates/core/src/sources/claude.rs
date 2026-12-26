@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -6,8 +6,9 @@ use serde_json::{json, Map, Value};
 
 use super::claude_history::History;
 use super::t3code::{woke_thread, Accounts, T3Code};
+use super::tail::{Cuts, Part};
 use super::wsl::windows_path;
-use super::{string_words, work, words, Found, Source, Tail, Written};
+use super::{string_words, tail, work, words, Found, Source, Tail, Written};
 use crate::event::{App, Ask, Kind, Permissions, SentFrom};
 use crate::parse::{timestamp, unwrap_pastes, user_line, UserLine};
 use crate::project::project_of;
@@ -70,9 +71,12 @@ const SEEN_CAP: usize = 2000;
 const COWORK: &str = "local-agent-mode-sessions";
 // history.jsonl gets a typed prompt about 40 ms after the transcript does.
 const PROOF_WAIT: f64 = 10.0;
+const HISTORY_LAG: f64 = 1.0;
 // An API error can be the last line of a turn. Agents were seen carrying on after one (after `/login`, say) within 40 s.
 const ERROR_WAIT: f64 = 60.0;
 const REMOTE_KEPT: usize = 16;
+// Claude Code deletes a log a month after its last line.
+const READ_KEPT: f64 = 60.0 * 86400.0;
 // The model answers a wake-up within seconds (6 minutes at the longest in one person's logs), and a skill's text follows its command at once.
 const WAKE_WAIT: f64 = 600.0;
 const COMMAND_WAIT: f64 = 5.0;
@@ -100,6 +104,13 @@ fn cowork_folder(p: &Path) -> Option<PathBuf> {
 /// Where a folder that a log from another system names is on this device: one in a WSL distro, or on a machine reached
 /// over ssh.
 pub(crate) type Here = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
+// "s1" or "s1/subagents/agent-2", which stay the same when a session's logs move to another project's folder.
+fn log_name(log: &Path) -> String {
+    let session = log.ancestors().find(|a| a.file_name().is_some_and(|n| n == "subagents")).and_then(Path::parent);
+    let folder = session.unwrap_or(log).parent().unwrap_or(log);
+    log.strip_prefix(folder).unwrap_or(log).with_extension("").to_string_lossy().into_owned()
+}
 
 pub(crate) fn started_name(log: &Path) -> Option<String> {
     log.parent()?.file_name()?.to_str().map(str::to_string)
@@ -139,8 +150,10 @@ struct Turn {
     files: BTreeSet<String>,
     model: Option<String>,
     sub: bool,
-    commands: HashMap<String, String>,
-    restoring: HashMap<String, ()>,
+    // Where the line being read starts in the log. What a call or command says is never saved, only where to read it again.
+    at: u64,
+    commands: HashMap<String, (String, u64)>,
+    restoring: HashMap<String, u64>,
     asks: HashMap<String, (f64, Option<Ask>, usize)>,
     t3_prompt: Option<f64>,
     error_at: Option<f64>,
@@ -150,7 +163,7 @@ struct Turn {
     resumable: bool,
     woke: Option<f64>,
     // A slash command a person typed, until the text its skill or command injects shows the agent has work to do.
-    command: Option<(f64, Value, String)>,
+    command: Option<(f64, Value, String, u64)>,
     // When the last few messages came in over Remote Control. Claude Code notes the text of one queued in the terminal and
     // leaves it out for these.
     remote: Vec<f64>,
@@ -161,18 +174,23 @@ impl Turn {
         Turn { folder: cowork_folder(path), started: started_name(path), sub: subagent(path), ..Turn::default() }
     }
 
+    fn kept(&self) -> bool {
+        self.open || self.resumable || self.errored || self.t3_prompt.is_some() || self.command.is_some() || !self.commands.is_empty() || !self.restoring.is_empty()
+    }
+
     fn save(&self) -> Value {
+        let calls: BTreeMap<&String, u64> = self.commands.iter().map(|(id, (_, at))| (id, *at)).chain(self.restoring.iter().map(|(id, at)| (id, *at))).collect();
         json!({
             "session": self.session, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "written": self.written, "tools": self.tools, "files": self.files, "model": self.model, "error_at": self.error_at,
             "errored": self.errored,
             "t3_prompt": self.t3_prompt, "open": self.open, "resumable": self.resumable, "woke": self.woke,
-            "remote": self.remote, "asks": self.asks,
+            "remote": self.remote, "asks": self.asks, "calls": calls, "command": self.command.as_ref().map(|c| c.3),
         })
     }
 
     fn load(path: &Path, v: &Value) -> Turn {
-        Turn {
+        let mut turn = Turn {
             session: v.get("session").and_then(Value::as_str).unwrap_or_default().to_string(),
             cwd: v.get("cwd").and_then(Value::as_str).map(PathBuf::from),
             armed: v.get("armed").and_then(Value::as_bool).unwrap_or(false),
@@ -191,6 +209,34 @@ impl Turn {
             errored: v.get("errored").and_then(Value::as_bool).unwrap_or(false),
             t3_prompt: v.get("t3_prompt").and_then(Value::as_f64),
             ..Turn::new(path)
+        };
+        for (id, at) in v.get("calls").and_then(Value::as_object).into_iter().flatten() {
+            let Some((at, e)) = at.as_u64().and_then(|at| Some((at, tail::line_at(path, at)?))) else { continue };
+            for b in e.pointer("/message/content").and_then(Value::as_array).into_iter().flatten().filter(|b| b.get("id").and_then(Value::as_str) == Some(id)) {
+                turn.at = at;
+                turn.shell_call(b);
+            }
+        }
+        if let Some((at, e)) = v.get("command").and_then(Value::as_u64).and_then(|at| Some((at, tail::line_at(path, at)?))) {
+            if let (UserLine::Command(text), Some(ts)) = (user_line(&e), timestamp(&e)) {
+                turn.command = Some((ts, e, text, at));
+            }
+        }
+        turn
+    }
+
+    // A shell call whose result will matter.
+    fn shell_call(&mut self, b: &Value) {
+        if !matches!(b.get("name").and_then(Value::as_str), Some("Bash" | "PowerShell")) {
+            return;
+        }
+        if let (Some(id), Some(cmd)) = (b.get("id").and_then(Value::as_str), b.pointer("/input/command").and_then(Value::as_str)) {
+            if cmd.contains("commit") {
+                work::remember(&mut self.commands, id.to_string(), (cmd.to_string(), self.at));
+            }
+            if cmd.contains("git") && work::restores_files(cmd) {
+                work::remember(&mut self.restoring, id.to_string(), self.at);
+            }
         }
     }
 
@@ -206,6 +252,7 @@ impl Turn {
             folder: self.folder.take(),
             started: self.started.take(),
             here: self.here.take(),
+            at: self.at,
             commands: std::mem::take(&mut self.commands),
             restoring: std::mem::take(&mut self.restoring),
             asks: std::mem::take(&mut self.asks),
@@ -265,8 +312,13 @@ impl Seen {
 pub struct Claude {
     tail: Tail,
     turns: HashMap<PathBuf, Turn>,
-    // A log's lines from an sdk prompt on, until history.jsonl shows whether a person typed it.
-    held: HashMap<PathBuf, VecDeque<Value>>,
+    // A log's lines, where each starts and whether it's an old one read again, from a prompt on until history.jsonl has
+    // what it says about that prompt.
+    held: HashMap<PathBuf, VecDeque<(u64, Value, bool)>>,
+    // The newest line read from each log, by its name in the project's folder. A log that was written again or moved has
+    // the older ones once more, and a program that writes one again can give them new uuids.
+    read: HashMap<String, f64>,
+    cuts: Cuts,
     history: History,
     accounts: Accounts,
     t3: T3Code,
@@ -295,10 +347,12 @@ impl Claude {
         Claude::with_t3(roots, T3Code::new(Vec::new()))
     }
 
-    fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Claude {
+    pub(super) fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Claude {
         Claude {
             history: History::new(&roots),
-            tail: Tail::new(roots, "jsonl", skip),
+            tail: Tail::new(roots, "jsonl", skip).telling(),
+            read: HashMap::new(),
+            cuts: Cuts::default(),
             turns: HashMap::new(),
             held: HashMap::new(),
             accounts: Accounts::none(),
@@ -316,8 +370,9 @@ impl Claude {
                 self.history.join(&home);
             }
         }
-        let (turns, held, t3, seen, here) = (&mut self.turns, &mut self.held, &mut self.t3, &mut self.seen, &self.here);
-        self.tail.poll(|path, line| {
+        let (turns, held, last, t3, seen, here) = (&mut self.turns, &mut self.held, &mut self.read, &mut self.t3, &mut self.seen, &self.here);
+        let cuts = &mut self.cuts;
+        self.tail.poll_lines_at(|path, line, at, part| {
             let Ok(e) = serde_json::from_str::<Value>(line) else { return };
             // `/branch` copies a session's lines into a new one, each saying what it was forked from. Skipping them
             // also covers copies of lines reported too long ago to still be in `seen`.
@@ -325,36 +380,52 @@ impl Claude {
                 return;
             }
             let turn = turns.entry(path.to_path_buf()).or_insert_with(|| Turn { here: here.clone(), ..Turn::new(path) });
+            if cuts.begins(path, part) {
+                // A line still held is read again with the rest.
+                held.remove(path);
+                cuts.set(path, last.get(&log_name(path)).copied().unwrap_or(if let Part::Again(polled) = part { polled } else { 0.0 }));
+            }
+            let old = timestamp(&e).is_some_and(|ts| cuts.old(path, ts));
+            // From before Kairos, so not even its turn is known.
+            if old && !last.contains_key(&log_name(path)) {
+                return;
+            }
             if let Some(lines) = held.get_mut(path) {
-                lines.push_back(e);
-            } else if sdk_prompt(turn, &e).is_some() {
-                held.insert(path.to_path_buf(), VecDeque::from([e]));
+                lines.push_back((at, e, old));
+            } else if !old && (sdk_prompt(turn, &e).is_some() || just_typed(turn, &e, now).is_some()) {
+                held.insert(path.to_path_buf(), VecDeque::from([(at, e, old)]));
             } else {
-                read(turn, &e, false, t3, seen, &mut out);
+                read(turn, path, &e, (at, old), false, t3, (last, seen), &mut out);
             }
         });
+        self.cuts.polled();
         self.turns.retain(|p, _| p.exists());
         self.held.retain(|p, _| p.exists());
         // After the transcripts, so a prompt just read finds its history line.
         self.history.refresh();
-        let (turns, history, t3, seen, here) = (&mut self.turns, &self.history, &mut self.t3, &mut self.seen, &self.here);
+        let (turns, history, last, t3, seen, here) = (&mut self.turns, &self.history, &mut self.read, &mut self.t3, &mut self.seen, &self.here);
         for (path, lines) in &mut self.held {
             let turn = turns.entry(path.clone()).or_insert_with(|| Turn { here: here.clone(), ..Turn::new(path) });
-            while let Some(e) = lines.pop_front() {
+            while let Some((at, e, old)) = lines.pop_front() {
+                if just_typed(turn, &e, now).is_some_and(|(session, ts)| !history.typed(session, ts)) {
+                    lines.push_front((at, e, old));
+                    break;
+                }
                 let typed = match sdk_prompt(turn, &e) {
                     Some((session, ts)) => match history.typed(session, ts) {
                         false if now - ts < PROOF_WAIT => {
-                            lines.push_front(e);
+                            lines.push_front((at, e, old));
                             break;
                         }
                         typed => typed,
                     },
                     None => false,
                 };
-                read(turn, &e, typed, t3, seen, &mut out);
+                read(turn, path, &e, (at, old), typed, t3, (last, seen), &mut out);
             }
         }
         self.held.retain(|_, lines| !lines.is_empty());
+        self.read.retain(|_, ts| now - *ts < READ_KEPT);
         for turn in self.turns.values_mut() {
             if let Some(at) = turn.error_at.filter(|at| now - at >= ERROR_WAIT) {
                 turn.close(at, &mut out);
@@ -370,11 +441,18 @@ impl Claude {
     }
 }
 
-fn read(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, seen: &mut Seen, out: &mut Vec<Found>) {
+#[allow(clippy::too_many_arguments)]
+fn read(turn: &mut Turn, path: &Path, e: &Value, (at, old): (u64, bool), typed: bool, t3: &mut T3Code, (last, seen): (&mut HashMap<String, f64>, &mut Seen), out: &mut Vec<Found>) {
     let id = e.get("uuid").and_then(Value::as_str);
     let from = out.len();
+    turn.at = at;
     feed(turn, e, typed, t3, out);
+    if let Some(ts) = timestamp(e) {
+        let to = last.entry(log_name(path)).or_insert(ts);
+        *to = to.max(ts);
+    }
     match id {
+        _ if old => out.truncate(from),
         Some(id) if seen.ids.contains(id) => out.truncate(from),
         Some(id) if out.len() > from => seen.add(id),
         _ => {}
@@ -388,7 +466,22 @@ fn sdk(e: &Value) -> bool {
 // sdk-cli (`claude -p`), sdk-ts and sdk-py mark sessions programs drive, but a person can set `CLAUDE_CODE_ENTRYPOINT`
 // on a session they type in.
 fn sdk_prompt<'a>(turn: &Turn, e: &'a Value) -> Option<(&'a str, f64)> {
-    if !sdk(e) || turn.sub || e.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+    if !sdk(e) {
+        return None;
+    }
+    prompt_line(turn, e)
+}
+
+// A prompt from Claude Code's own prompt box that's too new for its history line, which says what was pasted, to be there.
+fn just_typed<'a>(turn: &Turn, e: &'a Value, now: f64) -> Option<(&'a str, f64)> {
+    if e.get("entrypoint").and_then(Value::as_str) != Some("cli") {
+        return None;
+    }
+    prompt_line(turn, e).filter(|(_, ts)| (0.0..HISTORY_LAG).contains(&(now - ts)))
+}
+
+fn prompt_line<'a>(turn: &Turn, e: &'a Value) -> Option<(&'a str, f64)> {
+    if turn.sub || e.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     if !matches!(user_line(e), UserLine::Prompt(_)) {
@@ -418,16 +511,7 @@ fn agent_work(turn: &mut Turn, e: &Value, ts: f64, cwd: Option<&Path>, out: &mut
     let session = e.get("sessionId").and_then(Value::as_str).unwrap_or(&turn.session).to_string();
     for b in blocks {
         match (ty, b.get("type").and_then(Value::as_str)) {
-            (Some("assistant"), Some("tool_use")) if matches!(b.get("name").and_then(Value::as_str), Some("Bash" | "PowerShell")) => {
-                if let (Some(id), Some(cmd)) = (b.get("id").and_then(Value::as_str), b.pointer("/input/command").and_then(Value::as_str)) {
-                    if cmd.contains("commit") {
-                        work::remember(&mut turn.commands, id.to_string(), cmd.to_string());
-                    }
-                    if cmd.contains("git") && work::restores_files(cmd) {
-                        work::remember(&mut turn.restoring, id.to_string(), ());
-                    }
-                }
-            }
+            (Some("assistant"), Some("tool_use")) => turn.shell_call(b),
             (Some("user"), Some("tool_result")) => {
                 let failed = b.get("is_error").and_then(Value::as_bool) == Some(true);
                 let result = e.get("toolUseResult");
@@ -441,7 +525,7 @@ fn agent_work(turn: &mut Turn, e: &Value, ts: f64, cwd: Option<&Path>, out: &mut
                         work::edit(ts, cwd, &session, path, work::hunk_counts(lines), out);
                     }
                 }
-                if let Some(cmd) = id.and_then(|id| turn.commands.remove(id)) {
+                if let Some((cmd, _)) = id.and_then(|id| turn.commands.remove(id)) {
                     let stdout = result.and_then(|r| r.get("stdout")).and_then(Value::as_str);
                     let text = stdout.map(str::to_string).or_else(|| failed.then(|| result_text(b)).flatten());
                     work::commits(ts, cwd, &session, &cmd, text.as_deref().unwrap_or(""), out);
@@ -593,10 +677,10 @@ fn feed(turn: &mut Turn, e: &Value, typed: bool, t3: &mut T3Code, out: &mut Vec<
         }
         UserLine::Wake => wake(turn, ts),
         UserLine::Command(text) => {
-            turn.command = (!turn.open && !sdk(e) && e.get("entrypoint").and_then(Value::as_str) != Some("t3-code")).then(|| (ts, e.clone(), text));
+            turn.command = (!turn.open && !sdk(e) && e.get("entrypoint").and_then(Value::as_str) != Some("t3-code")).then(|| (ts, e.clone(), text, turn.at));
         }
         UserLine::Injected => match turn.command.take().filter(|c| ts - c.0 <= COMMAND_WAIT) {
-            Some((at, c, text)) => start(turn, &c, &text, at, ts, out),
+            Some((at, c, text, _)) => start(turn, &c, &text, at, ts, out),
             None => wake(turn, ts),
         },
         UserLine::Other => {}
@@ -821,10 +905,12 @@ impl Source for Claude {
         let mut state = self.tail.state();
         if let Some(m) = state.as_object_mut() {
             m.insert("seen".into(), json!(self.seen.order));
+            m.insert("read".into(), json!(self.read));
             let open: Map<String, Value> =
-                self.turns.iter().filter(|(_, t)| t.open || t.resumable).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
+                self.turns.iter().filter(|(_, t)| t.kept()).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
             m.insert("turns".into(), Value::Object(open));
         }
+        tail::read_again_from(&mut state, self.held.iter().filter_map(|(p, lines)| Some((p.as_path(), lines.front()?.0))));
         state
     }
 
@@ -842,6 +928,7 @@ impl Source for Claude {
         for id in state.get("seen").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             self.seen.add(id);
         }
+        self.read = state.get("read").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default();
         for (p, t) in state.get("turns").and_then(Value::as_object).into_iter().flatten() {
             let path = PathBuf::from(p);
             let turn = Turn { here: self.here.clone(), ..Turn::load(&path, t) };

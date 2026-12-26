@@ -4,13 +4,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 use super::t3code::{self, T3Code};
-use super::{uri_path, work, words, Found, Source, Tail, Written};
+use super::tail::{Cuts, Part};
+use super::{tail, uri_path, work, words, Found, Source, Tail, Written};
 use crate::event::{App, Kind};
 use crate::parse::strip_reminders;
 use crate::secret::prompt_hash;
@@ -337,10 +338,14 @@ struct Conv {
     files: BTreeSet<String>,
     turn_model: Option<String>,
     pending: Vec<Value>,
+    // When the lines a kairosd before this one held were read, by where they are.
+    seen: BTreeMap<u64, f64>,
     // From the latest planner response until the steps that answer it arrive: the files it asked to write, with the
     // lines a write adds when that's known, and its commands.
     writes: VecDeque<(String, Option<u32>)>,
     commands: VecDeque<String>,
+    // Where that response is in the transcript. A command line is never saved, only where to read it again.
+    asked_at: u64,
     t3_prompt: Option<f64>,
     // Subagents this turn started that haven't messaged back yet. The parent stops while they work and a message from
     // one wakes it, so the turn goes on until they all have.
@@ -353,24 +358,41 @@ struct Conv {
     vouched: BTreeSet<i64>,
     // The desktop app's log lines that did.
     app_sends: BTreeMap<String, i64>,
+    // When the newest step read was from. A transcript written again from its start has the older ones once more.
+    read_to: f64,
 }
 
 impl Conv {
+    fn kept(&self) -> bool {
+        self.open || self.resumable || !self.pending.is_empty() || self.t3_prompt.is_some() || !self.vouched.is_empty() || !self.writes.is_empty() || !self.commands.is_empty()
+    }
+
     fn save(&self) -> Value {
+        let seen: BTreeMap<u64, f64> = self.pending.iter().filter_map(|e| Some((e.get(OFFSET)?.as_u64()?, e.get(SEEN)?.as_f64()?))).collect();
         json!({
+            "seen": seen,
             "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "armed": self.armed, "open": self.open, "last_ts": self.last_ts,
             "reply_words": self.reply_words, "written": self.written, "tools": self.tools, "files": self.files, "turn_model": self.turn_model,
             "writes": self.writes, "waiting": self.waiting, "t3_prompt": self.t3_prompt, "resumable": self.resumable, "woke": self.woke,
-            "vouched": self.vouched, "app_sends": self.app_sends,
+            "vouched": self.vouched, "app_sends": self.app_sends, "read_to": self.read_to, "commands": self.commands.len(), "asked_at": self.asked_at,
         })
     }
 
     // Not `known` yet: init() runs when its next line arrives and fills in the id and root.
-    fn load(v: &Value) -> Conv {
+    fn load(path: &Path, v: &Value) -> Conv {
         let strings = |k: &str| -> Vec<String> {
             v.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
         };
+        let asked_at = v.get("asked_at").and_then(Value::as_u64).unwrap_or(0);
+        let left = v.get("commands").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let asked = if left > 0 { tail::line_at(path, asked_at) } else { None };
+        let mut commands: VecDeque<String> = asked.iter().flat_map(tool_calls).filter_map(command_line).collect();
+        commands.drain(..commands.len().saturating_sub(left));
         Conv {
+            commands,
+            asked_at,
+            seen: v.get("seen").and_then(|s| serde_json::from_value(s.clone()).ok()).unwrap_or_default(),
+            read_to: v.get("read_to").and_then(Value::as_f64).unwrap_or(0.0),
             cwd: v.get("cwd").and_then(Value::as_str).map(PathBuf::from),
             armed: v.get("armed").and_then(Value::as_bool).unwrap_or(false),
             open: v.get("open").and_then(Value::as_bool).unwrap_or(false),
@@ -465,6 +487,21 @@ fn arg(call: &Value, k: &str) -> Option<String> {
     Some(if raw.starts_with('"') { serde_json::from_str(raw).unwrap_or_else(|_| raw.to_string()) } else { raw.to_string() })
 }
 
+fn tool_calls(e: &Value) -> impl Iterator<Item = &Value> {
+    e.get("tool_calls").and_then(Value::as_array).into_iter().flatten()
+}
+
+fn command_line(call: &Value) -> Option<String> {
+    if call.get("name").and_then(Value::as_str) != Some("run_command") {
+        return None;
+    }
+    let line = arg(call, "CommandLine").unwrap_or_default();
+    Some(match arg(call, "Cwd") {
+        Some(dir) => format!("cd {} && {line}", work::shell_join([dir.as_str()])),
+        None => line,
+    })
+}
+
 // "Made 1 replacement in /w/p/a.rs starting at line 4 (+4/-0 lines)."
 fn replaced(line: &str) -> Option<(&str, (u32, u32))> {
     let rest = line.strip_prefix("Made ")?;
@@ -484,8 +521,9 @@ fn agent_work(c: &mut Conv, e: &Value, ts: f64, out: &mut Vec<Found>) {
     match e.get("type").and_then(Value::as_str) {
         Some("PLANNER_RESPONSE") => {
             c.writes.clear();
-            c.commands.clear();
-            for call in e.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            c.commands = tool_calls(e).filter_map(command_line).collect();
+            c.asked_at = e.get(OFFSET).and_then(Value::as_u64).unwrap_or(0);
+            for call in tool_calls(e) {
                 let arg = |k: &str| arg(call, k);
                 let set = |k: &str| arg(k).is_some_and(|v| v == "true");
                 let write = |file: Option<String>, body: Option<String>, lines: &dyn Fn(u32) -> Option<u32>| {
@@ -501,15 +539,6 @@ fn agent_work(c: &mut Conv, e: &Value, ts: f64, out: &mut Vec<Found>) {
                     Some("write_file") => {
                         let overwrite = set("Overwrite");
                         write(arg("Path"), arg("Content"), &|n| (!overwrite).then_some(n))
-                    }
-                    Some("run_command") => {
-                        let line = arg("CommandLine").unwrap_or_default();
-                        let cmd = match arg("Cwd") {
-                            Some(dir) => format!("cd {} && {line}", work::shell_join([dir.as_str()])),
-                            None => line,
-                        };
-                        c.commands.push_back(cmd);
-                        None
                     }
                     _ => None,
                 };
@@ -713,7 +742,7 @@ fn feed(c: &mut Conv, e: &Value, t3: Option<&mut T3Code>, wsl: bool, firsts: &mu
     let n = e.get("content").and_then(Value::as_str).map_or(0, words);
     c.reply_words += n;
     c.written.add(ts, n);
-    let calls: Vec<&Value> = e.get("tool_calls").and_then(Value::as_array).into_iter().flatten().collect();
+    let calls: Vec<&Value> = tool_calls(e).collect();
     let mut finished = calls.is_empty();
     for call in calls {
         let name = call.get("name").and_then(Value::as_str).unwrap_or("");
@@ -752,6 +781,7 @@ pub struct Antigravity {
     t3: Option<T3Code>,
     wsl: bool,
     cut: Option<f64>,
+    cuts: Cuts,
     /// How many milliseconds the clock the transcripts go by is ahead of this device's.
     ahead: Arc<AtomicI64>,
 }
@@ -766,30 +796,49 @@ impl Antigravity {
     }
 
     pub fn on_remote(roots: Vec<PathBuf>, ahead: Arc<AtomicI64>) -> Antigravity {
-        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), firsts: HashMap::new(), watching: false, t3: None, wsl: false, cut: None, ahead }
+        Antigravity { tail: Tail::with(roots, list, wants).telling(), convs: HashMap::new(), models: HashMap::new(), firsts: HashMap::new(), watching: false, t3: None, wsl: false, cut: None, cuts: Cuts::default(), ahead }
     }
 
     /// Antigravity run by T3 Code, whose store says which prompts a person typed.
     pub fn t3code(roots: Vec<PathBuf>, dbs: Vec<PathBuf>) -> Antigravity {
-        let tail = Tail::with(roots, t3code::list_antigravity, t3code::wants_antigravity);
-        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), firsts: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)), wsl: false, cut: None, ahead: Arc::default() }
+        let tail = Tail::with(roots, t3code::list_antigravity, t3code::wants_antigravity).telling();
+        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), firsts: HashMap::new(), watching: false, t3: Some(T3Code::new(dbs)), wsl: false, cut: None, cuts: Cuts::default(), ahead: Arc::default() }
     }
 
     fn poll_at(&mut self, now: f64) -> Vec<Found> {
         let convs = &mut self.convs;
         // Lines from the first poll were written any time while kairosd was not running.
         let seen = self.watching.then_some(now);
-        self.tail.poll_lines_at(|path, line, at, _| {
+        let cuts = &mut self.cuts;
+        self.tail.poll_lines_at(|path, line, at, part| {
             if let Ok(mut e) = serde_json::from_str::<Value>(line) {
+                let c = convs.entry(path.to_path_buf()).or_default();
+                if cuts.begins(path, part) {
+                    // A step still held is read again with the rest.
+                    c.pending.clear();
+                    cuts.set(path, if let (Part::Again(polled), true) = (part, c.read_to == 0.0) { polled } else { c.read_to });
+                }
+                if ts(&e).is_some_and(|t| cuts.old(path, t)) {
+                    return;
+                }
                 if let Some(o) = e.as_object_mut() {
-                    if let Some(seen) = seen {
+                    if let Some(seen) = c.seen.remove(&at).or(seen) {
                         o.insert(SEEN.to_string(), json!(seen));
                     }
                     o.insert(OFFSET.to_string(), json!(at));
                 }
-                convs.entry(path.to_path_buf()).or_default().pending.push(e);
+                c.pending.push(e);
             }
         });
+        self.cuts.polled();
+        // The last line of a transcript was written when the file was.
+        if !self.watching {
+            for (path, c) in convs.iter_mut() {
+                if let (Some(e), Some(at)) = (c.pending.last_mut().filter(|e| e.get(SEEN).is_none()), self.tail.ended(path).filter(|at| *at <= now)) {
+                    e[SEEN] = json!(at);
+                }
+            }
+        }
         self.watching = true;
         let ready = now - SETTLE;
         let mut out = Vec::new();
@@ -817,6 +866,7 @@ impl Antigravity {
             }
             let steps: Vec<Value> = c.pending.drain(..n).collect();
             for e in &steps {
+                c.read_to = ts(e).map_or(c.read_to, |t| t.max(c.read_to));
                 feed(c, e, t3.as_mut(), wsl, &mut self.firsts, &mut out);
             }
             if let Some(m) = &c.model {
@@ -853,34 +903,24 @@ impl Source for Antigravity {
     }
 
     fn poll(&mut self) -> Vec<Found> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        self.poll_at(now + self.ahead.load(Ordering::Relaxed) as f64 / 1000.0)
+        self.poll_at(tail::now() + self.ahead.load(Ordering::Relaxed) as f64 / 1000.0)
     }
 
     fn state(&self) -> Value {
         let models: Map<String, Value> =
             self.models.iter().map(|(p, m)| (p.to_string_lossy().into_owned(), json!(m))).collect();
         let mut state = self.tail.state();
-        if let Some(files) = state.get_mut("files").and_then(Value::as_object_mut) {
-            for (path, c) in &self.convs {
-                let Some(at) = c.pending.iter().filter_map(|e| e.get(OFFSET).and_then(Value::as_u64)).min() else {
-                    continue;
-                };
-                if let Some(off) = files.get_mut(path.to_string_lossy().as_ref()) {
-                    if let Some(cur) = off.as_u64() {
-                        *off = json!(cur.min(at));
-                    }
-                }
-            }
-        }
+        let held = |c: &Conv| c.pending.iter().filter_map(|e| e.get(OFFSET).and_then(Value::as_u64)).min();
+        tail::read_again_from(&mut state, self.convs.iter().filter_map(|(p, c)| Some((p.as_path(), held(c)?))));
         state["models"] = Value::Object(models);
         let convs: Map<String, Value> = self
             .convs
             .iter()
-            .filter(|(_, c)| c.open || c.resumable)
+            .filter(|(_, c)| c.kept())
             .map(|(p, c)| (p.to_string_lossy().into_owned(), c.save()))
             .collect();
         state["convs"] = Value::Object(convs);
+        state["firsts"] = json!(self.firsts);
         state
     }
 
@@ -897,8 +937,11 @@ impl Source for Antigravity {
             }
         }
         for (p, c) in state.get("convs").and_then(Value::as_object).into_iter().flatten() {
-            self.convs.insert(PathBuf::from(p), Conv::load(c));
+            let path = PathBuf::from(p);
+            let conv = Conv::load(&path, c);
+            self.convs.insert(path, conv);
         }
+        self.firsts = state.get("firsts").and_then(|f| serde_json::from_value(f.clone()).ok()).unwrap_or_default();
     }
 }
 
@@ -1470,7 +1513,7 @@ mod tests {
             t3_prompt: Some(1_794_027_610.0),
             ..Conv::default()
         };
-        let back = Conv::load(&c.save());
+        let back = Conv::load(Path::new("/nowhere"), &c.save());
         assert_eq!(back.t3_prompt, c.t3_prompt);
         assert_eq!((back.open, back.tools, back.cwd.as_deref()), (true, 2, Some(Path::new("/w/p"))));
         assert!(back.pending.is_empty() && back.commands.is_empty());
@@ -1500,12 +1543,13 @@ mod tests {
         // Read in the same poll, the step after it began at once, so that's as late as the answer can have been done.
         assert_eq!(out[1].ts, now - 100.0);
 
-        // On the first poll after a start the lines could have been written any time kairosd was not running.
+        // What was written while kairosd was not running was done by the last write to the file.
+        fs::File::options().write(true).open(&main).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(now - 60.0)).unwrap();
         let mut fresh = Antigravity::new(vec![root.clone()]);
         fresh.restore(&json!({ "since": now - 200.0, "files": { (main.to_string_lossy().to_string()): 0 } }));
         let out = fresh.poll();
         assert_eq!(names(&out), ["prompt", "agent_start", "reply_done"]);
-        assert_eq!(out[2].ts, now - 100.0);
+        assert_eq!(out[2].ts, now - 60.0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1820,7 +1864,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("antigravity-cli");
         let main = root.join("brain/c1").join(TRANSCRIPT);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as f64;
+        let now = tail::now().floor();
         let t = now - 60.0;
         let at = |s: f64| chrono::DateTime::from_timestamp(s as i64, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let old_user = USER.replace("2026-11-19T10:00:00Z", &at(t - 60.0));
@@ -1852,7 +1896,7 @@ mod tests {
         for l in [USER, PLAN] {
             feed(&mut c, &serde_json::from_str(l).unwrap(), None, false, &mut HashMap::new(), &mut out);
         }
-        let mut c = Conv { id: "c1".into(), ..Conv::load(&c.save()) };
+        let mut c = Conv { id: "c1".into(), ..Conv::load(Path::new("/nowhere"), &c.save()) };
         for l in [VIEW, DONE] {
             feed(&mut c, &serde_json::from_str(l).unwrap(), None, false, &mut HashMap::new(), &mut out);
         }

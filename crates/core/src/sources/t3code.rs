@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::antigravity;
 use super::tail::real;
@@ -352,6 +352,17 @@ impl FromApp {
         self.t3.read_all();
     }
 
+    /// The messages a prompt can still come after, for after a restart.
+    pub fn state(&self) -> Option<Value> {
+        let from = super::tail::now() - SENT_WITHIN;
+        let recent: BTreeMap<&String, f64> = self.used.iter().filter(|(_, at)| **at > from).map(|(s, at)| (s, *at)).collect();
+        (!recent.is_empty()).then(|| json!(recent))
+    }
+
+    pub fn restore(&mut self, state: &Value) {
+        self.used.extend(state.as_object().into_iter().flatten().filter_map(|(s, at)| Some((s.clone(), at.as_f64()?))));
+    }
+
     /// `thread` is what T3 Code's store calls the session, when that isn't its id.
     pub fn note(&mut self, ts: f64, kind: &mut Kind, thread: Option<&str>) {
         let Kind::Prompt { session, via: via @ None, sent, sent_from, .. } = kind else { return };
@@ -611,6 +622,19 @@ pub(crate) mod tests {
         let mut app = FromApp::new(vec![s.path.clone()]);
         app.note(secs(201), &mut kind, None);
         assert!(matches!(kind, Kind::Prompt { via: None, sent_from: Some(SentFrom::Phone), .. }));
+
+        crate::sources::tail::CLOCK.set(Some(secs(580)));
+        let typed = || Kind::Prompt { words: 5, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
+        app.note(secs(521), &mut typed(), None);
+        let saved = app.state().unwrap();
+        let mut app = FromApp::new(vec![s.path.clone()]);
+        app.restore(&saved);
+        let mut kind = typed();
+        app.note(secs(580), &mut kind, None);
+        assert!(matches!(kind, Kind::Prompt { via: None, .. }), "typed in a terminal, after a restart");
+        crate::sources::tail::CLOCK.set(Some(secs(521 + 600)));
+        assert!(app.state().is_none(), "too old to matter");
+        crate::sources::tail::CLOCK.set(None);
     }
 
     #[test]
