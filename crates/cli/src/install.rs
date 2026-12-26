@@ -239,12 +239,6 @@ mod gen {
         !text.lines().any(|l| matches!(l.replace(' ', "").as_str(), "Hidden=true" | "X-GNOME-Autostart-enabled=false"))
     }
 
-    /// Whether `launchctl print-disabled` lists Kairos as off. macOS 12 and older say true instead of disabled.
-    pub fn launchd_off(listed: &str) -> bool {
-        let name = format!("\"{}\" => ", paths::LAUNCHD_LABEL);
-        listed.lines().filter_map(|l| l.trim().strip_prefix(&name)).any(|v| matches!(v, "disabled" | "true"))
-    }
-
     pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     /// Where Task Manager keeps what was turned off in it: an odd first byte is off.
     pub const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
@@ -648,8 +642,6 @@ mod os {
         write_plist(&path, daemon)?;
         let file = path.display().to_string();
         let service = service();
-        // bootstrap refuses one that was turned off.
-        run("launchctl", &["enable", &service]);
         let domain = service.rsplit_once('/').map_or("", |(d, _)| d);
         for _ in 0..3 {
             if run("launchctl", &["bootstrap", domain, &file]) {
@@ -668,6 +660,10 @@ mod os {
 
     pub fn disable() -> Result<()> {
         stop();
+        remove_plist()
+    }
+
+    fn remove_plist() -> Result<()> {
         match fs::remove_file(plist_path()?) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("removing the login item"),
             _ => Ok(()),
@@ -675,25 +671,13 @@ mod os {
     }
 
     pub fn at_login() -> bool {
-        plist_path().is_ok_and(|p| p.is_file()) && !turned_off()
+        plist_path().is_ok_and(|p| p.is_file())
     }
 
-    fn turned_off() -> bool {
-        let service = service();
-        let domain = service.rsplit_once('/').map_or("", |(d, _)| d);
-        output("launchctl", &["print-disabled", domain]).is_some_and(|l| gen::launchd_off(&l))
-    }
-
-    /// launchd remembers it apart from the plist, and leaves a kairosd that runs alone.
+    /// launchd only looks for the plist at login: a job it has loaded runs on without it, and is still started again when
+    /// kairosd updates or crashes. `launchctl disable` may not leave it that.
     pub fn set_at_login(daemon: &Path, on: bool) -> Result<()> {
-        let path = plist_path()?;
-        if on && !path.is_file() {
-            write_plist(&path, daemon)?;
-        }
-        if !run("launchctl", &[if on { "enable" } else { "disable" }, &service()]) {
-            bail!("launchctl refused");
-        }
-        Ok(())
+        if on { write_plist(&plist_path()?, daemon) } else { remove_plist() }
     }
 
     fn write_plist(path: &Path, daemon: &Path) -> Result<()> {
@@ -705,7 +689,7 @@ mod os {
     pub fn autostart() -> String {
         let Ok(path) = plist_path() else { return "unknown".into() };
         match (path.is_file(), run("launchctl", &["print", &service()])) {
-            (true, true) => format!("LaunchAgent {} (loaded{})", paths::LAUNCHD_LABEL, if turned_off() { ", off at login" } else { "" }),
+            (true, true) => format!("LaunchAgent {} (loaded)", paths::LAUNCHD_LABEL),
             (true, false) => format!("LaunchAgent {} (file present, not loaded)", paths::LAUNCHD_LABEL),
             (false, _) => "not registered".into(),
         }
@@ -1510,15 +1494,6 @@ mod tests {
         assert!(entry_on(&ours));
         assert!(!entry_on(&ours.replace("enabled=true", "enabled=false")));
         assert!(!entry_on(&format!("{ours}Hidden=true\n")));
-    }
-
-    #[test]
-    fn launchd_says_what_was_turned_off() {
-        let listed = |v: &str| format!("disabled services = {{\n\t\t\"com.apple.x\" => disabled\n\t\t\"dev.obayy.kairos\" => {v}\n\t}}");
-        for (v, off) in [("disabled", true), ("true", true), ("enabled", false), ("false", false)] {
-            assert_eq!(launchd_off(&listed(v)), off, "{v}");
-        }
-        assert!(!launchd_off("disabled services = {\n}"));
     }
 
     #[test]

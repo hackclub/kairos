@@ -1,29 +1,26 @@
 //! The Settings tab. What kairosd and the kairos command already know how to do is left to them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kairos_core::{account, exclude, pairing, paths};
+use kairos_core::{account, exclude, paths};
 use slint::{ComponentHandle, Timer, Weak};
 
 use crate::api::{Api, Status};
-use crate::{now, view, App};
+use crate::{now, view, window, App};
 
 /// kairosd asks for a newer version every 20 minutes or so.
 const FRESH: f64 = 3600.0;
 /// A folder window nobody could have closed yet never opened.
 const AT_ONCE: Duration = Duration::from_millis(300);
 const COPIED: Duration = Duration::from_secs(4);
-/// kairosd takes up to a minute to try a new sign-in, and still says the old one was refused until then.
-const TAKES_UP: Duration = Duration::from_secs(90);
 
 thread_local! {
     static COPY_AGAIN: Timer = Timer::default();
-    static SIGNED_IN: Cell<Option<Instant>> = const { Cell::new(None) };
     static FOLDERS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -58,6 +55,7 @@ pub fn wire(app: &App) {
     app.on_add_folder(on(add_folder));
     app.on_copy_report(on(copy_report));
     app.on_sign_in(on(sign_in));
+    app.on_start_kairos(on(start));
     app.on_sign_out(on(sign_out));
     app.on_remove_folder({
         let weak = weak.clone();
@@ -90,8 +88,7 @@ pub fn load(weak: Weak<App>) {
 
 fn show(app: &App, status: Option<&Status>) {
     let acct = account::load(&paths::data_dir());
-    let refused = status.is_some_and(|s| s.token_rejected) && SIGNED_IN.get().is_none_or(|t| t.elapsed() > TAKES_UP);
-    let acct = acct.filter(|_| !refused);
+    let acct = acct.filter(|_| !status.is_some_and(|s| s.token_rejected));
     app.set_site(acct.as_ref().map_or_else(String::new, |a| settings_page(&a.server)).into());
     app.set_user(acct.map_or_else(String::new, |a| a.username).into());
     app.set_version(status.map_or(env!("CARGO_PKG_VERSION"), |s| &s.version).into());
@@ -114,7 +111,10 @@ fn version_note(s: &Status, now: f64) -> String {
 }
 
 fn show_folders(app: &App) {
-    let folders = exclude::load(&paths::data_dir()).map(|e| e.roots).unwrap_or_default();
+    let folders = match exclude::load(&paths::data_dir()) {
+        Ok(e) => e.roots,
+        Err(e) => return app.set_folder_trouble(format!("{e:#}").into()),
+    };
     // Setting the same list again would drop the focus from its buttons.
     if FOLDERS.with_borrow(|f| *f == folders) {
         return;
@@ -222,25 +222,36 @@ fn sign_in(weak: Weak<App>) {
         };
         let _ = weak.upgrade_in_event_loop(move |app| {
             app.set_sign_in_note(if worked { "" } else { "Signing in didn't finish. Try again." }.into());
-            if worked {
-                SIGNED_IN.set(Some(Instant::now()));
-            }
             load(app.as_weak());
         });
     });
 }
 
+/// The command does it, so it still tells the site when the window is closed right after.
 fn sign_out(weak: Weak<App>) {
-    let dir = paths::data_dir();
-    let Some(acct) = account::load(&dir) else { return load(weak) };
-    let gone = account::remove(&dir).is_ok();
+    let started = kairos(&["logout"]).and_then(|mut c| c.spawn().ok());
+    thread::spawn(move || {
+        let mut left = started.and_then(|mut c| c.wait().ok()).is_some_and(|s| s.success());
+        left &= account::load(&paths::data_dir()).is_none();
+        let _ = weak.upgrade_in_event_loop(move |app| {
+            app.set_sign_out_trouble(if left { "" } else { "That didn't work. Try again." }.into());
+            load(app.as_weak());
+        });
+    });
+}
+
+fn start(weak: Weak<App>) {
     if let Some(app) = weak.upgrade() {
-        app.set_sign_out_trouble(if gone { "" } else { "That didn't work. Try again." }.into());
+        app.set_starting(true);
     }
-    if gone {
-        thread::spawn(move || pairing::give_up(&acct));
-    }
-    load(weak);
+    thread::spawn(move || {
+        says(&["start"]);
+        let _ = weak.upgrade_in_event_loop(|app| {
+            app.set_starting(false);
+            window::load_status(app.as_weak());
+            load(app.as_weak());
+        });
+    });
 }
 
 #[cfg(test)]

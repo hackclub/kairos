@@ -73,7 +73,7 @@ $site = Start-Process python crates\app\tests\signin.py -PassThru -WindowStyle H
 $p = Start-Process bin\kairos-app.exe -PassThru; Start-Sleep 5
 Press 'Settings' 2; Shot 'settings'
 Press 'Add a folder' 3; Shot 'folder-window'
-[System.Windows.Forms.SendKeys]::SendWait($school); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2; Shot 'folder'
+[System.Windows.Forms.SendKeys]::SendWait($school); Start-Sleep 1; 1..2 | ForEach-Object { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2 }; Shot 'folder'
 Is 'skips the folder' (Folders) $school
 Press "Remove $school"; Is 'takes it back' (Folders) ''
 Is 'starts at login' (bin\kairos autostart) 'off'

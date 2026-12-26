@@ -148,8 +148,9 @@ pub fn add(data: &Path, path: &Path) -> Result<PathBuf> {
 
 pub fn remove(data: &Path, path: &Path) -> Result<bool> {
     let mut ex = load(data)?;
-    let wanted = parts(&absolute(path)?);
     let before = ex.roots.len();
+    // As written first: the folder may have been moved away since, with a link left in its place.
+    let wanted = if ex.roots.iter().any(|r| r == path) { parts(path) } else { parts(&absolute(path)?) };
     ex.roots.retain(|r| parts(r) != wanted);
     if ex.roots.len() == before {
         return Ok(false);
@@ -258,6 +259,20 @@ mod tests {
         assert!(remove(&dir, &secret).unwrap());
         assert!(!remove(&dir, &secret).unwrap());
         assert_eq!(load(&dir).unwrap().roots.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_was_moved_behind_a_link_can_still_be_removed() {
+        let dir = data("moved");
+        let (school, disk) = (dir.join("school"), dir.join("disk"));
+        fs::create_dir_all(&school).unwrap();
+        let listed = add(&dir, &school).unwrap();
+        fs::rename(&school, &disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &school).unwrap();
+        assert!(remove(&dir, &listed).unwrap());
+        assert!(load(&dir).unwrap().roots.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

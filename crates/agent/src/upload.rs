@@ -196,6 +196,9 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
             if halted.as_ref() == Some(&acct) {
                 continue;
             }
+            if halted.take().is_some() {
+                status::set(&status, |s| s.token_rejected = false);
+            }
             let syncing = Instant::now();
             let result = sync(&dir, &acct, client.get(), BATCH);
             slow::note("upload_sync", "all", syncing);

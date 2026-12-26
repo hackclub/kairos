@@ -120,9 +120,32 @@ pub fn run() -> Result<()> {
             }
         }
     });
+    #[cfg(windows)]
+    fit(&app);
     app.show()?;
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+/// Windows opens a window at the size it asks for, also when the screen is smaller. Other systems keep it on the screen.
+#[cfg(windows)]
+fn fit(app: &App) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+
+    let mut area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: the call fills in the RECT it is given.
+    let (known, dpi) = unsafe { (SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0), GetDpiForSystem()) };
+    if known == 0 || dpi == 0 {
+        return;
+    }
+    let logical = |px: i32| px as f32 * 96.0 / dpi as f32;
+    let (left, top, w, h) = (logical(area.left), logical(area.top), logical(area.right - area.left), logical(area.bottom - area.top));
+    // What the title bar and the borders take.
+    let (width, height) = ((w - 16.0).min(1120.0), (h - 40.0).min(740.0));
+    app.window().set_size(slint::LogicalSize::new(width, height));
+    app.window().set_position(slint::LogicalPosition::new(left + (w - 16.0 - width) / 2.0, top + (h - 40.0 - height) / 2.0));
 }
 
 fn moved(d: NaiveDate, by: i64) -> NaiveDate {
@@ -149,11 +172,12 @@ fn to_front(app: &App) {
     });
 }
 
-fn load_status(weak: Weak<App>) {
+pub fn load_status(weak: Weak<App>) {
     thread::spawn(move || {
         let status = Api::new().and_then(|a| a.status()).ok();
         let _ = weak.upgrade_in_event_loop(move |app| {
             app.set_trouble(view::trouble(status.as_ref(), now()).unwrap_or_default().into());
+            app.set_offline(status.is_none());
             app.set_tracking(view::tracking(status.as_ref(), now()));
         });
     });

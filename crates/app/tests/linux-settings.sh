@@ -16,18 +16,18 @@ python3 "$(dirname "$0")/signin.py" 2> /dev/null &
 Xvfb :9 -screen 0 1400x900x24 > /dev/null 2>&1 & sleep 1
 eval "$(dbus-launch --sh-syntax)"; xfwm4 --compositor=off > /dev/null 2>&1 & sleep 1
 bin/kairosd 2> shots/kairosd-settings.log & bin/kairos-app & app=$!; sleep 4
-w=$(xdotool search --onlyvisible --name "^Kairos$" | tail -1)
+w=$(xdotool search --onlyvisible --name "^Kairos$" | tail -1); xdotool windowsize $w 1024 646; sleep .5
 click 688 34 1.5; shot settings
-click 476 169 2; shot folder-window
+click 476 198 2; shot folder-window
 printf %s "$HOME/school" | xclip -selection clipboard; xdotool key slash; sleep .5; xdotool key ctrl+a ctrl+v; sleep .5; xdotool key Return; sleep 1.5; shot folder
 is "skips the folder" "$(folders)" "$HOME/school"
-click 1018 183; is "takes it back" "$(folders)" ""
+click 923 213; is "takes it back" "$(folders)" ""
 is "starts at login" "$(bin/kairos autostart)" off
-click 1039 271 1; shot switched; is "turns it on" "$(bin/kairos autostart)" on
-click 1039 271 1; is "and off" "$(bin/kairos autostart)" off
-click 100 477; is "opens the site" "$(cat "$BROWSER.url")" http://127.0.0.1:8999/settings
-click 1007 407 9; shot copied; is "copies the report" "$(timeout 3 xclip -o -selection clipboard | head -1 | cut -c1-13)" "Kairos doctor"
-click 1018 476 1.5; shot signed-out; is "signs out" "$(ls "$KAIROS_DIR/account.json" 2> /dev/null)" ""
-click 72 455 2.5; shot signed-in; is "signs in" "$(grep -o grace "$KAIROS_DIR/account.json")" grace
+click 942 304 1; shot switched; is "turns it on" "$(bin/kairos autostart)" on
+click 942 304 1; is "and off" "$(bin/kairos autostart)" off
+click 125 433; is "opens the site" "$(cat "$BROWSER.url")" http://127.0.0.1:8999/settings
+click 910 450 9; shot copied; is "copies the report" "$(timeout 3 xclip -o -selection clipboard | head -1 | cut -c1-13)" "Kairos doctor"
+click 923 537 1.5; shot signed-out; is "signs out" "$(ls "$KAIROS_DIR/account.json" 2> /dev/null)" ""
+click 72 408 2.5; shot signed-in; is "signs in" "$(grep -o grace "$KAIROS_DIR/account.json")" grace
 kill -0 $app || failed=1
 exit $failed

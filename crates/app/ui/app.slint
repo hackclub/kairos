@@ -240,7 +240,7 @@ component Setting inherits Rectangle {
         padding: 13px; padding-left: 20px; padding-right: 20px; spacing: 18px;
         VerticalLayout {
             horizontal-stretch: 1; alignment: center; spacing: 3px;
-            Text { text: root.name; font-size: 16px; font-weight: 600; color: Look.ink; overflow: elide; }
+            Text { text: root.name; font-size: 16px; font-weight: 600; color: Look.ink; wrap: char-wrap; }
             if root.note != "": Text { text: root.note; font-size: 14px; color: root.trouble ? Look.ink : Look.soft; wrap: word-wrap; }
         }
         VerticalLayout { alignment: center; min-height: 36px; @children }
@@ -384,6 +384,9 @@ export component App inherits Window {
     in property <string> week-empty;
     in property <[ToolRow]> ai-tools;
     in property <[ToolRow]> editors;
+    in property <bool> offline;
+    in property <bool> starting;
+    callback start-kairos;
     in property <string> user;
     in property <string> site;
     in property <string> sign-in-note;
@@ -414,8 +417,8 @@ export component App inherits Window {
     icon: root.window-icon;
     preferred-width: 1120px;
     preferred-height: 740px;
-    min-width: 960px;
-    min-height: 640px;
+    min-width: 860px;
+    min-height: 440px;
     background: Look.paper;
     default-font-family: "Funnel Sans";
     default-font-size: 15px;
@@ -425,82 +428,90 @@ export component App inherits Window {
         Rectangle {
             width: 384px;
             background: Look.field;
-            VerticalLayout {
-                padding: 32px; padding-top: 24px; padding-bottom: 24px;
-                HorizontalLayout {
-                    height: 22px; spacing: 10px;
-                    VerticalLayout { alignment: center; Image { source: root.mark; width: 18px; height: 18px; } }
-                    Text { text: "Kairos"; font-family: Look.head; font-weight: 700; font-size: 19px; color: white; vertical-alignment: center; }
-                }
-                if root.tab == 0: VerticalLayout {
-                    padding-top: 24px;
-                    Rectangle {
-                        height: 300px;
-                        Image { width: 300px; height: 300px; source: root.dial; accessible-role: image; accessible-label: "The day as a pixel clock. Colored cells are focus time, by kind of work."; }
-                        for t in [{ s: "00", x: 0, y: -91 }, { s: "06", x: 91, y: 0 }, { s: "12", x: 0, y: 91 }, { s: "18", x: -91, y: 0 }]: Text {
-                            x: (parent.width - self.width) / 2 + t.x * 1px;
-                            y: (parent.height - self.height) / 2 + t.y * 1px;
-                            text: t.s; font-family: Look.mono; font-size: 12px; color: #8a82b8;
+            // Only scrolls in a window lower than what is in here.
+            Flickable {
+                interactive: false;
+                content-width: self.width;
+                content-height: max(self.height, side.preferred-height);
+                side := VerticalLayout {
+                    padding: 32px; padding-top: 24px; padding-bottom: 24px;
+                    HorizontalLayout {
+                        height: 22px; spacing: 10px;
+                        VerticalLayout { alignment: center; Image { source: root.mark; width: 18px; height: 18px; } }
+                        Text { text: "Kairos"; font-family: Look.head; font-weight: 700; font-size: 19px; color: white; vertical-alignment: center; }
+                    }
+                    if root.tab == 0: VerticalLayout {
+                        padding-top: 24px;
+                        Rectangle {
+                            height: 300px;
+                            Image { width: 300px; height: 300px; source: root.dial; accessible-role: image; accessible-label: "The day as a pixel clock. Colored cells are focus time, by kind of work."; }
+                            for t in [{ s: "00", x: 0, y: -91 }, { s: "06", x: 91, y: 0 }, { s: "12", x: 0, y: 91 }, { s: "18", x: -91, y: 0 }]: Text {
+                                x: (parent.width - self.width) / 2 + t.x * 1px;
+                                y: (parent.height - self.height) / 2 + t.y * 1px;
+                                text: t.s; font-family: Look.mono; font-size: 12px; color: #8a82b8;
+                            }
+                            VerticalLayout {
+                                alignment: center; spacing: 4px;
+                                Text { text: root.total; color: white; font-family: Look.head; font-weight: 700; font-size: 40px; letter-spacing: -1px; horizontal-alignment: center; }
+                                Text { text: root.caption; color: #c9c4ea; font-size: 14px; horizontal-alignment: center; }
+                            }
                         }
+                        Rectangle { height: 22px; }
+                        Kinds { kinds: root.kinds; }
+                        Rectangle { height: 10px; }
+                        Rectangle { height: 1px; background: #5a53bd; }
+                        HorizontalLayout {
+                            height: 44px; spacing: 11px;
+                            VerticalLayout { alignment: center; Rectangle { width: 11px; height: 4px; background: Look.agent; } }
+                            Text { text: "Agents ran"; font-size: 16px; color: #dcd9f8; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: root.agents; font-size: 16px; font-weight: 600; color: #dcd9f8; vertical-alignment: center; }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                        if root.trouble != "": Text { text: root.trouble; color: white; font-size: 15px; font-weight: 600; }
+                        if root.offline: Rectangle { height: 10px; }
+                        if root.offline: HorizontalLayout { alignment: start; Chip { text: root.starting ? "Starting…" : "Start"; enabled: !root.starting; fill: white; text-color: Look.field; clicked => { root.start-kairos(); } } }
+                    }
+                    if root.tab == 1: VerticalLayout {
+                        padding-top: 30px;
+                        Text { text: root.week-total; color: white; font-family: Look.head; font-weight: 700; font-size: 54px; letter-spacing: -1.5px; }
+                        Text { text: root.week-caption; color: Look.field-soft; font-size: 16px; }
+                        Rectangle { height: 22px; }
+                        HorizontalLayout {
+                            height: 256px; spacing: 10px;
+                            for c in root.columns: VerticalLayout {
+                                alignment: end; width: (320px - 60px) / 7; spacing: 2px;
+                                for cell in c.cells: Rectangle { height: 10px; background: cell; }
+                                if c.cells.length == 0: Rectangle { height: 3px; background: #6a63c9; }
+                                Text { height: 28px; min-width: 0px; text: c.label; horizontal-alignment: center; vertical-alignment: bottom; font-size: 13px; font-weight: c.now ? 600 : 400; color: c.now ? white : #c9c4ea; }
+                            }
+                        }
+                        Rectangle { height: 18px; }
+                        Kinds { kinds: root.week-kinds; }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                    if root.tab == 2: VerticalLayout {
+                        alignment: center;
+                        if root.found > 0: Text { text: root.found; color: white; font-family: Look.head; font-weight: 700; font-size: 150px; letter-spacing: -6px; }
+                        Text { text: root.found == 0 ? "No AI tools here yet" : root.found == 1 ? "tool found on this device" : "tools found on this device"; color: white; font-family: Look.head; font-weight: 600; font-size: 30px; wrap: word-wrap; }
+                        if root.fresh: Rectangle { height: 18px; }
+                        if root.fresh: Text { text: "Build like you normally do. Your first session shows up in a minute or so."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
+                    }
+                    if root.tab == 3: VerticalLayout {
+                        alignment: center; spacing: 14px;
                         VerticalLayout {
-                            alignment: center; spacing: 4px;
-                            Text { text: root.total; color: white; font-family: Look.head; font-weight: 700; font-size: 40px; letter-spacing: -1px; horizontal-alignment: center; }
-                            Text { text: root.caption; color: #c9c4ea; font-size: 14px; horizontal-alignment: center; }
+                            spacing: 4px;
+                            Text { text: root.user == "" ? "Not signed in" : root.user; color: white; font-family: Look.head; font-weight: 700; font-size: root.user == "" ? 44px : max(26px, min(64px, 540px / max(1, root.user.character-count))); letter-spacing: -1px; overflow: elide; }
+                            if root.user != "": Text { text: "signed in on this device"; color: white; font-family: Look.head; font-weight: 600; font-size: 24px; }
                         }
-                    }
-                    Rectangle { height: 22px; }
-                    Kinds { kinds: root.kinds; }
-                    Rectangle { height: 10px; }
-                    Rectangle { height: 1px; background: #5a53bd; }
-                    HorizontalLayout {
-                        height: 44px; spacing: 11px;
-                        VerticalLayout { alignment: center; Rectangle { width: 11px; height: 4px; background: Look.agent; } }
-                        Text { text: "Agents ran"; font-size: 16px; color: #dcd9f8; vertical-alignment: center; horizontal-stretch: 1; }
-                        Text { text: root.agents; font-size: 16px; font-weight: 600; color: #dcd9f8; vertical-alignment: center; }
-                    }
-                    Rectangle { vertical-stretch: 1; }
-                    if root.trouble != "": Text { text: root.trouble; color: white; font-size: 15px; font-weight: 600; }
-                }
-                if root.tab == 1: VerticalLayout {
-                    padding-top: 30px;
-                    Text { text: root.week-total; color: white; font-family: Look.head; font-weight: 700; font-size: 54px; letter-spacing: -1.5px; }
-                    Text { text: root.week-caption; color: Look.field-soft; font-size: 16px; }
-                    Rectangle { height: 22px; }
-                    HorizontalLayout {
-                        height: 256px; spacing: 10px;
-                        for c in root.columns: VerticalLayout {
-                            alignment: end; width: (320px - 60px) / 7; spacing: 2px;
-                            for cell in c.cells: Rectangle { height: 10px; background: cell; }
-                            if c.cells.length == 0: Rectangle { height: 3px; background: #6a63c9; }
-                            Text { height: 28px; min-width: 0px; text: c.label; horizontal-alignment: center; vertical-alignment: bottom; font-size: 13px; font-weight: c.now ? 600 : 400; color: c.now ? white : #c9c4ea; }
+                        Text { text: root.user == "" ? "Sign in to send your time to the site." : "Your profile, projects and Hackatime are on the site."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
+                        Rectangle { height: 2px; }
+                        HorizontalLayout {
+                            alignment: start;
+                            if root.user == "": Chip { text: "Sign in"; fill: white; text-color: Look.field; height: 44px; clicked => { root.sign-in(); } }
+                            if root.site != "": Chip { text: "Open settings on the site"; fill: white; text-color: Look.field; height: 44px; clicked => { Platform.open-url(root.site); } }
                         }
+                        if root.sign-in-note != "" && root.user == "": Text { text: root.sign-in-note; color: white; font-weight: 600; wrap: word-wrap; }
                     }
-                    Rectangle { height: 18px; }
-                    Kinds { kinds: root.week-kinds; }
-                    Rectangle { vertical-stretch: 1; }
-                }
-                if root.tab == 2: VerticalLayout {
-                    alignment: center;
-                    if root.found > 0: Text { text: root.found; color: white; font-family: Look.head; font-weight: 700; font-size: 150px; letter-spacing: -6px; }
-                    Text { text: root.found == 0 ? "No AI tools here yet" : root.found == 1 ? "tool found on this device" : "tools found on this device"; color: white; font-family: Look.head; font-weight: 600; font-size: 30px; wrap: word-wrap; }
-                    if root.fresh: Rectangle { height: 18px; }
-                    if root.fresh: Text { text: "Build like you normally do. Your first session shows up in a minute or so."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
-                }
-                if root.tab == 3: VerticalLayout {
-                    alignment: center; spacing: 14px;
-                    VerticalLayout {
-                        spacing: 4px;
-                        Text { text: root.user == "" ? "Not signed in" : root.user; color: white; font-family: Look.head; font-weight: 700; font-size: root.user == "" ? 44px : max(26px, min(64px, 540px / max(1, root.user.character-count))); letter-spacing: -1px; overflow: elide; }
-                        if root.user != "": Text { text: "signed in on this device"; color: white; font-family: Look.head; font-weight: 600; font-size: 24px; }
-                    }
-                    Text { text: root.user == "" ? "Sign in to send your time to the site." : "Your profile, projects and Hackatime are on the site."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
-                    Rectangle { height: 2px; }
-                    HorizontalLayout {
-                        alignment: start;
-                        if root.user == "": Chip { text: "Sign in"; fill: white; text-color: Look.field; height: 44px; clicked => { root.sign-in(); } }
-                        if root.site != "": Chip { text: "Open settings on the site"; fill: white; text-color: Look.field; height: 44px; clicked => { Platform.open-url(root.site); } }
-                    }
-                    if root.sign-in-note != "" && root.user == "": Text { text: root.sign-in-note; color: white; font-weight: 600; wrap: word-wrap; }
                 }
             }
         }
@@ -572,6 +583,7 @@ export component App inherits Window {
                         VerticalLayout {
                             spacing: 2px;
                             Title { text: "Folders Kairos skips"; }
+                            Text { height: 28px; text: "Time you spend in these folders isn't recorded."; color: Look.soft; font-size: 14px; }
                             for f[i] in root.folders: Setting {
                                 name: f;
                                 Chip { text: "Remove"; label: "Remove " + f; clicked => { root.remove-folder(i); } }
@@ -586,20 +598,22 @@ export component App inherits Window {
                             spacing: 2px;
                             Title { text: "This device"; }
                             if root.at-login-known: Setting {
-                                name: "Start when I log in"; note: root.at-login-trouble; trouble: true;
+                                name: "Start when I log in"; trouble: root.at-login-trouble != "";
+                                note: root.at-login-trouble != "" ? root.at-login-trouble : root.at-login ? "" : "After a restart, open Kairos and press Start";
                                 VerticalLayout { alignment: center; Switch { label: "Start when I log in"; on: root.at-login; flip(on) => { root.set-at-login(on); } } }
                             }
                             Setting {
-                                name: "Kairos " + root.version; note: "Updates itself";
-                                Text { text: root.version-note; font-size: 14px; color: Look.soft; vertical-alignment: center; }
+                                name: "Kairos " + root.version; note: root.offline ? "Not running" : "Updates itself";
+                                if root.offline: Chip { text: root.starting ? "Starting…" : "Start"; enabled: !root.starting; clicked => { root.start-kairos(); } }
+                                if !root.offline: Text { text: root.version-note; font-size: 14px; color: Look.soft; vertical-alignment: center; }
                             }
                             Setting {
-                                name: "Something not working?"; note: "Copies a report you can paste when you ask for help";
+                                name: "Something not working?"; note: "Copies a report for when you ask for help. It has your username, folder names and recent errors in it.";
                                 Chip { text: root.copy-label == "" ? "Copy report" : root.copy-label; enabled: root.copy-label == ""; clicked => { root.copy-report(); } }
                             }
                             if root.user != "": Setting {
                                 name: "Sign out"; trouble: root.sign-out-trouble != "";
-                                note: root.sign-out-trouble != "" ? root.sign-out-trouble : "Kairos keeps tracking on this device and sends it when you sign in again";
+                                note: root.sign-out-trouble != "" ? root.sign-out-trouble : "Kairos keeps tracking on this device and sends it when you sign in to this account again";
                                 Chip { text: "Sign out"; clicked => { root.sign-out(); } }
                             }
                         }

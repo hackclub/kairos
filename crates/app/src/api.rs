@@ -37,6 +37,8 @@ impl Status {
     }
 }
 
+const NOTICES: Duration = Duration::from_secs(90);
+
 #[derive(Clone)]
 pub struct Api {
     http: Client,
@@ -52,7 +54,10 @@ impl Api {
     pub fn status(&self) -> Result<Status> {
         let mut status: Status = self.http.get(format!("{}/status", self.base)).send()?.error_for_status()?.json()?;
         // kairosd takes up to a minute to notice a sign-in or a sign-out.
-        status.username = account::load(&paths::data_dir()).map(|a| a.username);
+        let dir = paths::data_dir();
+        status.username = account::load(&dir).map(|a| a.username);
+        let signed_in = std::fs::metadata(account::path(&dir)).and_then(|m| m.modified()).ok();
+        status.token_rejected &= signed_in.and_then(|t| t.elapsed().ok()).is_none_or(|age| age > NOTICES);
         Ok(status)
     }
 
