@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
-use kairos_core::{paths, update};
+use kairos_core::{child, http, paths, update};
 
 use crate::diag::diag;
 use crate::status::{self, Shared};
@@ -15,6 +15,7 @@ const RETRY: Duration = Duration::from_secs(5 * 60);
 /// Long enough after a login or an update that a JetBrains IDE starting without a window doesn't compete with it.
 const PLUGINS_AFTER: Duration = Duration::from_secs(10 * 60);
 const PLUGINS_AGAIN: Duration = Duration::from_secs(60 * 60);
+const ENTRY_LIMIT: Duration = Duration::from_secs(30);
 /// Exit status that tells systemd (`RestartForceExitStatus=75`) or launchd (`SuccessfulExit: false`)
 /// to start the freshly installed binary.
 pub const RESTART: i32 = 75;
@@ -50,13 +51,17 @@ pub fn spawn(dir: PathBuf, status: Shared) {
         if let Ok(Some(_lock)) = update::lock(&dir) {
             update::cleanup(&install_dir);
         }
-        let mut failures = 0;
+        let (mut failures, mut client) = (0, None);
         loop {
-            match check(&dir, &install_dir, target, &status) {
+            match check(&dir, &install_dir, target, &status, &mut client) {
                 Ok(Some(version)) => restart(&dir, &install_dir, target, &format!("updated to {version}")),
                 Ok(None) => failures = 0,
                 Err(e) => {
                     failures += 1;
+                    // The next one reads the proxy setting afresh.
+                    if !http::crowded() {
+                        client = None;
+                    }
                     diag!("kairosd: update failed: {e:#}");
                 }
             }
@@ -65,8 +70,13 @@ pub fn spawn(dir: PathBuf, status: Shared) {
     });
 }
 
-fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared) -> Result<Option<String>> {
-    let client = update::Client::new(&update::server_for(dir))?;
+fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared, client: &mut Option<update::Client>) -> Result<Option<String>> {
+    let server = update::server_for(dir);
+    client.take_if(|c| c.server() != server.trim_end_matches('/'));
+    let client = match client {
+        Some(c) => c,
+        None => client.insert(update::Client::new(&server)?),
+    };
     let release = client.latest()?;
     let Some(version) = release.newer_than(env!("CARGO_PKG_VERSION"))?.map(|v| v.to_string()) else {
         return Ok(None);
@@ -121,7 +131,7 @@ pub fn watch() {
         diag!("kairosd: the updated kairosd is not running, put the previous version back");
         let names = update::binaries(target);
         if cfg!(windows) {
-            let _ = quiet(Command::new(install_dir.join(&names[0])).arg("uninstall-entry")).status();
+            uninstall_entry(&install_dir.join(&names[0]));
         }
         if let Err(e) = start(&dir, &install_dir.join(&names[1]), &[]) {
             diag!("kairosd: could not start it ({e}), it runs from the next start");
@@ -152,10 +162,14 @@ pub fn start_again(dir: &Path, why: &str) {
     }
 }
 
+fn uninstall_entry(kairos: &Path) {
+    let _ = quiet(Command::new(kairos).arg("uninstall-entry")).spawn().and_then(|c| child::finish(c, ENTRY_LIMIT));
+}
+
 fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     let names = update::binaries(target);
     if cfg!(windows) {
-        let _ = quiet(Command::new(install_dir.join(&names[0])).arg("uninstall-entry")).status();
+        uninstall_entry(&install_dir.join(&names[0]));
     }
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
     let supervisor = supervisor(

@@ -12,12 +12,15 @@ use kairos_core::project::renames;
 
 use crate::diag::diag;
 use crate::log::Log;
+use crate::machine;
 use crate::platform::Backends;
 use crate::status::{self, Shared};
 use crate::watch::Watch;
 use crate::{now, Msg};
 
 const PRESENT_EVERY: Duration = Duration::from_secs(60);
+/// The clocks are read one after the other, so they can seem to drift apart a little.
+const MIN_SLEEP_SECS: f64 = 2.0;
 const STATUS_EVERY: Duration = Duration::from_secs(10);
 /// Days of events; past it the oldest go.
 const MAX_UNWRITTEN: usize = 20_000;
@@ -52,6 +55,8 @@ pub struct Recorder {
     /// What the log couldn't take (a full disk), in order. The readers have moved past it, so it's tried again from here.
     unwritten: VecDeque<Event>,
     today: Today,
+    /// When kairosd last looked and what the clocks of `machine` read then.
+    awake: Option<(f64, (f64, f64))>,
     next_status: Instant,
     watch: Option<Sender<Watch>>,
 }
@@ -292,6 +297,7 @@ impl Recorder {
             held: Vec::new(),
             unwritten: VecDeque::new(),
             today,
+            awake: None,
             next_status: Instant::now(),
             watch: None,
         })
@@ -423,9 +429,24 @@ impl Recorder {
 
     /// Writes the minute so far, before a pause, when the desktop goes away or when the process is asked to stop. Presents go on from here if it isn't ended.
     fn stop(&mut self) {
+        self.stop_at(now());
+    }
+
+    fn stop_at(&mut self, ts: f64) {
         if self.after_present && self.next_present.is_some() {
-            self.write_present(now());
+            self.write_present(ts);
             self.next_present = Some(Instant::now() + PRESENT_EVERY);
+        }
+    }
+
+    /// A present stands for the minute before it, so one a sleep fell in ends where kairosd last looked before the sleep, and
+    /// the next begins now.
+    fn looked(&mut self, at: f64, clocks: Option<(f64, f64)>) {
+        let last = std::mem::replace(&mut self.awake, clocks.map(|c| (at, c)));
+        let (Some((before, then)), Some(clocks)) = (last, clocks) else { return };
+        if machine::slept(then, clocks) >= MIN_SLEEP_SECS {
+            self.stop_at(before);
+            self.start_presence();
         }
     }
 
@@ -628,7 +649,9 @@ impl Recorder {
         self.started();
         self.set_backends(&backends);
         loop {
-            match rx.recv_timeout(self.next_wake()) {
+            let msg = rx.recv_timeout(self.next_wake());
+            self.looked(now(), machine::clocks());
+            match msg {
                 Ok(msg) => {
                     let (started, name) = (Instant::now(), msg.name());
                     self.handle(msg);
@@ -807,6 +830,32 @@ mod tests {
         rec.handle(Msg::Resumed);
         stop(&mut rec);
         assert_eq!(presents(&rec), 1, "back from a break: the minute began at the return");
+    }
+
+    #[test]
+    fn a_minute_the_computer_slept_in_ends_where_the_sleep_began() {
+        let (mut rec, _dir) = recorder("slept");
+        rec.handle(Msg::PresenceReady);
+        rec.handle(Msg::InputReady);
+        rec.next_present = Some(Instant::now());
+        rec.tick();
+        let presents = |rec: &Recorder| rec.today.events.iter().filter(|e| matches!(e.kind, Kind::Present { .. })).map(|e| e.ts).collect::<Vec<_>>();
+        let first = presents(&rec)[0];
+        rec.looked(first + 39.0, Some((500.0, 900.0)));
+        rec.handle(Msg::Input(first + 39.5));
+        rec.looked(first + 40.0, Some((501.0, 901.0)));
+        // Windows counts the sleep in `Instant` too, so the minute is over the moment it wakes.
+        rec.next_present = Some(Instant::now());
+        rec.looked(first + 640.0, Some((501.5, 1501.0)));
+        rec.tick();
+        assert_eq!(presents(&rec), [first, first + 40.0], "the 40 s before the sleep, and none of the sleep");
+        assert!(last_present_input(&rec).is_some_and(|bits| bits != "000000000000000"), "with its input");
+        assert!(rec.next_present.is_some_and(|t| t > Instant::now() + Duration::from_secs(50)));
+        rec.looked(first + 1240.0, Some((502.0, 2101.0)));
+        assert_eq!(presents(&rec).len(), 2, "asleep again before the minute was over");
+        rec.handle(Msg::Idled);
+        rec.looked(first + 1840.0, Some((502.5, 2701.0)));
+        assert!(rec.next_present.is_none(), "nobody is there");
     }
 
     #[test]

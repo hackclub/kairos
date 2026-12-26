@@ -191,7 +191,7 @@ pub fn spawn(sinks: Sinks) -> Backends {
         (dbus_idle::SCREENSAVER, Box::new(|env, tx| dbus_idle::start_screensaver(env, tx, IDLE_AFTER))),
         (x11::IDLE_NAME, Box::new(|env, tx| x11::start_idle(env, tx, IDLE_AFTER))),
     ];
-    let mut sup = Supervisor::new(sinks, Box::new(session::discover), focus, idle, Instant::now());
+    let mut sup = Supervisor::new(sinks, Box::new(session::discover_named), focus, idle, Instant::now());
     let initial = sup.tick(Instant::now()).unwrap_or(Backends::NONE);
     log(&initial);
     thread::spawn(move || loop {

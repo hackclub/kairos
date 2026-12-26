@@ -1,11 +1,14 @@
 pub mod account;
 pub mod brand;
+pub mod child;
 pub mod credit;
 pub mod event;
 pub mod exclude;
 #[cfg(target_os = "linux")]
 pub mod gnome_extension;
 pub mod godot;
+#[cfg(feature = "client")]
+pub mod http;
 pub mod labels;
 #[cfg(feature = "client")]
 pub mod loopback;
