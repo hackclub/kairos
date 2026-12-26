@@ -30,9 +30,16 @@ pub fn listen(sock: PathBuf, tx: Sender<Msg>) -> Result<()> {
         if UnixStream::connect(&sock).is_ok() {
             bail!("another kairosd is already listening on {}", sock.display());
         }
-        fs::remove_file(&sock)?;
+        let _ = fs::remove_file(&sock);
     }
-    let listener = UnixListener::bind(&sock)?;
+    // Only hooks use it, so without it (no runtime folder, a path too long for a socket) tracking goes on.
+    let listener = match UnixListener::bind(&sock) {
+        Ok(l) => l,
+        Err(e) => {
+            diag!("kairosd: hooks can't reach it, no socket at {}: {e}", sock.display());
+            return Ok(());
+        }
+    };
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
@@ -63,4 +70,15 @@ pub fn drain_spool(spool: &Path, tx: &Sender<Msg>) {
     }
     let _ = fs::remove_file(&taken);
     diag!("kairosd: ingested {n} spooled events");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracking_goes_on_without_a_place_for_the_socket() {
+        let gone = std::env::temp_dir().join(format!("kairos-no-runtime-{}", std::process::id()));
+        assert!(listen(gone.join("kairos.sock"), std::sync::mpsc::channel().0).is_ok());
+    }
 }
