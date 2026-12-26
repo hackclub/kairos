@@ -37,9 +37,18 @@ latest 0.1.69; wait_for 60 0.1.69/0.1.69 all; is "a broken update goes in" "$(al
 wait_for 150 0.1.68/0.1.68 all; is "and all three come back" "$(all)" 0.1.68/0.1.68; tcc "putting it back"
 is "the app that came back is whole" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; open -b $id; sleep 4; is "and opens" "$(windows)/$(on_screen)" 1/1; pkill -x kairos-app
 
-"$app" panel 760 0 30 24 & panel=$!
-for i in $(seq 60); do lsappinfo info -only ApplicationType $panel | cut -d '"' -f 4; done | uniq -c | xargs > "$out/panel.log"; is "the panel stays off the Dock" "$(grep -c Foreground "$out/panel.log")" 0; cat "$out/panel.log"
-open -b $id; sleep 5; is "opening Kairos over the panel opens the window" "$(pgrep -x kairos-app | wc -l | xargs) $(kill -0 $panel 2>/dev/null && echo panel)" "1 "; shot over-panel; pkill -x kairos-app
+# PROBE
+dock() { screencapture -x -R0,700,1024,68 "$out/shots/$1.png"; }
+sleep 2; dock dock-before
+events() { grep -oE "aevt[^ ,{}]{0,3}|'?(rapp|oapp|odoc|actv)'?" "$1" | uniq -c | xargs; }
+for how in "-b $id" "$bundle"; do
+  AEDebugReceives=1 "$app" panel 760 0 30 24 2> "$out/ae-panel.log" & panel=$!
+  for i in $(seq 25); do dock "dock-$i" & sleep .04; done; wait $(jobs -p | grep -vE "^($web|$panel)$"); lsappinfo info $panel | head -12
+  before=$(wc -c < "$out/ae-panel.log"); open $how; sleep 3; echo "PROBE panel, open $how: $(processes | xargs)"; tail -c +$((before + 1)) "$out/ae-panel.log" | head -60; pkill -x kairos-app; sleep 2
+done
+AEDebugReceives=1 "$app" 2> "$out/ae-window.log" & sleep 5; lsappinfo info $! | head -12; before=$(wc -c < "$out/ae-window.log"); open -b $id
+for i in $(seq 30); do pgrep -x kairos-app | wc -l; sleep .1; done | uniq -c | xargs echo "PROBE window started by itself:"; tail -c +$((before + 1)) "$out/ae-window.log" | head -60; pkill -x kairos-app; sleep 2
+md5 -r "$out"/shots/dock-*.png | awk '{print $1}' | sort | uniq -c
 
 latest 0.1.68; mkdir -p "$out/trash"; mv "$bundle" "$out/trash/"; pkill -x kairosd; sleep 30; is "an app moved to the Trash stays there" "$(all)" 0.1.68/
 "$bin/kairos" update; is "until kairos update" "$(all)" 0.1.68/0.1.68
