@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod api;
+mod beats;
 mod blocked;
 mod browser;
 mod classify;
