@@ -90,3 +90,54 @@ fn a_signal_kairosd_was_started_ignoring_stays_ignored() {
     let status = ended_within(&mut k, Duration::from_secs(10)).expect("kairosd kept running after SIGTERM");
     assert_eq!(status.signal(), Some(libc::SIGTERM));
 }
+
+/// A kairosd as launchd starts it, over the data of `k`.
+fn from_launchd(k: &Kairosd) -> Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kairosd"));
+    cmd.env("KAIROS_DIR", k.dir.join("data")).env("KAIROS_SOCK", k.dir.join("kairos.sock")).env("HOME", k.dir.join("home"));
+    cmd.env("XPC_SERVICE_NAME", "dev.obayy.kairos").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.spawn().unwrap()
+}
+
+#[test]
+fn launchd_starts_kairosd_again_once_the_one_that_ran_instead_is_gone() {
+    let mut k = start("instead", None);
+    let mut second = from_launchd(&k);
+    thread::sleep(Duration::from_secs(9));
+    assert!(second.try_wait().unwrap().is_none(), "an exit with 0 is one launchd leaves it at");
+    k.child.kill().unwrap();
+    k.child.wait().unwrap();
+    k.child = second;
+    let status = ended_within(&mut k, Duration::from_secs(20)).expect("still waiting for a kairosd that is gone");
+    assert_eq!(status.code(), Some(75));
+}
+
+#[test]
+fn quitting_the_one_that_runs_ends_the_one_launchd_started_too() {
+    let mut k = start("both", None);
+    let mut second = from_launchd(&k);
+    thread::sleep(Duration::from_secs(4));
+    assert!(second.try_wait().unwrap().is_none());
+    std::fs::write(k.dir.join("data").join("kairosd.quit"), "").unwrap();
+    k.child.kill().unwrap();
+    k.child.wait().unwrap();
+    k.child = second;
+    let status = ended_within(&mut k, Duration::from_secs(20)).expect("still waiting after a quit");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_quit_that_macos_asks_for_is_not_one_launchd_leaves_it_at() {
+    let mut k = start("asked", None);
+    let ask = format!(
+        "ObjC.import('AppKit'); $.NSRunningApplication.runningApplicationWithProcessIdentifier({}).terminate",
+        k.child.id()
+    );
+    let status = (0..10).find_map(|_| {
+        let _ = Command::new("osascript").args(["-l", "JavaScript", "-e", &ask]).status();
+        ended_within(&mut k, Duration::from_secs(3))
+    });
+    assert_eq!(status.expect("kairosd kept running").code(), Some(75));
+    assert!(k.log.try_iter().any(|l| l.contains("macOS asked it to quit, stopping")));
+}

@@ -124,6 +124,10 @@ fn run(replace: Option<u32>) -> Result<()> {
         None => Duration::from_secs(2),
     };
     let Some(instance) = instance::acquire_within(&dir, wait)? else {
+        if update::supervised() == Some("launchd") {
+            diag!("kairosd: already running, waiting in case that one ends");
+            std::process::exit(watchdog::stand_by(&dir));
+        }
         diag!("kairosd: already running, exiting");
         return Ok(());
     };

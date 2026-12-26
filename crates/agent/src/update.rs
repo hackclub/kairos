@@ -225,7 +225,7 @@ pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn supervised() -> Option<&'static str> {
+pub fn supervised() -> Option<&'static str> {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
     supervisor(std::env::var("INVOCATION_ID").ok().as_deref(), cgroup.as_deref(), std::env::var("XPC_SERVICE_NAME").ok().as_deref())
 }

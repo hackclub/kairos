@@ -47,6 +47,15 @@ pub fn at_once(code: i32) -> ! {
     }
 }
 
+/// macOS asked it to quit, at a logout (which another app can still cancel) or from Activity Monitor. AppKit would exit
+/// with 0, and launchd only starts it again after any other code.
+#[cfg(target_os = "macos")]
+pub fn told_to_quit() {
+    diag!("kairosd: macOS asked it to quit, stopping");
+    flush();
+    std::process::exit(crate::update::RESTART)
+}
+
 fn ask(msg: fn(Sender<()>) -> Msg) {
     let Some(tx) = RECORDER.get() else { return };
     let (ack, done) = mpsc::channel();
