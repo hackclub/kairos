@@ -29,9 +29,13 @@ jobs:
       - name: packages
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xfwm4 xfce4-panel xterm xdotool xclip zenity imagemagick dbus-x11 python3-pil libfontconfig1-dev libxkbcommon-x11-0 >/dev/null
+      - name: pictures for the frames tab
+        if: runner.os != 'Linux'
+        shell: bash
+        run: python3 -m pip install --quiet --break-system-packages pillow || python -m pip install --quiet pillow
       - name: tests
         shell: bash
-        run: cargo test --locked --manifest-path crates/app/Cargo.toml && cargo test --locked -p kairos-agent tray && cargo test --locked -p kairos-cli install
+        run: cargo test --locked --manifest-path crates/app/Cargo.toml && cargo test --locked -p kairos-agent tray && cargo test --locked -p kairos-agent frames::page && cargo test --locked -p kairos-cli install
       - name: build
         shell: bash
         run: |
@@ -55,7 +59,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
+          name: shots-${{ runner.os }}
+          path: shots
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
           name: app-${{ runner.os }}
-          path: |
-            shots
-            bin/kairos-app*
+          path: bin/kairos-app*
