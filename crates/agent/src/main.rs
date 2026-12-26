@@ -38,6 +38,7 @@ mod tokens;
 mod tray;
 mod update;
 mod upload;
+mod vscode;
 mod wakatime;
 mod watch;
 mod watchdog;

@@ -528,7 +528,8 @@ fn agent_work(turn: &mut Turn, e: &Value, ts: f64, cwd: Option<&Path>, out: &mut
                 if let Some((cmd, _)) = id.and_then(|id| turn.commands.remove(id)) {
                     let stdout = result.and_then(|r| r.get("stdout")).and_then(Value::as_str);
                     let text = stdout.map(str::to_string).or_else(|| failed.then(|| result_text(b)).flatten());
-                    work::commits(ts, cwd, &session, &cmd, text.as_deref().unwrap_or(""), out);
+                    let ended = result.is_some_and(|r| r.get("interrupted").and_then(Value::as_bool) != Some(true) && r.get("backgroundTaskId").is_none());
+                    work::commits(ts, cwd, &session, &cmd, text.as_deref().unwrap_or(""), !failed && ended, out);
                 } else if let (false, Some(r)) = (failed, result.filter(|r| r.is_object())) {
                     let Some(path) = r.get("filePath").and_then(Value::as_str) else { continue };
                     let counts = match r.get("structuredPatch").and_then(Value::as_array) {
@@ -1769,6 +1770,16 @@ mod tests {
         assert!(commits(&unmatched).is_empty());
         let echoed = run(&[P, &bash("b1", "echo 'git commit'"), &bash_result("b1", printed, false)]);
         assert!(commits(&echoed).is_empty());
+    }
+
+    #[test]
+    fn a_quiet_commit_counts_only_from_a_command_that_ran_to_its_end() {
+        let quiet = |r: &str| run(&[P, &bash("b1", "git commit -qm x && git log --oneline -3"), r]).iter().filter(|f| f.kind.name() == "agent_commit").count();
+        let ran = bash_result("b1", "abc1234 x\n", false);
+        assert_eq!(quiet(&ran), 1);
+        assert_eq!(quiet(&ran.replace(r#""interrupted":false"#, r#""interrupted":true"#)), 0);
+        assert_eq!(quiet(&ran.replace(r#""interrupted":false"#, r#""interrupted":false,"backgroundTaskId":"b7""#)), 0);
+        assert_eq!(quiet(&bash_result("b1", "Exit code 1\nhook failed\n", true)), 0);
     }
 
     #[test]

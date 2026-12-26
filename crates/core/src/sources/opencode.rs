@@ -581,7 +581,8 @@ struct Msg {
     errored: bool,
     model: Option<String>,
     words: usize,
-    tools: Vec<i64>,
+    // When each tool call began. One still waiting to run has no time yet.
+    tools: Vec<Option<i64>>,
     files: BTreeSet<String>,
 }
 
@@ -654,7 +655,7 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
                 pasted.extend(p.named.filter(|n| n.starts_with("[Image ")).map(|n| (i, n)));
             }
             "tool" => {
-                m.tools.push(p.ts.unwrap_or(m.created));
+                m.tools.push(p.ts);
                 let name = p.tool.as_deref().unwrap_or("");
                 if let Some(patch) = p.patch.as_deref() {
                     patch_files(patch, &mut m.files);
@@ -676,9 +677,24 @@ fn build(rows: Vec<MsgRow>, parts: Vec<PartRow>) -> Vec<Msg> {
     msgs
 }
 
+fn ended(unit: &[Msg], from: i64, after: Option<i64>) -> i64 {
+    // A message cut off before it was finished lasted at least until its last tool began.
+    let last = |m: &Msg| m.completed.unwrap_or_else(|| m.tools.iter().flatten().fold(m.created, |at, &t| at.max(t)));
+    let activity = unit.iter().filter(|m| !m.wake).map(last).max().unwrap_or(from);
+    after.map_or(activity, |a| activity.min(a))
+}
+
+// When the agent's first tool began, given the turn's end once it has one. A tool that didn't run in the turn gives its
+// message's time, and nothing while it still may.
+fn began(unit: &[Msg], end: Option<i64>) -> Option<i64> {
+    let m = unit.iter().find(|m| !m.tools.is_empty())?;
+    let over = end.is_some() || m.completed.is_some() || m.errored;
+    let end = end.unwrap_or(i64::MAX);
+    m.tools[0].filter(|&t| t <= end).or(over.then_some(m.created.min(end)))
+}
+
 fn reply(unit: &[Msg], from: i64, after: Option<i64>, sid: &str, cwd: &Option<PathBuf>) -> Found {
-    let activity = unit.iter().filter(|m| !m.wake).map(|m| m.completed.unwrap_or(m.created)).max().unwrap_or(from);
-    let end = after.map_or(activity, |a| activity.min(a));
+    let end = ended(unit, from, after);
     // On Windows opencode 1 names a file with backslashes in the tool call and with slashes in its patch part.
     let files: BTreeSet<String> = unit.iter().flat_map(|m| &m.files).map(|f| f.replace('\\', "/")).collect();
     let reply_words = unit.iter().map(|m| m.words).sum();
@@ -746,7 +762,7 @@ fn tool_work(asked: f64, ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, sta
             None => command.to_string(),
         };
         let output = meta["output"].as_str().map_or_else(reply, str::to_string);
-        work::commits(ts, cwd, sid, &cmd, &output, out);
+        work::commits(ts, cwd, sid, &cmd, &output, meta["exit"].as_i64() == Some(0), out);
         return;
     }
     if let Some(files) = meta["files"].as_array() {
@@ -770,8 +786,14 @@ fn tool_work(asked: f64, ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, sta
                 Some(exists) => !exists,
                 None => reply().starts_with("Created file"),
             };
-            if let (Some(path), true) = (path, new) {
-                work::edit(ts, cwd, sid, path, (input["content"].as_str().map_or(0, work::line_count), 0), out);
+            match path {
+                Some(path) if new => work::edit(ts, cwd, sid, path, (input["content"].as_str().map_or(0, work::line_count), 0), out),
+                // What an overwrite replaced is unknown, so no lines, but the save of this file was still the agent's.
+                Some(path) if !path.is_empty() => {
+                    let kind = Kind::AgentEdit { session: sid.to_string(), path: path.to_string(), added: 0, removed: 0 };
+                    out.push(Found { ts, cwd: cwd.map(Path::to_path_buf), kind });
+                }
+                _ => {}
             }
         }
         _ => {
@@ -897,8 +919,10 @@ impl OpenCode {
             if st.skip {
                 continue;
             }
+            let after = wakes.first().map(|w| w[0].created).or(next.map(|j| msgs[j].created));
+            let over = after.is_some() || finished(unit);
             if !st.started {
-                if let Some(&ts) = unit.iter().find_map(|m| m.tools.first()) {
+                if let Some(ts) = began(unit, over.then(|| ended(unit, u.created, after))) {
                     st.started = true;
                     out.push(Found {
                         ts: secs(ts),
@@ -907,8 +931,7 @@ impl OpenCode {
                     });
                 }
             }
-            let after = wakes.first().map(|w| w[0].created).or(next.map(|j| msgs[j].created));
-            if (after.is_some() || finished(unit)) && !st.done {
+            if over && !st.done {
                 st.done = true;
                 out.push(reply(unit, u.created, after, sid, &cwd));
             }
@@ -1180,7 +1203,7 @@ mod tests {
 
         fn part(&self, sid: &str, msg: &str, id: &str, at: i64, data: &str) {
             self.c
-                .execute("INSERT INTO part VALUES (?1, ?2, ?3, ?4, ?4, ?5)", params![id, msg, sid, at, data])
+                .execute("INSERT OR REPLACE INTO part VALUES (?1, ?2, ?3, ?4, ?4, ?5)", params![id, msg, sid, at, data])
                 .unwrap();
         }
 
@@ -1720,7 +1743,7 @@ mod tests {
         db.user("s1", "m5", 2_100_000, "stop, do something else instead");
         let out = src.poll();
         assert_eq!(names(&out), ["reply_done", "prompt"]);
-        assert_eq!(out[0].ts, 2_000.1);
+        assert_eq!(out[0].ts, 2_003.0, "not before its start");
 
         let mut aborted = json!({ "role": "assistant", "time": { "created": 2_100_100, "completed": 2_101_000 } });
         aborted["error"] = json!({ "name": "MessageAbortedError" });
@@ -1728,6 +1751,46 @@ mod tests {
         let out = src.poll();
         assert_eq!(names(&out), ["reply_done"]);
         assert_eq!(out[0].ts, 2_101.0);
+    }
+
+    #[test]
+    fn the_agent_starts_when_its_first_tool_runs_not_while_it_waits() {
+        let waiting = r#"{"type":"tool","tool":"bash","state":{"status":"pending","input":{},"raw":""}}"#;
+        let running = r#"{"type":"tool","tool":"bash","state":{"status":"running","input":{},"time":{"start":2058000}}}"#;
+        let read = |src: &mut OpenCode| -> Vec<(&'static str, f64)> { src.poll().iter().map(|f| (f.kind.name(), f.ts)).collect() };
+        let asked = |name: &str| {
+            let db = Db::new(name, false);
+            history(&db);
+            let mut src = OpenCode::new(db.path.clone());
+            src.poll();
+            db.user("s1", "m3", 2_000_000, "please fix the failing parser test now");
+            db.assistant("s1", "m4", 2_000_100, None);
+            db.part("s1", "m4", "m4-1", 2_002_000, waiting);
+            (db, src)
+        };
+
+        let (db, mut src) = asked("tool-waits");
+        assert_eq!(read(&mut src), [("prompt", 2_000.0)]);
+        db.part("s1", "m4", "m4-1", 2_058_000, running);
+        assert_eq!(read(&mut src), [("agent_start", 2_058.0)]);
+        assert!(src.poll().is_empty());
+
+        // The message ends and the tool never ran.
+        let (db, mut src) = asked("tool-never-ran");
+        assert_eq!(names(&src.poll()), ["prompt"]);
+        db.finish("m4", 2_000_100, 2_010_000, "stop");
+        assert_eq!(read(&mut src), [("agent_start", 2_000.1), ("reply_done", 2_010.0)]);
+
+        // OpenCode was closed while it waited.
+        let (db, mut src) = asked("tool-closed");
+        db.user("s1", "m5", 2_100_000, "are you still there");
+        assert_eq!(read(&mut src), [("prompt", 2_000.0), ("agent_start", 2_000.1), ("reply_done", 2_000.1), ("prompt", 2_100.0)]);
+
+        // The next prompt was sent before the tool ran.
+        let (db, mut src) = asked("tool-steered");
+        db.user("s1", "m5", 2_030_000, "and the lexer test");
+        db.part("s1", "m4", "m4-1", 2_058_000, running);
+        assert_eq!(read(&mut src), [("prompt", 2_000.0), ("agent_start", 2_000.1), ("reply_done", 2_030.0), ("prompt", 2_030.0)]);
     }
 
     #[test]
@@ -1891,6 +1954,7 @@ mod tests {
         let expected = [
             "s1 /w/p/a.rs +3 -1",
             "s1 /w/p/new.rs +2 -0",
+            "s1 /w/p/old.rs +0 -0",
             "s1 src/x.rs +2 -1",
             "s1 n.rs +1 -0",
             "s1 commit abc1234 in /w/p/sub",
@@ -1991,10 +2055,10 @@ mod tests {
         db.text("s1", "m8", 0, t + 5527, "Added vec.py with dot and norm, updated the README and committed it all.");
 
         let out = src.poll();
-        assert_eq!(names(&out), ["prompt", "agent_start", "agent_edit", "agent_edit", "agent_commit", "reply_done"]);
-        assert_eq!(work(&out), ["s1 vec.py +6 -0", "s1 vec.py +2 -1", "s1 commit b782208 in /w/p"]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "agent_edit", "agent_edit", "agent_edit", "agent_commit", "reply_done"]);
+        assert_eq!(work(&out), ["s1 vec.py +6 -0", "s1 vec.py +2 -1", "s1 README.md +0 -0", "s1 commit b782208 in /w/p"]);
         assert!(matches!(&out[0].kind, Kind::Prompt { words: 16, pasted: false, .. }));
-        match &out[5].kind {
+        match &out[6].kind {
             Kind::ReplyDone { reply_words, tools, files_changed, model, .. } => {
                 assert_eq!((*reply_words, *tools, *files_changed, model.as_deref()), (19, 4, 2, Some("test-model")));
             }
@@ -2031,7 +2095,7 @@ mod tests {
         db.finish("m4", 2_000_100, 2_006_000, "stop");
 
         let out = src.poll();
-        assert_eq!(work(&out), ["s1 /w/p/vec.py +2 -0", "s1 vec.py +7 -1", "s1 x.rs +2 -1", "s1 n.rs +1 -0", "s1 commit abc1234 in /w/p"]);
+        assert_eq!(work(&out), ["s1 /w/p/vec.py +2 -0", "s1 /w/p/old.txt +0 -0", "s1 vec.py +7 -1", "s1 x.rs +2 -1", "s1 n.rs +1 -0", "s1 commit abc1234 in /w/p"]);
         let files = out.iter().find_map(|f| match f.kind {
             Kind::ReplyDone { files_changed, .. } => Some(files_changed),
             _ => None,

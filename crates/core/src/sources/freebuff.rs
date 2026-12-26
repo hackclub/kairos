@@ -358,7 +358,7 @@ fn chat(msgs: &[Value], state: &Value, seen: f64, session: &str, cwd: &Path, ver
             work::edit(*at, Some(cwd), session, path, *lines, &mut out.work);
         }
         for (at, cmd, printed) in reply.commands.iter().filter(|c| ours(&c.0)) {
-            work::commits(*at, Some(cwd), session, cmd, printed, &mut out.work);
+            work::commits(*at, Some(cwd), session, cmd, printed, false, &mut out.work);
         }
     }
     out.work.sort_by(|a, b| a.ts.total_cmp(&b.ts));

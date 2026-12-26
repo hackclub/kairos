@@ -92,7 +92,7 @@ fn tool(ts: f64, session: &str, root: Option<&Path>, v: &Value, out: &mut Vec<Fo
             if let (Some(command), false) = (input("command"), failed) {
                 let printed = output("output").and_then(Value::as_str).unwrap_or("");
                 let dir = input("workdir").filter(|d| !d.is_empty()).map(Path::new).or(root);
-                work::commits(ts, dir, session, command, printed, out);
+                work::commits(ts, dir, session, command, printed, output("exitCode").and_then(Value::as_i64) == Some(0), out);
             }
         }
         _ => {}

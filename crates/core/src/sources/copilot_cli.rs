@@ -160,7 +160,7 @@ fn agent_work(s: &mut Sess, ts: f64, ty: &str, d: &Value, out: &mut Vec<Found>) 
         ("tool.execution_complete", Some(id)) => {
             if let Some(cmd) = s.commands.remove(id) {
                 let output = ["/result/content", "/result/detailedContent"].iter().find_map(|k| d.pointer(k).and_then(Value::as_str)).unwrap_or("");
-                work::commits(ts, s.cwd.as_deref(), &s.session, &cmd, output, out);
+                work::commits(ts, s.cwd.as_deref(), &s.session, &cmd, output, false, out);
             }
             if d.get("success").and_then(Value::as_bool) != Some(true) {
                 return;

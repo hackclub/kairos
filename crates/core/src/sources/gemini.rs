@@ -167,7 +167,8 @@ fn agent_work(doc: &Value, session: &str, cwd: Option<&Path>) -> Vec<Found> {
                     Some(d) => format!("cd {} && {cmd}", work::shell_join([d])),
                     None => cmd.to_string(),
                 };
-                work::commits(ts, cwd, session, &cmd, output, &mut out);
+                // A command that failed is a "success" here too.
+                work::commits(ts, cwd, session, &cmd, output, false, &mut out);
             }
         }
     }

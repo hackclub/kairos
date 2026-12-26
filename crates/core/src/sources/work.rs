@@ -129,9 +129,15 @@ pub(crate) fn edit(ts: f64, cwd: Option<&Path>, session: &str, path: &str, (adde
     });
 }
 
+struct CommitRun {
+    dir: Option<String>,
+    quiet: bool,
+}
+
 // A command that printed nothing at all (`git commit -q`, or a harness that keeps no output) gives one without a sha per commit
-// it ran; anything else printed without a sha means no commit was made.
-pub(crate) fn commits(ts: f64, cwd: Option<&Path>, session: &str, command: &str, output: &str, out: &mut Vec<Found>) {
+// it ran, and so does a quiet commit whose command the harness says `succeeded`, whatever else in it printed. Anything else
+// printed without a sha means no commit was made.
+pub(crate) fn commits(ts: f64, cwd: Option<&Path>, session: &str, command: &str, output: &str, succeeded: bool, out: &mut Vec<Found>) {
     let runs = commit_runs(command);
     if runs.is_empty() {
         return;
@@ -151,13 +157,20 @@ pub(crate) fn commits(ts: f64, cwd: Option<&Path>, session: &str, command: &str,
         kind: Kind::AgentCommit { session: session.to_string(), sha },
     };
     if output.trim().is_empty() {
-        out.extend(runs.iter().map(|dir| commit(dir, None)));
+        out.extend(runs.iter().map(|r| commit(&r.dir, None)));
         return;
     }
     let shas = printed_shas(output);
+    let (quiet, loud): (Vec<_>, Vec<_>) = runs.iter().partition(|r| r.quiet);
+    // With more shas than commits that print one, a quiet commit's was printed some other way.
+    let silent = shas.len() <= loud.len();
+    let printing = if silent { loud } else { runs.iter().collect() };
     for (i, sha) in shas.iter().enumerate() {
-        let dir = if runs.len() == shas.len() { &runs[i] } else { &runs[0] };
-        out.push(commit(dir, Some(sha.clone())));
+        let run = if printing.len() == shas.len() { printing[i] } else { printing[0] };
+        out.push(commit(&run.dir, Some(sha.clone())));
+    }
+    if silent && succeeded {
+        out.extend(quiet.iter().map(|r| commit(&r.dir, None)));
     }
 }
 
@@ -180,7 +193,26 @@ fn printed_shas(output: &str) -> Vec<String> {
     shas
 }
 
-fn commit_runs(command: &str) -> Vec<Option<String>> {
+// `-q`, `--quiet`, or `q` among joined flags (`-qam x`) before one that takes the rest as its value (`-mq`).
+fn is_quiet(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str).take_while(|a| *a != "--");
+    while let Some(a) = args.next() {
+        if a == "--quiet" {
+            return true;
+        }
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.starts_with('-')) else { continue };
+        let valued = flags.find(['m', 'F', 'C', 'c', 't', 'S', 'u']);
+        if flags[..valued.unwrap_or(flags.len())].contains('q') {
+            return true;
+        }
+        if valued.is_some_and(|i| i + 1 == flags.len()) && !flags.ends_with(['S', 'u']) {
+            args.next();
+        }
+    }
+    false
+}
+
+fn commit_runs(command: &str) -> Vec<CommitRun> {
     let mut runs = Vec::new();
     let mut dir: Option<String> = None;
     scan(command, 0, &mut dir, &mut runs, &mut false);
@@ -194,7 +226,7 @@ pub(crate) fn restores_files(command: &str) -> bool {
     restores
 }
 
-fn scan(script: &str, depth: usize, dir: &mut Option<String>, runs: &mut Vec<Option<String>>, restores: &mut bool) {
+fn scan(script: &str, depth: usize, dir: &mut Option<String>, runs: &mut Vec<CommitRun>, restores: &mut bool) {
     for seg in segments(script) {
         let mut w: &[String] = &seg;
         while let Some(first) = w.first() {
@@ -229,7 +261,7 @@ fn scan(script: &str, depth: usize, dir: &mut Option<String>, runs: &mut Vec<Opt
                     }
                 }
                 match w.get(i).map(String::as_str) {
-                    Some("commit") => runs.push(at),
+                    Some("commit") => runs.push(CommitRun { dir: at, quiet: is_quiet(&w[i + 1..]) }),
                     Some(
                         "stash" | "checkout" | "restore" | "reset" | "pull" | "merge" | "rebase" | "cherry-pick" | "revert" | "switch" | "am",
                     ) => *restores = true,
@@ -413,14 +445,18 @@ mod tests {
     #[test]
     fn a_commit_after_a_git_bash_cd_is_in_that_windows_folder() {
         let mut out = Vec::new();
-        commits(1.0, Some(Path::new(r"C:\w\p")), "s", "cd /c/Users/ada/app && git commit -m x", "[main abc1234] x\n", &mut out);
+        commits(1.0, Some(Path::new(r"C:\w\p")), "s", "cd /c/Users/ada/app && git commit -m x", "[main abc1234] x\n", true, &mut out);
         assert_eq!(out[0].cwd, Some(PathBuf::from("C:/Users/ada/app")));
         assert_eq!(shas("cd /w/q && git commit -m x", "[main abc1234] x\n")[0].1.as_deref(), Some("/w/q"), "not from a Windows folder");
     }
 
     fn shas(command: &str, output: &str) -> Vec<(Option<String>, Option<String>)> {
+        shas_of(command, output, true)
+    }
+
+    fn shas_of(command: &str, output: &str, succeeded: bool) -> Vec<(Option<String>, Option<String>)> {
         let mut out = Vec::new();
-        commits(1.0, Some(Path::new("/w/p")), "s", command, output, &mut out);
+        commits(1.0, Some(Path::new("/w/p")), "s", command, output, succeeded, &mut out);
         out.into_iter()
             .map(|f| match f.kind {
                 Kind::AgentCommit { sha, .. } => (sha, f.cwd.map(|c| c.to_string_lossy().replace('\\', "/"))),
@@ -466,5 +502,23 @@ mod tests {
         assert_eq!(shas("git commit -qm x", ""), [(None, at("/w/p"))]);
         assert_eq!(shas("git -C a commit -q -m x && git -C b commit -q -m y", " \n"), [(None, at("/w/p/a")), (None, at("/w/p/b"))]);
         assert!(shas("git status", "").is_empty());
+    }
+
+    #[test]
+    fn a_quiet_commit_counts_when_something_else_in_its_command_printed() {
+        let at = |d: &str| Some(d.to_string());
+        let log = "abc1234 x\n0123abc before\n";
+        for quiet in ["-qm x", "-q -m x", "-m x --quiet", "-aqm x", "-m 'a long one' -q", "--amend --no-edit -q"] {
+            assert_eq!(shas(&format!("git commit {quiet} && git log --oneline -3"), log), [(None, at("/w/p"))], "{quiet}");
+        }
+        for loud in ["-m x", "-mq", "-m -q", "-am 'fix -q'", "-Fq", "-m x -- -q"] {
+            assert!(shas(&format!("git commit {loud}; git log --oneline -3"), log).is_empty(), "{loud}");
+        }
+        assert!(shas_of("git commit -qm x && git log --oneline -3", "hook failed\n", false).is_empty());
+        assert!(shas("git commit -m x; git status", "nothing to commit, working tree clean\n").is_empty());
+
+        let one = "[main bbbbbbb] b\n";
+        assert_eq!(shas("git -C a commit -qm a && git -C b commit -m b", one), [(Some("bbbbbbb".into()), at("/w/p/b")), (None, at("/w/p/a"))]);
+        assert_eq!(shas("git commit -qm b && echo '[main bbbbbbb] b'", one), [(Some("bbbbbbb".into()), at("/w/p"))], "its own sha, printed another way");
     }
 }

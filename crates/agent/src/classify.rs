@@ -12,6 +12,7 @@ use kairos_core::sources::t3code::Titled;
 use kairos_core::sources::{antigravity, opencode, t3code};
 
 use crate::remote::{self, Answer};
+use crate::vscode;
 use crate::wsl::{self, Distros};
 
 const TERMINALS: &[&str] = &[
@@ -452,6 +453,10 @@ pub trait Procs {
     fn exe(&self, pid: u32) -> Option<PathBuf>;
     fn cwd(&self, pid: u32) -> Option<PathBuf>;
     fn cmdline(&self, pid: u32) -> Vec<String>;
+    /// Where editors keep their data.
+    fn config_dirs(&self) -> Vec<PathBuf> {
+        vscode::config_dirs()
+    }
     /// The terminal device the process runs on, where the system can tell.
     #[cfg(unix)]
     fn tty(&self, _pid: u32) -> Option<u64> {
@@ -626,14 +631,36 @@ fn editor_project<P: Procs>(p: &P, pid: u32, g: &Guard) -> Option<Project> {
 
 /// The project of an editor's window. One whose folder is somewhere else gets none from where the editor was started.
 fn window_project<P: Procs>(p: &P, pid: u32, title: &str, g: &Guard) -> Option<Project> {
-    let machine = window_machine(title);
-    let project = titled_project(p, pid, title, g);
-    match machine {
-        None => project.or_else(|| editor_project(p, pid, g)),
-        // Its folder is usually one here, so a name that matches is it.
-        Some(DEV_CONTAINER) => project,
-        Some(_) => None,
+    match window_machine(title) {
+        None => shown_project(p, pid, title, g),
+        // A dev container's folder is usually one here, so a name that matches is it.
+        machine => titled_project(p, pid, title, g).filter(|_| machine == Some(DEV_CONTAINER)),
     }
+}
+
+/// The project a window's title names, or else the one its editor was started in. A title naming a folder that can't be
+/// told for sure (two with that name, one that is gone or on another machine) gives none.
+fn shown_project<P: Procs>(p: &P, pid: u32, title: &str, g: &Guard) -> Option<Project> {
+    if let Some(proj) = titled_project(p, pid, title, g) {
+        return Some(proj);
+    }
+    let listed = if vscode::is_titled(title) && !has_own_store(p, pid) { vscode::folders(title, &p.config_dirs()) } else { Vec::new() };
+    if listed.iter().flatten().any(|f| g.ex.covers(f)) {
+        g.hit.set(true);
+        return None;
+    }
+    match listed.as_slice() {
+        [] => editor_project(p, pid, g),
+        [Some(folder)] if folder.is_dir() => g.project(folder).or_else(|| editor_project(p, pid, g)),
+        _ => None,
+    }
+}
+
+/// Whether VS Code was told to keep its data somewhere else, or is a portable one with a `data` folder next to it.
+fn has_own_store<P: Procs>(p: &P, pid: u32) -> bool {
+    p.cmdline(pid).iter().any(|a| a.contains("--user-data-dir"))
+        || ["VSCODE_PORTABLE", "VSCODE_APPDATA"].iter().any(|v| p.env_var(pid, v).is_some())
+        || p.exe(pid).is_some_and(|e| e.with_file_name("data").is_dir())
 }
 
 const DEV_CONTAINER: &str = "Dev Container";
@@ -1112,7 +1139,7 @@ fn classify_parts<P: Procs>(p: &P, pid: u32, name: &str, wclass: &str, title: &s
             // Its window has every thread, and the runner it starts works in all their folders.
             return (Class::AgentApp, None);
         }
-        return (Class::AgentApp, titled_project(p, pid, title, g).or_else(|| editor_project(p, pid, g)));
+        return (Class::AgentApp, shown_project(p, pid, title, g));
     }
     if is_editor(p, name, &wclass, pid) {
         return (Class::Editor, window_project(p, pid, title, g));
@@ -1136,6 +1163,7 @@ mod tests {
         elevated: Vec<u32>,
         distros: Distros,
         wsl_shown: HashMap<String, wsl::Shown>,
+        config: Vec<PathBuf>,
         // Terminal devices are unix-only.
         #[cfg_attr(windows, allow(dead_code))]
         ttys: HashMap<u32, u64>,
@@ -1154,6 +1182,7 @@ mod tests {
                 elevated: Vec::new(),
                 distros: Distros::default(),
                 wsl_shown: HashMap::new(),
+                config: Vec::new(),
                 ttys: HashMap::new(),
                 untyped: Vec::new(),
             };
@@ -1199,6 +1228,11 @@ mod tests {
             self
         }
 
+        fn config(mut self, dir: &Path) -> Fake {
+            self.config = vec![dir.to_path_buf()];
+            self
+        }
+
         #[cfg_attr(windows, allow(dead_code))]
         fn tty(mut self, pid: u32, dev: u64) -> Fake {
             self.ttys.insert(pid, dev);
@@ -1232,6 +1266,10 @@ mod tests {
 
         fn cmdline(&self, pid: u32) -> Vec<String> {
             self.procs.get(&pid).map(|p| p.2.clone()).unwrap_or_default()
+        }
+
+        fn config_dirs(&self) -> Vec<PathBuf> {
+            self.config.clone()
         }
 
         fn env_var(&self, pid: u32, name: &str) -> Option<String> {
@@ -2153,6 +2191,92 @@ mod tests {
         assert_eq!(project("main.rs - shown - Visual Studio Code", &ex), (Class::Other, None));
         assert_eq!(project("main.rs - shown [WSL: Ubuntu-24.04] - Visual Studio Code", &ex), (Class::Other, None));
         assert_eq!(project("main.rs - launched - Visual Studio Code", &ex), (Class::Editor, Some(launched.clone())));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_editor_opened_from_its_icon_takes_the_folder_its_store_lists() {
+        let base = scratch().join(format!("kairos-classify-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for name in ["shown", "my app", "twin/web", "other/web", "started", "work", "hidden", "a/b/deep"] {
+            std::fs::create_dir_all(base.join(name).join(".git")).unwrap();
+        }
+        let dir = |name: &str| base.join(name);
+        let config = |tag: &str, app: &str, uris: &[String], profiles: &[&str]| {
+            let config = base.join("config").join(tag);
+            vscode::tests::store(&config, app, uris, profiles);
+            config
+        };
+        let uri = |name: &str| vscode::tests::uri(&dir(name));
+        let home = dirs::home_dir().unwrap();
+        // Nothing the editor runs is in a project.
+        let icon = |name: &'static str, config: &Path| Fake::new(&[(10, 1, name), (11, 10, name)]).cwd(10, &home).config(config);
+        let project = |f: &Fake, title: &str| classify_with(f, 10, "", title).project.map(|p| p.root);
+
+        let listed = [uri("shown"), uri("my app"), uri("twin/web"), uri("other/web"), uri("work"), uri("gone"), uri("a/b/deep"), "vscode-remote://ssh-remote%2Bbox/home/ada/far".into(), "vscode-remote://ssh-remote%2Bbox/home/ada/deep".into()];
+        let code = config("code", "Code", &listed, &["work", "School"]);
+        let f = icon("code", &code);
+        let c = classify_with(&f, 10, "", "main.rs - shown - Visual Studio Code");
+        assert_eq!((c.class, c.project.map(|p| p.root), c.editor), (Class::Editor, Some(dir("shown")), None));
+        for (title, name) in [
+            ("\u{25cf} main.rs - shown - Visual Studio Code", "shown"),
+            ("shown - Visual Studio Code [Administrator]", "shown"),
+            ("\u{25cf} shown - Visual Studio Code", "shown"),
+            ("main.rs - my app - Visual Studio Code", "my app"),
+            ("main.rs - shown - School - Visual Studio Code", "shown"),
+        ] {
+            assert_eq!(project(&f, title), Some(dir(name)), "{title}");
+        }
+        for (title, why) in [
+            ("main.rs - web - Visual Studio Code", "two folders with that name"),
+            ("main.rs - shown (Workspace) - Visual Studio Code", "a workspace of several folders"),
+            ("main.rs - gone - Visual Studio Code", "the folder is gone"),
+            ("main.rs - far - Visual Studio Code", "on another machine"),
+            ("main.rs - deep - Visual Studio Code", "here and on another machine"),
+            ("main.rs - shown [SSH: box] - Visual Studio Code", "on another machine"),
+            ("notes.md - work - Visual Studio Code", "the profile's name or the folder's"),
+            ("shown - notes.md - Visual Studio Code", "a file, with no folder"),
+            ("main.rs - unshown - Visual Studio Code", "another folder's name"),
+            ("main.rs - Shown - Visual Studio Code", "another folder's name"),
+            ("Welcome - Visual Studio Code", "no folder"),
+            ("main.rs - shown - Cursor", "another editor's window"),
+        ] {
+            assert_eq!(project(&f, title), None, "{title}: {why}");
+        }
+
+        for (name, app, titled) in [
+            ("code-insiders", "Code - Insiders", "Visual Studio Code - Insiders"),
+            ("codium", "VSCodium", "VSCodium"),
+            ("cursor", "Cursor", "Cursor"),
+            ("windsurf", "Windsurf", "Windsurf"),
+            ("antigravity-ide", "Antigravity IDE", "Antigravity IDE"),
+        ] {
+            let f = icon(name, &config(app, app, &[uri("shown")], &[])).cwd(11, &home);
+            let wclass = if name == "code-insiders" { "com.microsoft.VSCodeInsiders" } else { "" };
+            let c = classify_with(&f, 10, wclass, &format!("main.rs - shown - {titled}"));
+            assert_eq!(c.project.map(|p| p.root), Some(dir("shown")), "{app}");
+        }
+
+        // Another window of the same editor, started from a terminal in `started`.
+        let started = icon("code", &code).cwd(10, &dir("started"));
+        assert_eq!(project(&started, "main.rs - shown - Visual Studio Code"), Some(dir("shown")));
+        assert_eq!(project(&started, "main.rs - gone - Visual Studio Code"), None);
+        assert_eq!(project(&started, "main.rs - started - Visual Studio Code"), Some(dir("started")));
+
+        let own = config("own", "Code", &[uri("shown")], &[]);
+        std::fs::write(own.join("Code/User/settings.json"), "{ \"window.title\": \"${activeEditorShort} - ${appName}\" }").unwrap();
+        assert_eq!(project(&icon("code", &own), "main.rs - shown - Visual Studio Code"), None, "a title of their own");
+        let elsewhere = icon("code", &code).args(10, &["code", "--user-data-dir=/tmp/other"]);
+        assert_eq!(project(&elsewhere, "main.rs - shown - Visual Studio Code"), None, "its store is somewhere else");
+        std::fs::create_dir_all(base.join("portable/data")).unwrap();
+        let portable = icon("code", &code).exe(10, &base.join("portable/code"));
+        assert_eq!(project(&portable, "main.rs - shown - Visual Studio Code"), None, "a portable one");
+
+        let ex = excluding(&base.join("config"), &[dir("shown"), dir("other")]);
+        for title in ["main.rs - shown - Visual Studio Code", "main.rs - web - Visual Studio Code"] {
+            let c = classify_ex(&f, 10, "", title, &ex);
+            assert_eq!((c.class, c.project, c.excluded), (Class::Other, None, true), "{title}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

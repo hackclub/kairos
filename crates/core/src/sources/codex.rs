@@ -533,9 +533,9 @@ fn exec_output(v: Option<&Value>) -> Option<String> {
 }
 
 // A commit seen twice (an exec script and the command it ran, when both are logged) counts once.
-fn agent_commits(t: &mut Turn, ts: f64, cwd: Option<&Path>, command: &str, output: &str, out: &mut Vec<Found>) {
+fn agent_commits(t: &mut Turn, ts: f64, cwd: Option<&Path>, command: &str, output: &str, succeeded: bool, out: &mut Vec<Found>) {
     let mut found = Vec::new();
-    work::commits(ts, cwd, &t.session, command, output, &mut found);
+    work::commits(ts, cwd, &t.session, command, output, succeeded, &mut found);
     for f in found {
         if matches!(&f.kind, Kind::AgentCommit { sha: Some(sha), .. } if !t.fresh(Some(sha))) {
             continue;
@@ -555,7 +555,7 @@ fn command(t: &mut Turn, ts: f64, id: Option<&str>, v: &Value, out: &mut Vec<Fou
         return;
     }
     let cwd = v.get("cwd").and_then(Value::as_str).and_then(folder).or_else(|| t.cwd.clone());
-    agent_commits(t, ts, cwd.as_deref(), &work::shell_join(argv), output, out);
+    agent_commits(t, ts, cwd.as_deref(), &work::shell_join(argv), output, v.get("exit_code").and_then(Value::as_i64) == Some(0), out);
 }
 
 // Codex 0.167 names a command's folder with a file:// URI.
@@ -721,7 +721,8 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
             let Some((command, dir, _)) = p.get("call_id").and_then(Value::as_str).and_then(|id| t.execs.remove(id)) else { return };
             let Some(output) = exec_output(p.get("output")) else { return };
             let cwd = dir.as_deref().and_then(folder).or_else(|| t.cwd.clone());
-            agent_commits(t, ts, cwd.as_deref(), &command, &output, out);
+            // Only a printed sha tells a commit here from the same one logged as its own command.
+            agent_commits(t, ts, cwd.as_deref(), &command, &output, false, out);
         }
         ("response_item", "function_call_output") => {
             let asked = p.get("call_id").and_then(Value::as_str).and_then(|id| t.asks.remove(id));
