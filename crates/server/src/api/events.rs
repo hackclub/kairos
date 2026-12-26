@@ -260,6 +260,9 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     }
     receipts::store(&tx, st.receipt_key.as_ref(), dev.id, &up.events, &seqs, now()).await?;
 
+    // Taken before the rows a person's devices share (projects, commits, heartbeats): two uploads that each hold some of them
+    // and wait for the other's would deadlock.
+    let tz = credit::lock_user(&tx, dev.user_id).await?;
     let mut seen: HashMap<String, (f64, f64)> = HashMap::new();
     let moved = up.events.iter().zip(&rows).filter(|(_, r)| r.kind == "frame_project").filter_map(|(v, r)| {
         Some((v.get("to")?.as_str().and_then(project_id)?, v.get("at").and_then(Value::as_f64).filter(|a| a.is_finite())?.clamp(r.ts - FRAME_REACH, r.ts)))
@@ -282,7 +285,14 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     for (v, r) in up.events.iter().zip(&rows).filter(|(_, r)| r.kind == "project_repo") {
         let url = v.get("url").and_then(Value::as_str).filter(|u| is_repo_link(u));
         let (Some(project), Some(url)) = (r.project.as_deref(), url) else { continue };
-        tx.execute("UPDATE projects SET repo_url = $3 WHERE user_id = $1 AND id = $2", &[&dev.user_id, &project, &url]).await?;
+        // The newest address wins, whichever device's log gets here last.
+        tx.execute(
+            "UPDATE projects SET repo_url = $3 WHERE user_id = $1 AND id = $2 AND NOT EXISTS (
+                SELECT 1 FROM events e JOIN devices d ON d.id = e.device_id
+                WHERE d.user_id = $1 AND e.kind = 'project_repo' AND e.project = $2 AND e.ts > $4)",
+            &[&dev.user_id, &project, &url, &r.ts],
+        )
+        .await?;
     }
     // First seen wins, except the device that made a commit replaces a sighting pulled onto another device that uploaded first.
     let date_limit = now() + GIT_DATE_SLACK;
@@ -345,18 +355,16 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     // Before credit, which names a turn by these.
     let mut renamed = None;
     if !moves.is_empty() {
-        let tz = credit::lock_user(&tx, dev.user_id).await?;
         aliases::link(&tx, dev.user_id, moves, "device").await?;
-        if aliases::refresh(&tx, dev.user_id).await? {
-            renamed = Some(tz);
-        }
+        let ids = aliases::refresh(&tx, dev.user_id).await?;
+        renamed = (!ids.is_empty()).then_some((tz, ids));
     }
     credit::recompute_device(&tx, dev.id, dev.user_id, from, hi).await?;
     if let Some(at) = later {
         tx.execute("UPDATE devices SET recount_from = LEAST(COALESCE(recount_from, $2), $2) WHERE id = $1", &[&dev.id, &at]).await?;
     }
-    if let Some(tz) = renamed {
-        credit::rebuild_all(&tx, dev.user_id, tz).await?;
+    if let Some((tz, ids)) = renamed {
+        credit::rebuild_renamed(&tx, dev.user_id, tz, &ids).await?;
     }
     phases.mark("credit");
     tx.commit().await?;

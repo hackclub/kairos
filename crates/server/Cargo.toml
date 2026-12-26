@@ -37,4 +37,5 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["std
 [dev-dependencies]
 kairos-core = { path = "../core", features = ["client"] }
 tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1.53", features = ["test-util"] }
 http-body-util = "0.1"

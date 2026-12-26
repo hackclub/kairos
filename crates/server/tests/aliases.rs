@@ -133,6 +133,34 @@ async fn a_later_alias_names_the_turn_and_moves_no_second() {
     app.finish().await;
 }
 
+// Both ids already on the turn's edits, and the alias (or the merge) comes long after the turn's credit was stored.
+#[tokio::test]
+async fn an_alias_or_a_merge_the_next_day_names_the_turn_and_an_unmerge_takes_the_name_back() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    let (token, uid) = ada(&app, &mut b).await;
+    let t = now() - 40.0 * 3600.0;
+    let mut chain = renamed_mid_turn(t);
+    chain.editing("snake", t + 30.0 * 3600.0, t + 30.5 * 3600.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    let secs = span_secs(&app, uid, "spans", None).await;
+    let before = day_seconds(&app, uid).await;
+    assert!(secs > 0.0);
+
+    let csrf = b.csrf().await;
+    let merged = b.post("/settings/projects/merge", &[("csrf", &csrf), ("from", "snake"), ("into", "ada/snake")]).await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.body);
+    assert_eq!((span_secs(&app, uid, "spans", None).await, by_project(&app, uid).await.len()), (0.0, 1));
+    b.post("/settings/projects/unmerge", &[("csrf", &csrf), ("alias", "snake")]).await;
+    assert_eq!((span_secs(&app, uid, "spans", None).await, day_seconds(&app, uid).await), (secs, before));
+
+    chain.push(now() + 30.0, Some("ada/snake"), alias("snake"));
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    let all = span_secs(&app, uid, "spans", Some("snake")).await;
+    named_snake_throughout(&app, uid, all).await;
+    app.finish().await;
+}
+
 #[tokio::test]
 async fn a_later_rename_moves_everything_again() {
     let app = TestApp::new().await;
@@ -457,7 +485,7 @@ async fn a_reported_repo_address_replaces_the_github_guess() {
     let page = b.get("/@ada/p/b/c").await;
     assert!(page.body.contains("href=\"https://gitlab.com/a/b/c\"") && !page.body.contains("github.com/b/c"), "{}", page.body);
 
-    // Merged into a project that has only the guess or nothing, the address comes along; a project's own comes first.
+    // Merged into a project that has no address, the address comes along; a project's own comes first.
     chain.editing("game", t - 4000.0, t - 3400.0);
     chain.editing("ada/new", t - 3300.0, t - 2700.0);
     chain.push(t - 2600.0, Some("ada/own"), repo("https://codeberg.org/ada/own"));
@@ -475,5 +503,40 @@ async fn a_reported_repo_address_replaces_the_github_guess() {
     assert_eq!(got["ada/new"], "https://github.com/ada/new");
     assert!(b.get("/@ada/p/game").await.body.contains("href=\"https://gitlab.com/a/b/c\""));
     assert_eq!(app.count("SELECT count(*) FROM projects WHERE user_id = $1 AND id = 'game' AND repo_url IS NULL", uid).await, 1, "unmerging gives it back");
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn a_project_links_to_where_it_is_now() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    let (token, _) = ada(&app, &mut b).await;
+    let t = now();
+    let mut chain = Chain::default();
+    chain.push(t - 7200.0, Some("class/game"), repo("https://gitlab.com/class/game"));
+    chain.editing("class/game", t - 7100.0, t - 6500.0);
+    chain.push(t - 6400.0, Some("ada/game"), alias("class/game"));
+    chain.editing("ada/game", t - 6300.0, t - 5700.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    assert_eq!(links(&app).await["ada/game"], "https://github.com/ada/game", "only its old name was on GitLab");
+    assert!(b.get("/@ada/p/ada/game").await.body.contains("href=\"https://github.com/ada/game\""));
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn the_newest_address_stays_when_an_older_log_arrives_after_it() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    let (token, _) = ada(&app, &mut b).await;
+    let desktop = b.pair("desktop").await;
+    let t = now();
+    let mut chain = Chain::default();
+    chain.push(t - 5600.0, Some("ada/site"), repo("https://codeberg.org/ada/site"));
+    chain.editing("ada/site", t - 5500.0, t - 4900.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    let mut old = Chain::default();
+    old.push(t - 90_000.0, Some("ada/site"), repo("https://gitlab.com/ada/site"));
+    assert_eq!(upload(&app, &desktop, old.take()).await.status, StatusCode::OK);
+    assert_eq!(links(&app).await["ada/site"], "https://codeberg.org/ada/site");
     app.finish().await;
 }

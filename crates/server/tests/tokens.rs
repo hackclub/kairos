@@ -152,3 +152,50 @@ async fn token_stats_show_to_their_owner_and_on_public_pages_only_when_shared() 
     assert!(ada.get("/me").await.body.contains("$18.75"), "what is kept still shows to its owner");
     app.finish().await;
 }
+
+#[tokio::test]
+async fn resent_hours_from_two_devices_at_once_keep_the_largest_counts() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    let tokens = [b.pair("laptop").await, b.pair("desktop").await];
+    app.exec("UPDATE users SET tokens_on = true").await;
+    let mut seed = 7u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let mut wanted = std::collections::BTreeMap::new();
+    let mut batches = Vec::new();
+    for _ in 0..24 {
+        let device = next(2) as usize;
+        let hours = (0..150)
+            .map(|_| {
+                let (hour, model, project) = (hour_ago(next(6) as i64), format!("m{}", next(3)), ["ada/site", "ada/api", ""][next(3) as usize]);
+                let n = (next(900), next(900), next(900), next(900));
+                let e: &mut [i64; 4] = wanted.entry((device, hour, model.clone(), project)).or_default();
+                *e = [e[0].max(n.0 as i64), e[1].max(n.1 as i64), e[2].max(n.2 as i64), e[3].max(n.3 as i64)];
+                row(hour, &model, Some(project).filter(|p| !p.is_empty()), n)
+            })
+            .collect::<Vec<_>>();
+        batches.push(send(&app, &tokens[device], hours));
+    }
+    for (status, body) in futures_util::future::join_all(batches).await {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let c = app.st.pool.get().await.unwrap();
+    let rows = c
+        .query("SELECT device_id, extract(epoch FROM hour)::int8, model, project, input, output, cache_read, cache_write FROM token_hours WHERE user_id = $1", &[&uid])
+        .await
+        .unwrap();
+    let first: i64 = rows.iter().map(|r| r.get(0)).min().unwrap();
+    let got: std::collections::BTreeMap<_, [i64; 4]> = rows
+        .iter()
+        .map(|r| (((r.get::<_, i64>(0) - first) as usize, r.get::<_, i64>(1), r.get::<_, String>(2), r.get::<_, String>(3)), [r.get(4), r.get(5), r.get(6), r.get(7)]))
+        .collect();
+    let wanted: std::collections::BTreeMap<_, [i64; 4]> = wanted.into_iter().map(|((d, h, m, p), n)| ((d, h, m, p.to_string()), n)).collect();
+    assert_eq!(got, wanted);
+    drop(c);
+    app.finish().await;
+}

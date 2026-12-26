@@ -62,7 +62,16 @@ async fn visible(st: &St, h: &HeaderMap, ext: &axum::http::Extensions, username:
 
 pub async fn hidden_projects(st: &St, user_id: i64) -> Res<HashSet<String>> {
     let c = st.pool.get().await?;
-    let rows = c.query("SELECT id FROM projects WHERE user_id = $1 AND hidden", &[&user_id]).await?;
+    // A name only an editor plugin sent has no row to hide, so it goes by the setting that hides every project.
+    let rows = c
+        .query(
+            "SELECT id FROM projects WHERE user_id = $1 AND hidden
+             UNION SELECT h.project FROM heartbeats h JOIN users u ON u.id = h.user_id
+             WHERE h.user_id = $1 AND u.hide_projects AND h.project IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.user_id = $1 AND p.id = h.project)",
+            &[&user_id],
+        )
+        .await?;
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 

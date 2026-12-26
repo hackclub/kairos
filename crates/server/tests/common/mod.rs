@@ -147,6 +147,15 @@ impl TestApp {
         c.batch_execute(sql).await.unwrap();
     }
 
+    /// Takes every connection the pool has but one, until dropped.
+    pub async fn leave_one_connection(&self) -> Vec<deadpool_postgres::Object> {
+        let mut held = Vec::new();
+        for _ in 1..self.st.pool.status().max_size {
+            held.push(self.st.pool.get().await.unwrap());
+        }
+        held
+    }
+
     pub fn browser(&self) -> Browser<'_> {
         Browser { app: self, jar: HashMap::new() }
     }

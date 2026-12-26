@@ -99,7 +99,9 @@ async fn shared_frames_are_stored_and_stay_when_sharing_stops() {
     assert_eq!(app.api(Method::GET, "/api/v1/frames", None, Some(&laptop)).await.json()["share"], json!(["ada/ship"]));
 
     assert_eq!(send_picture(&app, &laptop, &p1, two.clone()).await, StatusCode::UNPROCESSABLE_ENTITY, "not the picture its name says");
+    let held = app.leave_one_connection().await;
     assert_eq!(send_picture(&app, &laptop, &p1, one.clone()).await, StatusCode::CREATED);
+    drop(held);
     assert_eq!(bucket.lock().unwrap().get(&key(&p1)), Some(&one));
     assert_eq!(send_picture(&app, &laptop, &p1, one.clone()).await, StatusCode::OK, "already stored");
     assert_eq!(send_picture(&app, &laptop, &p3, three.clone()).await, StatusCode::FORBIDDEN, "ada/sketch isn't shared");

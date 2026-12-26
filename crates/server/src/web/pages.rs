@@ -108,7 +108,7 @@ fn sorted(m: BTreeMap<String, f64>) -> Vec<(String, f64)> {
 
 /// Missing or unreadable dates fall back to the last 30 days. Days after today are cut.
 pub fn picked(from: Option<&str>, to: Option<&str>, today: NaiveDate) -> (NaiveDate, NaiveDate) {
-    let parse = |d: Option<&str>| d.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(|d| d.min(today));
+    let parse = |d: Option<&str>| d.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(|d| d.clamp(NaiveDate::default().min(today), today));
     match (parse(from), parse(to)) {
         (Some(a), Some(b)) => (a.min(b), a.max(b)),
         _ => (today.checked_sub_days(Days::new(29)).unwrap_or(today), today),
@@ -570,6 +570,7 @@ mod tests {
         assert_eq!(picked(Some("2026-11-20"), Some("nope"), today), (d("2026-10-28"), today));
         assert_eq!(picked(Some("2026-11-20"), Some("2026-11-10"), today), (d("2026-11-10"), d("2026-11-20")));
         assert_eq!(picked(Some("2026-11-20"), Some("2027-01-01"), today), (d("2026-11-20"), today));
+        assert_eq!(picked(Some("-262143-01-01"), Some("2026-11-20"), today), (d("1970-01-01"), d("2026-11-20")));
     }
 
     #[test]

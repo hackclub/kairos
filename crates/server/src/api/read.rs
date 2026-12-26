@@ -159,7 +159,7 @@ struct Access {
 }
 
 impl Access {
-    // Project hiding is a privacy setting for the public. The owner and the programs the user joined see everything.
+    // Project hiding is a privacy setting for the public. The owner and every program with a key see everything.
     fn sees_hidden(&self) -> bool {
         self.owner || self.program
     }
@@ -256,8 +256,10 @@ async fn hackatime_projects(st: &St, p: &Person, win: (f64, f64), only: Option<&
     Ok(rows)
 }
 
-fn row_names(rows: &[Value]) -> Vec<String> {
-    rows.iter().filter_map(|r| r["name"].as_str()).map(String::from).collect()
+/// The names of the rows that have time. Hackatime counts a project's time and its spans alike, so one with 0 seconds has no
+/// span to ask for.
+fn timed_names(rows: &[Value]) -> Vec<String> {
+    rows.iter().filter(|r| r["total_seconds"].as_f64() != Some(0.0)).filter_map(|r| r["name"].as_str()).map(String::from).collect()
 }
 
 async fn hidden_for(st: &St, t: &Target, a: &Access) -> Res<HashSet<String>> {
@@ -690,7 +692,7 @@ async fn stats(
         if let (Some(Ok(person)), Some((_, Status::Ok))) = (&ht, extra) {
             let names = match &named {
                 Some(list) => Ok(list.clone()),
-                None => hackatime_projects(&st, person, win, None).await.map(|rows| row_names(&rows)),
+                None => hackatime_projects(&st, person, win, None).await.map(|rows| timed_names(&rows)),
             };
             match names {
                 Ok(names) => match hackatime::unseen_by_project(&st, u.id, person, win, &names).await? {
@@ -956,10 +958,12 @@ async fn add_hackatime_rows(st: &St, user_id: i64, ht: &Ht, win: (f64, f64), onl
         Ok(r) => r,
         Err(why) => return Ok(Some(why)),
     };
-    let unseen = match hackatime::unseen_by_project(st, user_id, p, win, &row_names(&theirs)).await? {
+    let timed = timed_names(&theirs);
+    let mut unseen = match hackatime::unseen_by_project(st, user_id, p, win, &timed).await? {
         Ok(u) => u,
         Err(why) => return Ok(Some(why)),
     };
+    unseen.extend(theirs.iter().filter_map(|r| r["name"].as_str()).filter(|n| !timed.iter().any(|t| t == n)).map(|n| (n.to_string(), Vec::new())));
     for row in rows.iter_mut() {
         row["hackatime_seconds"] = json!(0);
     }

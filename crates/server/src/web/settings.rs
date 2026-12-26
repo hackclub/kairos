@@ -127,6 +127,9 @@ pub struct NoticeQ {
 }
 
 pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Option<String>, error: Option<String>, new_key: Option<String>) -> Res<Response> {
+    // Asked before this holds a connection, since each takes its own.
+    let available = super::hackatime_sync::open_to(st, s).await?;
+    let has_frames = flags::enabled_for(&st.pool, Flag::Frames, &s.user).await?;
     let c = st.pool.get().await?;
     let u = c
         .query_one(
@@ -163,7 +166,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
         .collect();
     let link = hackatime_sync::link(&c, s.user.id).await?;
     let hackatime = HackatimeBox {
-        available: super::hackatime_sync::open_to(st, s).await?,
+        available,
         connected: link.is_some(),
         broken: link.as_ref().is_some_and(|l| l.broken),
     };
@@ -198,7 +201,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
     let labels_on = labels::on(&c, s.user.id).await?;
     let godot_addon_on = labels::godot_addon_on(&c, s.user.id).await?;
     let remote_on = labels::remote_on(&c, s.user.id).await?;
-    let frames = if flags::enabled_for(&st.pool, Flag::Frames, &s.user).await? { Some(frames::settings(&c, s.user.id).await?) } else { None };
+    let frames = if has_frames { Some(frames::settings(&c, s.user.id).await?) } else { None };
     let page = SettingsPage {
         base: Base::new(st, ctx, "Settings · Kairos"),
         profile,
@@ -441,13 +444,16 @@ pub struct ProjectForm {
 
 pub async fn project(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<ProjectForm>) -> Res<Response> {
     s.check_csrf(&f.csrf)?;
-    let c = st.pool.get().await?;
-    c.execute(
+    let mut c = st.pool.get().await?;
+    let tx = c.transaction().await?;
+    credit::lock_user(&tx, s.user.id).await?;
+    tx.execute(
         "UPDATE projects SET hidden = $3 WHERE user_id = $1
             AND (id = $2 OR id IN (SELECT alias FROM project_aliases WHERE user_id = $1 AND canonical = $2))",
         &[&s.user.id, &f.project, &(f.hidden == "1")],
     )
     .await?;
+    tx.commit().await?;
     if f.next.is_empty() {
         return Ok(done("project"));
     }
@@ -490,8 +496,8 @@ pub async fn merge(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form(f
         return bad(msg).await;
     }
     aliases::link(&tx, s.user.id, &[(f.from.clone(), f.into.clone(), now())], "merge").await?;
-    aliases::refresh(&tx, s.user.id).await?;
-    credit::rebuild_all(&tx, s.user.id, tz).await?;
+    let ids = aliases::refresh(&tx, s.user.id).await?;
+    credit::rebuild_renamed(&tx, s.user.id, tz, &ids).await?;
     audit::log(&tx, Some(s.user.id), "project.merge", Some(s.user.id), json!({ "from": f.from, "into": f.into })).await?;
     tx.commit().await?;
     drop(c);
@@ -518,8 +524,8 @@ pub async fn unmerge(State(st): State<St>, ctx: Ctx, SignedIn(s): SignedIn, Form
         return show(&st, &ctx, &s, StatusCode::BAD_REQUEST, None, Some("That project isn't merged into another one.".into()), None).await;
     };
     aliases::link(&tx, s.user.id, &[(f.alias.clone(), into.clone(), now())], "split").await?;
-    aliases::refresh(&tx, s.user.id).await?;
-    credit::rebuild_all(&tx, s.user.id, tz).await?;
+    let ids = aliases::refresh(&tx, s.user.id).await?;
+    credit::rebuild_renamed(&tx, s.user.id, tz, &ids).await?;
     audit::log(&tx, Some(s.user.id), "project.unmerge", Some(s.user.id), json!({ "from": f.alias, "into": into })).await?;
     tx.commit().await?;
     drop(c);

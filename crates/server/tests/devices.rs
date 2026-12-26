@@ -705,3 +705,167 @@ async fn facts_about_a_devices_trouble_are_stored_and_read_back_without_earning_
     assert!(total > 200.0, "{total}");
     app.finish().await;
 }
+
+async fn soon<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    f.await
+}
+
+// A merge in settings, or the person's other device, holds the person and then takes their projects.
+#[tokio::test]
+async fn an_upload_does_not_deadlock_with_what_else_writes_the_persons_projects() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    let laptop = b.pair("laptop").await;
+    let t = kairos_server::util::now();
+    let mut chain = Chain::default();
+    chain.editing("ada/site", t - 7200.0, t - 6600.0);
+    assert_eq!(upload(&app, &laptop, chain.take()).await.status, StatusCode::OK);
+
+    chain.editing("ada/site", t - 3600.0, t - 3000.0);
+    let mut c = app.st.pool.get().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    kairos_server::credit::lock_user(&tx, uid).await.unwrap();
+    let (up, saved) = tokio::join!(
+        upload(&app, &laptop, chain.take()),
+        soon(async {
+            tx.execute("UPDATE projects SET hidden = TRUE WHERE user_id = $1", &[&uid]).await?;
+            tx.commit().await
+        })
+    );
+    assert!(saved.is_ok(), "{saved:?}");
+    assert_eq!(up.status, StatusCode::OK, "{}", up.body);
+    drop(c);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn hiding_a_merged_project_waits_for_an_upload_to_finish() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    app.exec(&format!(
+        "INSERT INTO projects (user_id, id, first_seen, last_seen) VALUES ({uid}, 'ada/old', 0, 0), ({uid}, 'ada/site', 0, 0);
+         INSERT INTO project_aliases (user_id, alias, canonical) VALUES ({uid}, 'ada/old', 'ada/site')"
+    ))
+    .await;
+    let csrf = b.csrf().await;
+    let mut c = app.st.pool.get().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    // What an upload does with the projects it saw, in whichever order.
+    let seen = "UPDATE projects SET last_seen = 1 WHERE user_id = $1 AND id = $2";
+    kairos_server::credit::lock_user(&tx, uid).await.unwrap();
+    tx.execute(seen, &[&uid, &"ada/site"]).await.unwrap();
+    let form = [("csrf", csrf.as_str()), ("project", "ada/site"), ("hidden", "1")];
+    let (hid, uploaded) = tokio::join!(
+        b.post("/settings/projects", &form),
+        soon(async {
+            tx.execute(seen, &[&uid, &"ada/old"]).await?;
+            tx.commit().await
+        })
+    );
+    assert!(uploaded.is_ok(), "{uploaded:?}");
+    assert_eq!(hid.status, StatusCode::SEE_OTHER, "{}", hid.body);
+    assert_eq!(app.count("SELECT count(*) FROM projects WHERE user_id = $1 AND hidden", uid).await, 2);
+    drop(c);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn deleting_an_account_waits_for_an_upload_to_finish() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    b.pair("laptop").await;
+    let mut c = app.st.pool.get().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    // What an upload locks, in its order.
+    tx.execute("SELECT 1 FROM devices WHERE user_id = $1 FOR NO KEY UPDATE", &[&uid]).await.unwrap();
+    let (deleted, uploaded) = tokio::join!(
+        kairos_server::accounts::delete(&app.st.pool, uid),
+        soon(async {
+            kairos_server::credit::lock_user(&tx, uid).await?;
+            Ok::<_, anyhow::Error>(tx.commit().await?)
+        })
+    );
+    assert!(uploaded.is_ok(), "{uploaded:?}");
+    assert!(deleted.is_ok(), "{deleted:?}");
+    assert_eq!(app.count("SELECT count(*) FROM users WHERE id = $1", uid).await, 0);
+    drop(c);
+    app.finish().await;
+}
+
+/// Seconds stored for each device, project and class, and the rollups made of them.
+async fn totals(app: &TestApp, uid: i64) -> Vec<(String, i64)> {
+    let c = app.st.pool.get().await.unwrap();
+    c.query(
+        "SELECT concat_ws(' ', 'spans', device_id, project, class), sum(end_ts - start_ts)::float8 FROM spans WHERE user_id = $1 GROUP BY 1
+         UNION ALL SELECT concat_ws(' ', 'agents', device_id, project), sum(end_ts - start_ts)::float8 FROM agent_spans WHERE user_id = $1 GROUP BY 1
+         UNION ALL SELECT concat_ws(' ', 'days', day, project, class), seconds::float8 FROM user_days WHERE user_id = $1
+         UNION ALL SELECT concat_ws(' ', 'tools', day, project, harness), prompts::float8 FROM user_tool_days WHERE user_id = $1 ORDER BY 1",
+        &[&uid],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), (r.get::<_, f64>(1) * 100.0).round() as i64))
+    .collect()
+}
+
+#[tokio::test]
+async fn two_devices_and_settings_at_once_leave_what_a_rebuild_would() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    let tokens = [b.pair("laptop").await, b.pair("desktop").await];
+    let names: Vec<String> = (0..20).map(|i| format!("ada/p{i}")).collect();
+    let start = kairos_server::util::now() - 86_400.0;
+    let batches = |device: usize| {
+        let mut chain = Chain::default();
+        let names = &names;
+        (0..8).map(move |n| {
+            for i in 0..names.len() {
+                let (name, t) = (&names[(i * 7 + n * 3 + device * 11) % names.len()], start + (n * names.len() + i) as f64 * 300.0 + device as f64 * 90.0);
+                chain.prompt(t, Some(name), "claude-code");
+                chain.reply(t + 40.0, Some(name), "claude-code");
+                chain.editing(name, t + 50.0, t + 170.0);
+            }
+            chain.take()
+        }).collect::<Vec<_>>()
+    };
+    let send = |device: usize| {
+        let (app, token, list) = (&app, &tokens[device], batches(device));
+        async move {
+            for events in list {
+                let r = upload(app, token, events).await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            }
+        }
+    };
+    let settings = async {
+        let csrf = b.csrf().await;
+        while app.count("SELECT count(*) FROM projects WHERE user_id = $1", uid).await < names.len() as i64 {}
+        for from in &names[1..12] {
+            let r = b.post("/settings/projects/merge", &[("csrf", &csrf), ("from", from), ("into", &names[0])]).await;
+            assert_eq!(r.status, StatusCode::OK, "merge {from}");
+        }
+        for i in 0..60 {
+            let r = b.post("/settings/projects", &[("csrf", &csrf), ("project", &names[0]), ("hidden", ["0", "1"][i % 2])]).await;
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "hide {i}: {}", r.body);
+        }
+        let r = b.post("/settings/projects/unmerge", &[("csrf", &csrf), ("alias", &names[3])]).await;
+        assert_eq!(r.status, StatusCode::OK, "unmerge");
+    };
+    tokio::join!(send(0), send(1), settings);
+
+    let before = totals(&app, uid).await;
+    assert!(before.len() > 40, "{}", before.len());
+    kairos_server::credit::rebuild_user(&app.st.pool, uid).await.unwrap();
+    assert_eq!(totals(&app, uid).await, before);
+    app.finish().await;
+}
