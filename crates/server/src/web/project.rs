@@ -213,6 +213,10 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
     let credited = union(spans.iter().filter(|s| s.project.as_deref() == Some(project.as_str())).map(|s| (s.start, s.end)).collect());
     let langs = languages(&st, u.id, &credited, lo, hi).await?;
     let files = if own { files(&st, u.id, &project, &credited, lo, hi).await? } else { Vec::new() };
+    let open = match ctx.session.as_ref() {
+        Some(s) if own => super::hackatime_sync::open_to(&st, s).await?,
+        _ => false,
+    };
     let c = st.pool.get().await?;
 
     let mut class_list: Vec<(String, f64)> = classes.into_iter().filter(|r| r.1 > 0.0).collect();
@@ -290,10 +294,6 @@ pub async fn page(State(st): State<St>, ctx: Ctx, Path((username, project)): Pat
             }
         })
         .collect();
-    let open = match ctx.session.as_ref() {
-        Some(s) if own => super::hackatime_sync::open_to(&st, s).await?,
-        _ => false,
-    };
     let broken = open && hackatime_sync::link(&c, u.id).await?.is_some_and(|l| l.broken);
     drop(c);
     let hackatime = if open {

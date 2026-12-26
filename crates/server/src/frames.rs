@@ -82,9 +82,10 @@ pub fn clean_apps(text: &str) -> Vec<String> {
 /// device's pictures storage still wants. Off for everyone the flag leaves out.
 pub async fn state(State(st): State<St>, h: HeaderMap) -> Res<Json<Value>> {
     let dev = device::auth(&st, &h).await?;
+    let audience = flags::audience(&st.pool, Flag::Frames).await?;
     let c = st.pool.get().await?;
     let r = c.query_one("SELECT frames_on, frame_apps, role, frame_share FROM users WHERE id = $1", &[&dev.user_id]).await?;
-    let allowed = flags::audience(&st.pool, Flag::Frames).await?.allows_role(r.get(2));
+    let allowed = audience.allows_role(r.get(2));
     let (on, apps, mut share): (bool, Vec<String>, Vec<String>) = (r.get(0), r.get(1), r.get(3));
     if !(allowed && on) {
         return Ok(Json(json!({ "on": false })));
@@ -123,6 +124,7 @@ pub async fn store(State(st): State<St>, h: HeaderMap, Path(picture): Path<Strin
     if !is_picture(&picture) {
         return Err(err(StatusCode::BAD_REQUEST, "not a picture name"));
     }
+    let audience = flags::audience(&st.pool, Flag::Frames).await?;
     let c = st.pool.get().await?;
     let r = c
         .query_opt(
@@ -139,7 +141,7 @@ pub async fn store(State(st): State<St>, h: HeaderMap, Path(picture): Path<Strin
     if deleted {
         return Err(err(StatusCode::CONFLICT, "that frame was deleted"));
     }
-    if !shared || !flags::audience(&st.pool, Flag::Frames).await?.allows_role(r.get(3)) {
+    if !shared || !audience.allows_role(r.get(3)) {
         return Err(err(StatusCode::FORBIDDEN, "that frame's project isn't shared"));
     }
     if stored {
@@ -148,12 +150,17 @@ pub async fn store(State(st): State<St>, h: HeaderMap, Path(picture): Path<Strin
     if blake3::hash(&body).to_hex().as_str() != picture || !body.starts_with(&[0xff, 0xd8, 0xff]) {
         return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "that isn't the picture"));
     }
+    // Storage can take long, and there are few connections.
+    drop(c);
     let size = body.len() as i32;
     if let Err(e) = r2.put(&frame_key(dev.user_id, &picture), body.to_vec(), "image/jpeg").await {
         tracing::warn!(error = format!("{e:#}"), "storing a frame failed");
         return Err(err(StatusCode::BAD_GATEWAY, "storage didn't take the picture, try again later"));
     }
-    let kept = c
+    let kept = st
+        .pool
+        .get()
+        .await?
         .execute("UPDATE frames SET stored_at = now(), size = $3 WHERE user_id = $1 AND picture = $2", &[&dev.user_id, &picture, &size])
         .await?;
     // The device went while the picture was on its way, and with it the row the cleanup would have found.

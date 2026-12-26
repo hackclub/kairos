@@ -127,6 +127,9 @@ pub struct NoticeQ {
 }
 
 pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, notice: Option<String>, error: Option<String>, new_key: Option<String>) -> Res<Response> {
+    // Asked before this holds a connection, since each takes its own.
+    let available = super::hackatime_sync::open_to(st, s).await?;
+    let has_frames = flags::enabled_for(&st.pool, Flag::Frames, &s.user).await?;
     let c = st.pool.get().await?;
     let u = c
         .query_one(
@@ -163,7 +166,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
         .collect();
     let link = hackatime_sync::link(&c, s.user.id).await?;
     let hackatime = HackatimeBox {
-        available: super::hackatime_sync::open_to(st, s).await?,
+        available,
         connected: link.is_some(),
         broken: link.as_ref().is_some_and(|l| l.broken),
     };
@@ -198,7 +201,7 @@ pub(super) async fn show(st: &St, ctx: &Ctx, s: &Session, status: StatusCode, no
     let labels_on = labels::on(&c, s.user.id).await?;
     let godot_addon_on = labels::godot_addon_on(&c, s.user.id).await?;
     let remote_on = labels::remote_on(&c, s.user.id).await?;
-    let frames = if flags::enabled_for(&st.pool, Flag::Frames, &s.user).await? { Some(frames::settings(&c, s.user.id).await?) } else { None };
+    let frames = if has_frames { Some(frames::settings(&c, s.user.id).await?) } else { None };
     let page = SettingsPage {
         base: Base::new(st, ctx, "Settings · Kairos"),
         profile,
