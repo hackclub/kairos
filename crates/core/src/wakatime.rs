@@ -192,12 +192,14 @@ pub fn connect_hackatime(data: &Path, path: &Path, key: &str) -> Result<()> {
         point(data, &mut s, Some(HACKATIME_API_URL.to_string()), Some(key.to_string()));
         return save_state(data, &s);
     }
-    let text = read(path)?.unwrap_or_default();
+    let mut text = read(path)?.unwrap_or_default();
     keep_original(data, &text)?;
     if let Some(also) = tracker(data, get(&text, "api_url").as_deref(), get(&text, "api_key").as_deref()) {
+        text = without_also(&text, aside_of(data, path).as_ref());
         save_json(data, ASIDE, &Aside { config: path.to_path_buf(), also })?;
     }
-    write(path, &set(&set(&text, "api_url", Some(HACKATIME_API_URL)), "api_key", Some(key)))
+    let text = set(&set(&text, "api_url", Some(HACKATIME_API_URL)), "api_key", Some(key));
+    write(path, &with_also(&text, aside_of(data, path).as_ref()))
 }
 
 /// Copies the person's own config aside before Kairos first changes it, and never again. Held under [`lock`].
@@ -1270,6 +1272,31 @@ mod tests {
         fs::write(&cfg, config(Some("https://third.example/v1"), NEWER_KEY)).unwrap();
         assert_eq!(release(&data).unwrap(), Released::NotTaken, "changed by hand since");
         assert_eq!(settings(&cfg), pair_of(Some("https://third.example/v1"), NEWER_KEY));
+    }
+
+    #[test]
+    fn a_splitter_keeps_getting_heartbeats_when_kairos_never_holds_the_config() {
+        let (_home, data, cfg) = home("never-held");
+        let line = || get_in(&fs::read_to_string(&cfg).unwrap(), API_URLS, EVERY_FILE);
+        let before = config(Some(SPLITTER), THEIR_KEY);
+        fs::write(&cfg, &before).unwrap();
+        for key in [HACKATIME_KEY, NEWER_KEY] {
+            connect_hackatime(&data, &cfg, key).unwrap();
+            assert_eq!(settings(&cfg), pair_of(Some(HACKATIME_API_URL), key));
+            assert_eq!(line(), Some(format!("{SPLITTER}|{THEIR_KEY}")));
+        }
+        let moved = set(&fs::read_to_string(&cfg).unwrap(), "api_url", Some("https://third.example/v1"));
+        fs::write(&cfg, moved).unwrap();
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+        assert_eq!(line(), Some(format!("https://third.example/v1|{NEWER_KEY}")), "the tracker in the config now");
+        take(&data, &cfg).unwrap();
+        assert_eq!(line(), None);
+        fs::write(&cfg, &before).unwrap();
+        release(&data).unwrap();
+
+        connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+        release(&data).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), before);
     }
 
     #[test]
