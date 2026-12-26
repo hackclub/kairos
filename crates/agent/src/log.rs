@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use kairos_core::event::{log_files, Event, Kind, GENESIS};
@@ -39,6 +39,15 @@ fn last_hash_in(path: &Path) -> Option<String> {
         let v: Value = serde_json::from_str(l).ok()?;
         v.get("hash")?.as_str().map(str::to_string)
     })
+}
+
+/// When Kairos first ran on this device. Prompts can be older, in chats that were copied from another one.
+pub fn first_ran(dir: &Path) -> Option<f64> {
+    let first = log_files(dir).iter().find_map(|f| {
+        let mut lines = BufReader::new(File::open(f).ok()?).split(b'\n').map_while(Result::ok);
+        lines.find_map(|l| serde_json::from_slice::<Event>(&l).ok())
+    })?;
+    Some(first.ts.min(crate::now()))
 }
 
 impl Log {
@@ -141,6 +150,20 @@ mod tests {
         let batch = next_batch(dir, &State::default(), 1000).unwrap();
         verify_chain(batch.lines.iter().map(String::as_str), None).unwrap();
         batch.lines
+    }
+
+    #[test]
+    fn kairos_first_ran_at_its_first_line_whatever_later_ones_say() {
+        let dir = tmp("first");
+        assert_eq!(first_ran(&dir), None);
+        fs::write(dir.join("events-2026-01-01.jsonl"), "").unwrap();
+        assert_eq!(first_ran(&dir), None);
+        let lines = [5000.0, 100.0, 6000.0].map(|ts| serde_json::to_string(&present(ts)).unwrap());
+        fs::write(dir.join("events-2026-01-02.jsonl"), format!("torn\n{}\n", lines.join("\n"))).unwrap();
+        assert_eq!(first_ran(&dir), Some(5000.0));
+        fs::write(dir.join("events-2026-01-01.jsonl"), serde_json::to_string(&present(1e11)).unwrap() + "\n").unwrap();
+        assert!(first_ran(&dir).unwrap() <= crate::now(), "a clock that ran ahead");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

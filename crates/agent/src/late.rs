@@ -17,6 +17,7 @@ use kairos_core::sources::{self, Source};
 
 use crate::diag::diag;
 use crate::exclusions::Excluded;
+use crate::log::first_ran;
 use crate::logs::{event_of, Lookups};
 use crate::update::quiet;
 use crate::{now, Msg};
@@ -39,13 +40,12 @@ struct Logged {
 
 impl Logged {
     fn read(dir: &Path) -> Logged {
-        let mut out = Logged::default();
+        let mut out = Logged { first: first_ran(dir), ..Logged::default() };
         for path in log_files(dir) {
             let Ok(f) = fs::File::open(path) else { continue };
             // Bytes, as a damaged line can be anything.
             for line in BufReader::new(f).split(b'\n').map_while(Result::ok) {
                 let Ok(e) = serde_json::from_slice::<Event>(&line) else { continue };
-                out.first = Some(out.first.map_or(e.ts, |t| t.min(e.ts)));
                 match e.kind {
                     Kind::Prompt { session, sent_from, .. } => out.prompts.entry(session).or_default().push((e.ts, sent_from.is_some())),
                     Kind::LatePrompt { session, at, .. } => out.prompts.entry(session).or_default().push((at, true)),
@@ -215,7 +215,9 @@ mod tests {
         let events = [recorded(time(5), None), recorded(time(20), None), "not json".into(), recorded(time(30), Some(SentFrom::Other)),
             serde_json::to_string(&Event::new(time(39), None, Kind::Pause { until: time(59) })).unwrap(), serde_json::to_string(&Event::new(time(41), None, Kind::Pause { until: time(58) })).unwrap(),
             serde_json::to_string(&Event::new(time(42), None, Kind::Resume {})).unwrap(),
-            serde_json::to_string(&Event::new(time(45), None, Kind::Pause { until: time(49) })).unwrap()];
+            serde_json::to_string(&Event::new(time(45), None, Kind::Pause { until: time(49) })).unwrap(),
+            // An older kairosd sent this one from a chat copied here.
+            recorded(time(0), None)];
         fs::write(data.join("events-2026-12-24.jsonl"), events.join("\n") + "\n").unwrap();
 
         let find = || {
