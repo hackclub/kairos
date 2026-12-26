@@ -23,6 +23,7 @@ mod platform;
 mod perf;
 mod ports;
 mod machine;
+mod off;
 mod project_ids;
 mod recorder;
 mod relay;
@@ -132,6 +133,7 @@ fn run(replace: Option<u32>) -> Result<()> {
         return Ok(());
     };
     instance::hold(instance);
+    off::init(&dir);
     // Started from a terminal, kairosd would keep that terminal's folder (often a project) as its own, and Windows
     // won't delete or rename a folder a running process is in. The updater passes it on, so it lasted until a reboot.
     if dir.is_absolute() {

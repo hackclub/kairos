@@ -72,6 +72,7 @@ impl ksni::Tray for Tray {
 
     fn menu_about_to_show(&mut self) {
         self.view = self.ctrl.view();
+        crate::off::opened();
     }
 
     fn watcher_online(&self) {

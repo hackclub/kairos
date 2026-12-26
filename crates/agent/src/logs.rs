@@ -306,6 +306,10 @@ impl Logs {
                 let harness = s.harness_of(&f);
                 let turn_ended = matches!(f.kind, Kind::ReplyDone { .. }).then(|| claude_dir(harness, &f.kind));
                 if let Some(e) = event_of(f, harness, &ex, projects, &self.watch) {
+                    // One typed on another machine doesn't show that this one was on.
+                    if matches!(e.kind, Kind::Prompt { .. }) && !s.name().contains("@ssh:") {
+                        crate::off::saw(e.ts);
+                    }
                     events.push(e);
                 }
                 ended.extend(turn_ended);
