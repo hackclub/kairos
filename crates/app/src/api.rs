@@ -1,12 +1,17 @@
-//! kairosd's local API: how tracking is going, and pausing it.
+//! kairosd's local API: how tracking is going, pausing it, and the frames.
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use chrono::NaiveDate;
 use kairos_core::account;
 use kairos_core::paths::{self, API_PORT};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
+
+pub const NOT_RUNNING: &str = "Kairos isn't running";
+const NO_ANSWER: &str = "Kairos didn't answer";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Status {
@@ -83,4 +88,88 @@ impl Api {
 pub enum Pause {
     Minutes(u32),
     Tomorrow,
+}
+
+/// kairosd's own calls behind the frames page, at the address only this person can read. `X-Kairos-Client` alone would
+/// also let in the other people who use the device.
+pub struct Frames {
+    http: Client,
+    page: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Frame {
+    pub ts: f64,
+    pub app: String,
+    /// None when nothing had changed.
+    pub picture: Option<String>,
+    pub project: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+    pub change: Option<f64>,
+    pub front: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct FramesDay {
+    pub frames: Vec<Frame>,
+    pub projects: Vec<String>,
+}
+
+impl Frames {
+    pub fn new() -> Result<Frames> {
+        // The first look at a day goes through a month of logs for the project list.
+        let http = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build()?;
+        // Read each time: the address changes when kairosd starts again.
+        let page = paths::frames_page(&paths::data_dir()).ok_or_else(|| anyhow!(NOT_RUNNING))?;
+        Ok(Frames { http, page })
+    }
+
+    /// Newest first.
+    pub fn days(&self) -> Result<Vec<NaiveDate>> {
+        #[derive(Deserialize)]
+        struct Day {
+            day: NaiveDate,
+        }
+        let days: Vec<Day> = self.answer(self.http.get(format!("{}days", self.page)))?;
+        Ok(days.into_iter().map(|d| d.day).collect())
+    }
+
+    pub fn day(&self, day: NaiveDate) -> Result<FramesDay> {
+        self.answer(self.http.get(format!("{}day/{day}", self.page)))
+    }
+
+    /// The file that got no frames in the last minutes, for sharing its name with one in a skipped folder.
+    pub fn skipped(&self) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Skipped {
+            file: Option<String>,
+        }
+        self.answer(self.http.get(format!("{}skipped", self.page))).map(|s: Skipped| s.file)
+    }
+
+    pub fn delete(&self, day: NaiveDate, picture: &str) -> Result<()> {
+        self.change("delete", serde_json::json!({ "day": day, "picture": picture }))
+    }
+
+    pub fn put(&self, day: NaiveDate, pictures: &[String], project: &str) -> Result<()> {
+        self.change("project", serde_json::json!({ "day": day, "pictures": pictures, "project": project }))
+    }
+
+    fn change(&self, call: &str, body: serde_json::Value) -> Result<()> {
+        self.answer(self.http.post(format!("{}{call}", self.page)).json(&body)).map(|_: serde_json::Value| ())
+    }
+
+    fn answer<T: DeserializeOwned>(&self, call: RequestBuilder) -> Result<T> {
+        #[derive(Deserialize)]
+        struct Refused {
+            error: String,
+        }
+        // reqwest's own words have the address in them.
+        let res = call.send().map_err(|e| anyhow!(if e.is_connect() { NOT_RUNNING } else { NO_ANSWER }))?;
+        if !res.status().is_success() {
+            return Err(res.json().map_or_else(|_| anyhow!(NO_ANSWER), |r: Refused| anyhow!(r.error)));
+        }
+        res.json().map_err(|_| anyhow!(NO_ANSWER))
+    }
 }

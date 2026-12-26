@@ -56,7 +56,7 @@ if ($open -ne 1 -or $left -ne 0 -or $twice -ne 1 -or $again -ne 0) { throw 'the 
 
 # Settings
 function Is($what, $got, $want) { "${what}: $got"; if ("$got" -ne "$want") { "  expected $want"; $script:bad = $true } }
-function Press([string]$name, $wait = 1.5) {
+function Press([string]$name, $wait = 1.5, $times = 1) {
   $named = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
   $text = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Text)
   $c = New-Object System.Windows.Automation.AndCondition $named, (New-Object System.Windows.Automation.NotCondition $text)
@@ -64,7 +64,7 @@ function Press([string]$name, $wait = 1.5) {
   $e = $w.FindFirst('Descendants', $c)
   for ($i = 0; $i -lt 20 -and -not $e; $i++) { Start-Sleep -Milliseconds 500; $e = $w.FindFirst('Descendants', $c) }
   if (-not $e) { Shot 'missing'; throw "$name is not on the screen" }
-  $x, $y = Middle $e; "clicks $name ($($e.Current.ControlType.ProgrammaticName)) at $x $y"; Click $x $y; Start-Sleep $wait
+  $x, $y = Middle $e; "clicks $name ($($e.Current.ControlType.ProgrammaticName)) at $x $y"; 1..$times | ForEach-Object { Click $x $y }; Start-Sleep $wait
 }
 function Folders { (Get-Content "$env:KAIROS_DIR\exclusions.json" | ConvertFrom-Json).roots -join ' ' }
 $env:KAIROS_SERVER = 'http://127.0.0.1:8999'
@@ -92,3 +92,27 @@ Press 'Sign out' 2; Shot 'signed-out'; Is 'signs out' (Test-Path $account) $fals
 Press 'Sign in' 12; Shot 'signed-in'; Is 'signs in' ((Get-Content $account -ErrorAction SilentlyContinue | ConvertFrom-Json).username) 'grace'
 Stop-Process -Id $p.Id, $site.Id
 if ($bad) { throw 'Settings did not work' }
+
+# Frames
+function Keys($k, $wait = 1) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep $wait }
+function Kept { python crates\app\tests\kept.py $env:KAIROS_DIR @args }
+$env:KAIROS_SERVER = 'http://127.0.0.1:9'; $env:KAIROS_DIR = "$env:RUNNER_TEMP\demo-frames"
+python crates\app\tests\demo.py $env:KAIROS_DIR | Out-Null; python crates\app\tests\frames.py $env:KAIROS_DIR
+Set-Content "$env:KAIROS_DIR\account.json" '{"server":"http://127.0.0.1:9","token":"kd_test","username":"ada"}'
+# In a folder that is no project, or kairosd would take frames of the app itself.
+$bin = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\frames-bin"; Copy-Item bin\* $bin
+$d = Start-Process "$bin\kairosd.exe" -PassThru; Start-Sleep 4; $p = Start-Process "$bin\kairos-app.exe" -PassThru; Start-Sleep 5
+$pics = 0..4 | ForEach-Object { Kept nth $_ }; $all = [int](Kept pictures)
+function Tile($i) { "Pick the picture from $(Kept time $pics[$i])" }
+Press 'Frames' 2; Shot 'frames'
+Press (Tile 0); Press 'Delete'; Shot 'frames-sure'; Press 'Delete' 2
+Is 'deletes the picture' (Kept pictures) ($all - 1); Is 'tells the server' (Kept wrote frame_deleted picture) $pics[0]
+Press (Tile 1); $down = [int](Kept row 'ada/portfolio') + 1; Press 'Project'; Keys "{DOWN $down}"; Shot 'frames-projects'; Keys '{ENTER}'; Press 'Put in project' 2; Shot 'frames-moved'
+Is 'moves the next one' (Kept wrote frame_project pictures to) "$($pics[1]) ada/portfolio"; Is 'kairosd has it there' (Kept project $pics[1]) 'ada/portfolio'
+Press (Tile 3) 2 2; Shot 'frames-double-click'; Press 'Delete picture'; Shot 'frames-viewer-sure'; Press 'Delete' 2
+Is 'a double click opens that one' (Kept wrote frame_deleted picture) $pics[3]; Keys '{ESC}'
+Press (Tile 2); Press 'View' 2; Shot 'frames-view'; Press 'Next picture'; Press 'Delete picture'; Press 'Delete' 2
+Is 'View opens the picked one, and it steps to the next' (Kept wrote frame_deleted picture) $pics[4]; Is 'it is gone' (Kept project $pics[4]) 'gone'
+Keys '{ESC}'; Shot 'frames-closed'; Is 'the picked one is still there' (Kept project $pics[2]) 'none'
+Stop-Process -Id $p.Id, $d.Id
+if ($bad) { throw 'Frames did not work' }

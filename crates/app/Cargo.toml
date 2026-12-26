@@ -14,13 +14,14 @@ path = "src/main.rs"
 [dependencies]
 kairos-core = { path = "../core", features = ["client"] }
 anyhow = "=1.0.104"
-chrono = { version = "=0.4.45", default-features = false, features = ["std", "clock"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 dirs = "=6.0.0"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030", "raw-window-handle-06"] }
 rfd = "=0.18.0"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
 
 # Loads fontconfig when it runs, so the app also starts, and can be built for arm64, without it.
 [target.'cfg(target_os = "linux")'.dependencies]

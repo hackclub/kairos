@@ -10,7 +10,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode, Weak};
 
 use crate::api::Api;
 use crate::data::{self, duration, Day, Log};
-use crate::{draw, now, settings, single, tools, view, App, ToolRow};
+use crate::{draw, frames, now, settings, single, tools, view, App, ToolRow};
 
 /// Asks the window that is already open to come to the front, or to close when it isn't from the version in the note: it
 /// stays open over an update, and whoever opens Kairos after one gets the installed version.
@@ -19,6 +19,8 @@ const LOCK: &str = "app.lock";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REFRESH: Duration = Duration::from_secs(5);
 const WEEK_REFRESH: Duration = Duration::from_secs(60);
+/// How often one is taken.
+const FRAMES_REFRESH: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct State {
@@ -88,6 +90,7 @@ pub fn run() -> Result<()> {
         }
     });
     settings::wire(&app);
+    frames::wire(&app);
     app.window().on_close_requested(|| {
         let _ = slint::quit_event_loop();
         CloseRequestResponse::HideWindow
@@ -97,7 +100,7 @@ pub fn run() -> Result<()> {
     load_day(app.as_weak());
     load_week(app.as_weak());
     load_tools(app.as_weak());
-    let (refresh, week, front) = (Timer::default(), Timer::default(), Timer::default());
+    let (refresh, week, pictures, front) = (Timer::default(), Timer::default(), Timer::default(), Timer::default());
     refresh.start(TimerMode::Repeated, REFRESH, {
         let weak = app.as_weak();
         move || {
@@ -115,6 +118,14 @@ pub fn run() -> Result<()> {
         move || {
             if with(|s| s.week.is_none()) {
                 load_week(weak.clone());
+            }
+        }
+    });
+    pictures.start(TimerMode::Repeated, FRAMES_REFRESH, {
+        let weak = app.as_weak();
+        move || {
+            if weak.upgrade().is_some_and(|a| a.get_tab() == 4 && !a.get_frames_busy()) {
+                frames::load(weak.clone());
             }
         }
     });
@@ -194,7 +205,9 @@ fn to_front(app: &App) {
 pub fn load_status(weak: Weak<App>) {
     thread::spawn(move || {
         let status = Api::new().and_then(|a| a.status()).ok();
+        let has_frames = paths::frames_page(&paths::data_dir()).is_some();
         let _ = weak.upgrade_in_event_loop(move |app| {
+            app.set_has_frames(has_frames);
             app.set_trouble(view::trouble(status.as_ref(), now()).unwrap_or_default().into());
             app.set_offline(status.is_none());
             app.set_tracking(view::tracking(status.as_ref(), now()));
