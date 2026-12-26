@@ -27,7 +27,7 @@ sleep 4; is "one window" "$(windows)/$(on_screen)" 1/1; shot window; processes
 echo "     in the Dock as: $(osascript -e 'tell application "System Events" to get name of every process whose background only is false' 2>&1)"
 
 old=$(pgrep -x kairos-app); latest 0.1.68; wait_for 60 0.1.68/0.1.68 all; is "update with the window open" "$(all)" 0.1.68/0.1.68
-sleep 8; is "the window stays" "$(pgrep -x kairos-app)/$(on_screen)" "${old:-none}/1"; shot window-after-update; tcc "replacing it while open"
+sleep 15; is "the window stays" "$(pgrep -x kairos-app)/$(on_screen)" "${old:-none}/1"; shot window-after-update; tcc "replacing it while open"
 open -b $id; sleep 4; new=$(pgrep -x kairos-app); is "opening Kairos closes it and opens the new one" "$([ "$new" != "$old" ] && ps -o comm= -p "${new:-0}")" "$app"; shot window-new
 for how in "-b $id" "$bundle"; do open $how; sleep 4; is "once more leaves that one" "$(pgrep -x kairos-app)/$(on_screen)" "$new/1"; done; processes
 is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; pkill -x kairos-app
@@ -37,23 +37,10 @@ latest 0.1.69; wait_for 60 0.1.69/0.1.69 all; is "a broken update goes in" "$(al
 wait_for 150 0.1.68/0.1.68 all; is "and all three come back" "$(all)" 0.1.68/0.1.68; tcc "putting it back"
 is "the app that came back is whole" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; open -b $id; sleep 4; is "and opens" "$(windows)/$(on_screen)" 1/1; pkill -x kairos-app
 
-# PROBE
-dock() { screencapture -x -R0,700,1024,68 "$out/shots/$1.png"; }
-sleep 4
-for mode in without with; do
-  [ $mode = with ] && export KAIROS_PROBE=1 || unset KAIROS_PROBE
-  dock "dock-$mode-0"; "$app" panel 760 0 30 24 & panel=$!
-  shots=(); for i in $(seq 25); do dock "dock-$mode-$i" & shots+=($!); sleep .04; done
-  for i in $(seq 60); do lsappinfo info -only ApplicationType $panel | cut -d '"' -f 4; done | uniq -c | xargs echo "PROBE dock $mode:"; wait "${shots[@]}"; pkill -x kairos-app; sleep 4
-  for delay in .3 1 2 4 4; do for how in "-b $id" "$bundle"; do
-    AEDebugReceives=1 "$app" panel 760 0 30 24 2> "$out/ae.log" & panel=$!
-    sleep $delay; state=$(lsappinfo info $panel | grep -oE 'in front|!signalled|type="[A-Za-z]*"' | xargs); open $how 2> "$out/open.log"; r=$?; sleep 3
-    echo "PROBE $mode, after $delay s, open $how: exit $r, state [$state], $(grep -c rapp "$out/ae.log") rapp, $(processes | awk '{print $2, $4, $5}' | xargs) $(cat "$out/open.log")"
-    kill -0 $panel 2>/dev/null && { open $how; echo "PROBE   again: exit $?"; sleep 3; echo "PROBE   then $(processes | awk '{print $2, $4, $5}' | xargs)"; }
-    pkill -x kairos-app; sleep 4
-  done; done
-done 2>&1 | grep -v Terminated
-unset KAIROS_PROBE
+# macOS needs a moment to notice that the last one is gone.
+sleep 4; "$app" panel 760 0 30 24 & panel=$!
+sleep 1; kind() { lsappinfo info -only ApplicationType $panel | cut -d '"' -f 4; }; is "the panel stays off the Dock" "$(for i in $(seq 20); do kind; done | sort -u)" UIElement
+open -b $id; sleep 5; is "opening Kairos over the panel opens the window" "$(windows)/$(on_screen) $(kill -0 $panel 2>/dev/null && echo panel)" "1/1 "; shot over-panel; pkill -x kairos-app
 
 latest 0.1.68; mkdir -p "$out/trash"; mv "$bundle" "$out/trash/"; pkill -x kairosd; sleep 30; is "an app moved to the Trash stays there" "$(all)" 0.1.68/
 "$bin/kairos" update; is "until kairos update" "$(all)" 0.1.68/0.1.68

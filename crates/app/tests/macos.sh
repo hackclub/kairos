@@ -26,13 +26,6 @@ left=$(pgrep -x kairos-app | wc -l)
 click() { swift "$RUNNER_TEMP/click.swift" $((x + w / 2)) $((y + h / 2)) "$1"; sleep 2; pgrep -x kairos-app | wc -l; }
 twice=$(click 2); shot double; again=$(click 1)
 kill $d
-# PROBE
-for round in 1 2 3; do for mode in without with; do
-  [ $mode = with ] && export KAIROS_PROBE=1 || unset KAIROS_PROBE
-  bin/kairosd 2>> shots/kairosd.log & d=$!; sleep 6
-  for i in 1 2 3 4 5; do t=$(click 2); g=$(click 1); echo "PROBE $mode: double $t, again $g"; [ "$g" -eq 0 ] || click 1 > /dev/null; pkill -x kairos-app; sleep 1; done
-  kill $d; sleep 1
-done; done; unset KAIROS_PROBE
 echo "open after the click: $open, after clicking elsewhere: $left, after a double click: $twice, after the icon again: $again"
 failed=0
 [ "$open" -eq 1 ] && [ "$left" -eq 0 ] && [ "$twice" -eq 1 ] && [ "$again" -eq 0 ] || failed=1
