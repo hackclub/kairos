@@ -2,8 +2,9 @@
 //! Token hashes, sessions and keys are never selected.
 
 use std::convert::Infallible;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header;
@@ -20,6 +21,8 @@ use crate::util::{now, Res};
 use crate::St;
 
 const CHUNK: usize = 64 * 1024;
+// An export holds a database connection, so one nobody is reading ends.
+const STALLED: Duration = Duration::from_secs(60);
 
 struct Out {
     buf: String,
@@ -38,7 +41,7 @@ impl Out {
     async fn flush(&mut self) -> Result<()> {
         if !self.buf.is_empty() {
             let b = Bytes::from(std::mem::take(&mut self.buf));
-            self.tx.send(b).await.map_err(|_| anyhow::anyhow!("client went away"))?;
+            tokio::time::timeout(STALLED, self.tx.send(b)).await.context("client stopped reading")?.context("client went away")?;
         }
         Ok(())
     }
@@ -203,4 +206,18 @@ pub async fn export(State(st): State<St>, SignedIn(s): SignedIn) -> Res<Response
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_export_nobody_reads_ends() {
+        let (tx, _unread) = mpsc::channel(1);
+        let mut out = Out { buf: String::new(), tx };
+        out.push(&"x".repeat(CHUNK)).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(3600), out.push(&"x".repeat(CHUNK))).await;
+        assert!(second.expect("it gives up").is_err());
+    }
 }
