@@ -129,7 +129,7 @@ export component Panel inherits Window {
                 background: Look.field;
                 height: 152px;
                 Text { x: 20px; y: 46px; text: root.total; color: white; font-family: Look.head; font-weight: 700; font-size: 44px; letter-spacing: -1px; }
-                Text { x: 20px; y: 98px; text: "focus time today"; color: Look.field-soft; }
+                Text { x: 20px; y: 98px; text: "focus time today on this device"; color: Look.field-soft; }
                 Image { x: parent.width - self.width - 20px; width: 112px; height: 112px; source: root.dial; opacity: root.paused ? 0.55 : 1; }
             }
             Rectangle {
@@ -175,6 +175,80 @@ export component Panel inherits Window {
             }
         }
     }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: Look.ink;
+    in property <color> fill: Look.tint;
+    in property <bool> enabled: true;
+    in property <string> label: root.text;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: keys;
+    background: touch.has-hover && root.enabled ? root.fill.darker(6%) : root.fill;
+    height: 36px;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 14px;
+        Text { text: root.text; font-weight: 600; font-size: 14px; color: root.text-color; opacity: root.enabled ? 1 : 0.5; vertical-alignment: center; }
+    }
+    if keys.has-focus: Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; border-width: 2px; border-color: Look.field; }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: root.enabled ? pointer : default; clicked => { root.clicked(); } }
+}
+
+component Switch inherits Rectangle {
+    in property <bool> on;
+    in property <string> label;
+    callback flip(bool);
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.flip(!root.on); }
+    forward-focus: keys;
+    width: 42px; height: 22px;
+    background: root.on ? Look.field : #b9b6c9;
+    Rectangle { x: root.on ? parent.width - self.width - 3px : 3px; y: 3px; width: 16px; height: 16px; background: white; }
+    if keys.has-focus: Rectangle { x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 8px; border-width: 2px; border-color: Look.field; }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.flip(!root.on); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.flip(!root.on); } }
+}
+
+component Setting inherits Rectangle {
+    in property <string> name;
+    in property <string> note;
+    in property <bool> trouble;
+    background: Look.card;
+    HorizontalLayout {
+        padding: 13px; padding-left: 20px; padding-right: 20px; spacing: 18px;
+        VerticalLayout {
+            horizontal-stretch: 1; alignment: center; spacing: 3px;
+            Text { text: root.name; font-size: 16px; font-weight: 600; color: Look.ink; overflow: elide; }
+            if root.note != "": Text { text: root.note; font-size: 14px; color: root.trouble ? Look.ink : Look.soft; wrap: word-wrap; }
+        }
+        VerticalLayout { alignment: center; min-height: 36px; @children }
+    }
+}
+
+component Title inherits Text {
+    font-weight: 600; color: Look.soft; height: 30px;
 }
 
 component Tab inherits Rectangle {
@@ -310,6 +384,28 @@ export component App inherits Window {
     in property <string> week-empty;
     in property <[ToolRow]> ai-tools;
     in property <[ToolRow]> editors;
+    in property <string> user;
+    in property <string> site;
+    in property <string> sign-in-note;
+    in property <[string]> folders;
+    in property <string> folder-trouble;
+    in property <bool> picking;
+    in property <bool> at-login;
+    in property <bool> at-login-known;
+    in property <string> at-login-trouble;
+    in property <string> version;
+    in property <string> version-note;
+    in property <string> copy-label;
+    in property <string> report;
+    in property <string> sign-out-trouble;
+    callback settings-opened;
+    callback add-folder;
+    callback remove-folder(int);
+    callback set-at-login(bool);
+    callback copy-report;
+    callback sign-in;
+    callback sign-out;
+    public function put-on-clipboard() { report.select-all(); report.copy(); }
     callback hover(int);
     callback step-day(int);
     callback step-week(int);
@@ -324,6 +420,7 @@ export component App inherits Window {
     default-font-family: "Funnel Sans";
     default-font-size: 15px;
 
+    report := TextInput { visible: false; single-line: false; read-only: true; text: root.report; }
     HorizontalLayout {
         Rectangle {
             width: 384px;
@@ -389,6 +486,22 @@ export component App inherits Window {
                     if root.fresh: Rectangle { height: 18px; }
                     if root.fresh: Text { text: "Build like you normally do. Your first session shows up in a minute or so."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
                 }
+                if root.tab == 3: VerticalLayout {
+                    alignment: center; spacing: 14px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: root.user == "" ? "Not signed in" : root.user; color: white; font-family: Look.head; font-weight: 700; font-size: root.user == "" ? 44px : max(26px, min(64px, 540px / max(1, root.user.character-count))); letter-spacing: -1px; overflow: elide; }
+                        if root.user != "": Text { text: "signed in on this device"; color: white; font-family: Look.head; font-weight: 600; font-size: 24px; }
+                    }
+                    Text { text: root.user == "" ? "Sign in to send your time to the site." : "Your profile, projects and Hackatime are on the site."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
+                    Rectangle { height: 2px; }
+                    HorizontalLayout {
+                        alignment: start;
+                        if root.user == "": Chip { text: "Sign in"; fill: white; text-color: Look.field; height: 44px; clicked => { root.sign-in(); } }
+                        if root.site != "": Chip { text: "Open settings on the site"; fill: white; text-color: Look.field; height: 44px; clicked => { Platform.open-url(root.site); } }
+                    }
+                    if root.sign-in-note != "" && root.user == "": Text { text: root.sign-in-note; color: white; font-weight: 600; wrap: word-wrap; }
+                }
             }
         }
         VerticalLayout {
@@ -398,6 +511,7 @@ export component App inherits Window {
                 Tab { text: "Today"; current: root.tab == 0; clicked => { root.tab = 0; } }
                 Tab { text: "Week"; current: root.tab == 1; clicked => { root.tab = 1; } }
                 Tab { text: "This device"; current: root.tab == 2; clicked => { root.tab = 2; } }
+                Tab { text: "Settings"; current: root.tab == 3; clicked => { root.tab = 3; root.settings-opened(); } }
                 Rectangle { }
             }
             ScrollView {
@@ -451,6 +565,44 @@ export component App inherits Window {
                         if root.editors.length > 0: Rectangle { height: 18px; }
                         if root.editors.length > 0: ToolList { title: "Editors"; tools: root.editors; }
                         Text { height: 60px; text: root.found == 0 ? "Install one and Kairos picks it up on its own." : "Install another tool later and Kairos picks it up on its own."; color: Look.soft; font-size: 14px; vertical-alignment: center; }
+                    }
+                    if root.tab == 3: VerticalLayout {
+                        Head { text: "Settings"; }
+                        Rectangle { height: 14px; }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Title { text: "Folders Kairos skips"; }
+                            for f[i] in root.folders: Setting {
+                                name: f;
+                                Chip { text: "Remove"; label: "Remove " + f; clicked => { root.remove-folder(i); } }
+                            }
+                        }
+                        if root.folders.length > 0: Rectangle { height: 10px; }
+                        HorizontalLayout { alignment: start; Chip { text: "Add a folder"; fill: Look.card; enabled: !root.picking; clicked => { root.add-folder(); } } }
+                        if root.folder-trouble != "": Rectangle { height: 8px; }
+                        if root.folder-trouble != "": Text { text: root.folder-trouble; color: Look.ink; font-size: 14px; wrap: word-wrap; }
+                        Rectangle { height: 22px; }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Title { text: "This device"; }
+                            if root.at-login-known: Setting {
+                                name: "Start when I log in"; note: root.at-login-trouble; trouble: true;
+                                VerticalLayout { alignment: center; Switch { label: "Start when I log in"; on: root.at-login; flip(on) => { root.set-at-login(on); } } }
+                            }
+                            Setting {
+                                name: "Kairos " + root.version; note: "Updates itself";
+                                Text { text: root.version-note; font-size: 14px; color: Look.soft; vertical-alignment: center; }
+                            }
+                            Setting {
+                                name: "Something not working?"; note: "Copies a report you can paste when you ask for help";
+                                Chip { text: root.copy-label == "" ? "Copy report" : root.copy-label; enabled: root.copy-label == ""; clicked => { root.copy-report(); } }
+                            }
+                            if root.user != "": Setting {
+                                name: "Sign out"; trouble: root.sign-out-trouble != "";
+                                note: root.sign-out-trouble != "" ? root.sign-out-trouble : "Kairos keeps tracking on this device and sends it when you sign in again";
+                                Chip { text: "Sign out"; clicked => { root.sign-out(); } }
+                            }
+                        }
                     }
                 }
             }

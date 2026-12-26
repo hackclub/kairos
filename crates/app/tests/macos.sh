@@ -27,4 +27,35 @@ click() { swift "$RUNNER_TEMP/click.swift" $((x + w / 2)) $((y + h / 2)) "$1"; s
 twice=$(click 2); shot double; again=$(click 1)
 kill $d
 echo "open after the click: $open, after clicking elsewhere: $left, after a double click: $twice, after the icon again: $again"
-[ "$open" -eq 1 ] && [ "$left" -eq 0 ] && [ "$twice" -eq 1 ] && [ "$again" -eq 0 ]
+failed=0
+[ "$open" -eq 1 ] && [ "$left" -eq 0 ] && [ "$twice" -eq 1 ] && [ "$again" -eq 0 ] || failed=1
+
+# Settings
+export KAIROS_SERVER=http://127.0.0.1:8999
+is() { echo "$1: $2"; [ "$2" = "$3" ] || { echo "  expected $3"; failed=1; }; }
+folders() { python3 -c "import json; print(*json.load(open('$KAIROS_DIR/exclusions.json'))['roots'])"; }
+says() { osascript -e "tell application \"System Events\" to $1" 2>&1; }
+echo '{"server":"http://127.0.0.1:8999","token":"kd_test","username":"ada"}' > "$KAIROS_DIR/account.json"
+home="$HOME/Library/Application Support/Kairos/bin"; mkdir -p "$home" "$HOME/school"; cp bin/kairos bin/kairosd "$home/"
+python3 crates/app/tests/signin.py 2> /dev/null & site=$!
+bin/kairos-app & app=$!; sleep 5
+IFS=', ' read -r wx wy ww wh <<< "$(says 'tell process "kairos-app" to get {position, size} of window 1')"; echo "window: $wx $wy $ww $wh"
+top=$((wy + 28))
+# From the left edge, or from the right one for the buttons there.
+press() { local x=$1; [ "$x" -lt 0 ] && x=$((ww + x)); swift "$RUNNER_TEMP/click.swift" $((wx + x)) $((top + $2)); sleep "${3:-1.5}"; }
+press 688 34 2; shot settings
+press 476 169 3; shot folder-window
+says 'keystroke "/"'; sleep 1; says "keystroke \"$HOME/school\""; sleep 1; says 'key code 36'; sleep 1.5; shot folder-typed; says 'key code 36'; sleep 2; shot folder
+is "skips the folder" "$(folders)" "$HOME/school"
+press -102 183; is "takes it back" "$(folders)" ""
+is "starts at login" "$(bin/kairos autostart)" off
+press -81 271 2; shot switched; is "turns it on" "$(bin/kairos autostart)" on
+press -81 271 2; is "and off" "$(bin/kairos autostart)" off
+plist=~/Library/LaunchAgents/dev.obayy.kairos.plist
+launchctl bootstrap "gui/$(id -u)" "$plist" 2>&1; is "launchd leaves it alone" "$(launchctl print "gui/$(id -u)/dev.obayy.kairos" > /dev/null 2>&1 && echo started)" ""
+bin/kairos autostart on; launchctl bootstrap "gui/$(id -u)" "$plist"; bin/kairos autostart off
+is "off leaves a running one alone" "$(launchctl print "gui/$(id -u)/dev.obayy.kairos" | grep -c 'state = running')" 1
+press -113 407 20; shot copied; is "copies the report" "$(pbpaste | head -1 | cut -c1-13)" "Kairos doctor"
+press -102 476 2; shot signed-out; is "signs out" "$(ls "$KAIROS_DIR/account.json" 2> /dev/null)" ""
+press 72 455 12; shot signed-in; is "signs in" "$(grep -o grace "$KAIROS_DIR/account.json")" grace
+launchctl bootout "gui/$(id -u)/dev.obayy.kairos"; kill $app $site; exit $failed

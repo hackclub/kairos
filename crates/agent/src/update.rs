@@ -69,6 +69,7 @@ fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared) -> Resul
     let client = update::Client::new(&update::server_for(dir))?;
     let release = client.latest()?;
     let Some(version) = release.newer_than(env!("CARGO_PKG_VERSION"))?.map(|v| v.to_string()) else {
+        status::set(status, |s| s.newest_at = Some(crate::now()));
         return Ok(None);
     };
     if update::skipped(dir).is_some_and(|v| v == release.version) {

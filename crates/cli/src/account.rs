@@ -101,7 +101,7 @@ pub(crate) fn trip(t: &Trip) -> Result<Done> {
                 (visit, acct) = (Some(v), Some(a));
             }
             Err(e) => {
-                v.show("Kairos couldn't connect this computer", "Your terminal says what went wrong and what to do next.");
+                v.show("Kairos couldn't connect this device", "Go back to Kairos and try again.");
                 return Err(e);
             }
         }
@@ -474,7 +474,7 @@ mod tests {
             let err = r.done.err().unwrap();
             assert!(err.to_string().contains("already used"), "{err}");
             assert!(retry_hint(&err).contains("Run kairos login to try again"));
-            assert!(r.browser.last().unwrap().contains("Kairos couldn't connect this computer"), "{:?}", r.browser);
+            assert!(r.browser.last().unwrap().contains("Kairos couldn't connect this device"), "{:?}", r.browser);
             assert_eq!(account::load(&data), None);
         }
 

@@ -3,12 +3,17 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use kairos_core::paths::API_PORT;
+use kairos_core::account;
+use kairos_core::paths::{self, API_PORT};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub version: String,
+    pub update: Option<String>,
+    pub newest_at: Option<f64>,
     pub paused_until: Option<f64>,
     pub username: Option<String>,
     #[serde(default)]
@@ -45,7 +50,10 @@ impl Api {
     }
 
     pub fn status(&self) -> Result<Status> {
-        Ok(self.http.get(format!("{}/status", self.base)).send()?.error_for_status()?.json()?)
+        let mut status: Status = self.http.get(format!("{}/status", self.base)).send()?.error_for_status()?.json()?;
+        // kairosd takes up to a minute to notice a sign-in or a sign-out.
+        status.username = account::load(&paths::data_dir()).map(|a| a.username);
+        Ok(status)
     }
 
     pub fn pause(&self, length: Pause) -> Result<()> {

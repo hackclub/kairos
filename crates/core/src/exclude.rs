@@ -125,7 +125,7 @@ fn save(data: &Path, ex: &Exclusions) -> Result<()> {
 fn check(root: &Path, home: Option<&Path>) -> Result<()> {
     let everything = Exclusions { roots: vec![root.to_path_buf()] };
     if root.parent().is_none() || home.is_some_and(|h| everything.covers(h)) {
-        bail!("{} holds your whole home folder, so Kairos would record nothing. Use kairos pause to stop for a while, or pick a folder inside it.", root.display());
+        bail!("{} holds your whole home folder, so Kairos would record nothing. Pause Kairos to stop for a while, or pick a folder inside it.", root.display());
     }
     Ok(())
 }
@@ -139,7 +139,7 @@ pub fn add(data: &Path, path: &Path) -> Result<PathBuf> {
         return Ok(known.clone());
     }
     if ex.roots.len() >= MAX_ROOTS {
-        bail!("{MAX_ROOTS} folders are excluded already. Remove some with kairos exclude --remove first.");
+        bail!("{MAX_ROOTS} folders are excluded already. Remove some first.");
     }
     ex.roots.push(root.clone());
     save(data, &ex)?;

@@ -10,7 +10,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode, Weak};
 
 use crate::api::Api;
 use crate::data::{self, duration, Day, Log};
-use crate::{draw, now, single, tools, view, App, ToolRow};
+use crate::{draw, now, settings, single, tools, view, App, ToolRow};
 
 /// Asks the window that is already open to come to the front.
 const SHOW: &str = "app.show";
@@ -79,6 +79,7 @@ pub fn run() -> Result<()> {
             }
         }
     });
+    settings::wire(&app);
     app.window().on_close_requested(|| {
         let _ = slint::quit_event_loop();
         CloseRequestResponse::HideWindow
@@ -93,6 +94,9 @@ pub fn run() -> Result<()> {
         let weak = app.as_weak();
         move || {
             load_status(weak.clone());
+            if weak.upgrade().is_some_and(|a| a.get_tab() == 3) {
+                settings::load(weak.clone());
+            }
             if with(|s| s.date.is_none()) {
                 load_day(weak.clone());
             }

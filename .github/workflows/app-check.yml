@@ -28,18 +28,18 @@ jobs:
           cache-on-failure: true
       - name: packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xfwm4 xfce4-panel xterm xdotool imagemagick dbus-x11 libfontconfig1-dev libxkbcommon-x11-0 >/dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xfwm4 xfce4-panel xterm xdotool xclip zenity imagemagick dbus-x11 libfontconfig1-dev libxkbcommon-x11-0 >/dev/null
       - name: tests
         shell: bash
-        run: cargo test --locked --manifest-path crates/app/Cargo.toml && cargo test --locked -p kairos-agent tray
+        run: cargo test --locked --manifest-path crates/app/Cargo.toml && cargo test --locked -p kairos-agent tray && cargo test --locked -p kairos-cli install
       - name: build
         shell: bash
         run: |
           cargo build --release --locked --manifest-path crates/app/Cargo.toml & app=$!
-          cargo build --locked -p kairos-agent
+          cargo build --locked -p kairos-agent -p kairos-cli
           wait $app
           mkdir -p bin shots
-          cp crates/app/target/release/kairos-app target/debug/kairosd bin/ 2>/dev/null || cp crates/app/target/release/kairos-app.exe target/debug/kairosd.exe bin/
+          cp crates/app/target/release/kairos-app target/debug/kairosd target/debug/kairos bin/ 2>/dev/null || cp crates/app/target/release/kairos-app.exe target/debug/kairosd.exe target/debug/kairos.exe bin/
           ls -l bin
           python3 crates/app/tests/demo.py "$RUNNER_TEMP/demo" || python crates/app/tests/demo.py "$RUNNER_TEMP/demo"
       - name: screens on Windows
@@ -51,7 +51,7 @@ jobs:
         run: bash crates/app/tests/macos.sh
       - name: screens on Linux
         if: runner.os == 'Linux'
-        run: bash crates/app/tests/linux.sh
+        run: bash crates/app/tests/linux.sh && bash crates/app/tests/linux-settings.sh
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

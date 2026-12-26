@@ -53,3 +53,38 @@ $again = Panels
 Stop-Process -Id $d.Id
 "open after the click: $open, after clicking elsewhere: $left, after a double click: $twice, after the icon again: $again"
 if ($open -ne 1 -or $left -ne 0 -or $twice -ne 1 -or $again -ne 0) { throw 'the panel did not open and close' }
+
+# Settings
+function Is($what, $got, $want) { "${what}: $got"; if ("$got" -ne "$want") { "  expected $want"; $script:bad = $true } }
+function Press([string]$name, $wait = 1.5) {
+  $c = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+  $w = [System.Windows.Automation.AutomationElement]::FromHandle((Get-Process -Id $p.Id).MainWindowHandle)
+  $e = $w.FindFirst('Descendants', $c)
+  if (-not $e) { Shot 'missing'; throw "$name is not on the screen" }
+  $x, $y = Middle $e; Click $x $y; Start-Sleep $wait
+}
+function Folders { (Get-Content "$env:KAIROS_DIR\exclusions.json" | ConvertFrom-Json).roots -join ' ' }
+$env:KAIROS_SERVER = 'http://127.0.0.1:8999'
+$account = "$env:KAIROS_DIR\account.json"
+Set-Content $account '{"server":"http://127.0.0.1:8999","token":"kd_test","username":"ada"}'
+$bin = New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\Kairos"; Copy-Item bin\kairos.exe, bin\kairosd.exe $bin
+$school = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\school").FullName
+$site = Start-Process python crates\app\tests\signin.py -PassThru -WindowStyle Hidden
+$p = Start-Process bin\kairos-app.exe -PassThru; Start-Sleep 5
+Press 'Settings' 2; Shot 'settings'
+Press 'Add a folder' 3; Shot 'folder-window'
+[System.Windows.Forms.SendKeys]::SendWait($school); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 2; Shot 'folder'
+Is 'skips the folder' (Folders) $school
+Press "Remove $school"; Is 'takes it back' (Folders) ''
+Is 'starts at login' (bin\kairos autostart) 'off'
+Press 'Start when I log in' 2; Shot 'switched'; Is 'turns it on' (bin\kairos autostart) 'on'
+$off = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+New-Item -Force $off | Out-Null; New-ItemProperty $off Kairos -PropertyType Binary -Value ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) -Force | Out-Null
+Is 'off in Task Manager' (bin\kairos autostart) 'off'
+bin\kairos autostart on | Out-Null; Is 'and on again' (bin\kairos autostart) 'on'
+Press 'Settings' 2; Press 'Start when I log in' 2; Is 'and off' (bin\kairos autostart) 'off'
+Press 'Copy report' 25; Shot 'copied'; Is 'copies the report' ((Get-Clipboard | Select-Object -First 1) -replace '^(Kairos doctor).*', '$1') 'Kairos doctor'
+Press 'Sign out' 2; Shot 'signed-out'; Is 'signs out' (Test-Path $account) $false
+Press 'Sign in' 12; Shot 'signed-in'; Is 'signs in' ((Get-Content $account -ErrorAction SilentlyContinue | ConvertFrom-Json).username) 'grace'
+Stop-Process -Id $p.Id, $site.Id
+if ($bad) { throw 'Settings did not work' }

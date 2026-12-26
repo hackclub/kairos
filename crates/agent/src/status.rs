@@ -40,6 +40,8 @@ pub struct Status {
     pub left_alone: BTreeMap<String, String>,
     pub token_rejected: bool,
     pub update: Option<String>,
+    /// When the server last said this is the newest version.
+    pub newest_at: Option<f64>,
     pub signin: Signin,
     /// The tray offers the frames page while frames are on.
     #[serde(skip)]
