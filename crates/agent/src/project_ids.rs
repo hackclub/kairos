@@ -87,6 +87,11 @@ impl ProjectIds {
     pub fn link(&mut self, root: &Path, url: &str) -> bool {
         let sent = self.roots.values().any(|s| s.link.as_deref() == Some(url));
         let key = root.to_string_lossy().into_owned();
+        // The server takes a project to be on GitHub, so that's only news about one that was somewhere else.
+        let elsewhere = |id: &str| self.roots.values().any(|s| s.id == id && s.link.is_some());
+        if url.starts_with("https://github.com/") && !self.roots.get(&key).is_some_and(|s| elsewhere(&s.id)) {
+            return false;
+        }
         let Some(seen) = self.roots.get_mut(&key) else { return false };
         let first = self.told.insert((key, url.to_string()));
         if seen.link.as_deref() == Some(url) {
@@ -229,6 +234,26 @@ mod tests {
         ids.observe(b, "ada/game", 2.0);
         assert!(!ids.link(b, gitlab), "nor for another clone");
         assert!(ids.link(a, codeberg), "it moved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_is_only_reported_for_a_project_that_was_somewhere_else() {
+        let dir = tmp("to-github");
+        let (a, b, c) = (Path::new("/p/a"), Path::new("/p/b"), Path::new("/p/c"));
+        let (gitlab, github) = ("https://gitlab.com/ada/game", "https://github.com/ada/game");
+        let mut ids = ProjectIds::load(&dir);
+        ids.observe(c, "ada/site", 1.0);
+        assert!(!ids.link(c, "https://github.com/ada/site"), "always was");
+        ids.observe(a, "ada/game", 1.0);
+        assert!(ids.link(a, gitlab));
+        assert!(ids.link(a, github), "the same name, moved");
+        ids.written(&Event::new(1.0, Some("ada/game".into()), Kind::ProjectRepo { url: github.into() }));
+        let mut ids = ProjectIds::load(&dir);
+        assert!(!ids.link(a, github), "once");
+        assert!(ids.link(a, gitlab), "and back");
+        ids.observe(b, "ada/game", 2.0);
+        assert!(ids.link(b, github), "cloned again from where it is now");
         let _ = fs::remove_dir_all(&dir);
     }
 

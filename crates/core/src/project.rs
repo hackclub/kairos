@@ -398,7 +398,7 @@ pub fn origin_url(config: &str) -> Option<String> {
     None
 }
 
-const LINK_HOSTS: [&str; 3] = ["gitlab.com", "codeberg.org", "bitbucket.org"];
+const LINK_HOSTS: [&str; 4] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
 const MAX_LINK: usize = 512;
 
 /// Whether `url` is a repo's address the server may link to: https, one of `LINK_HOSTS` and a plain path.
@@ -539,12 +539,11 @@ mod tests {
             ("git@bitbucket.org:ada/game.git", "https://bitbucket.org/ada/game"),
             ("  git@gitlab.com:/a/b.c/d_e-f.git  ", "https://gitlab.com/a/b.c/d_e-f"),
             ("http://token@codeberg.org/ada/game", "https://codeberg.org/ada/game"),
+            ("git@github.com:ada/game.git", "https://github.com/ada/game"),
         ] {
             assert_eq!(repo_link(remote).as_deref(), Some(link), "{remote}");
         }
         for remote in [
-            "https://github.com/ada/game.git",
-            "git@github.com:ada/game.git",
             "https://gitlab.example.com/ada/game",
             "https://gitlab.com.evil.example/ada/game",
             "https://gitlab.com@evil.example/ada/game",
@@ -565,7 +564,7 @@ mod tests {
             assert_eq!(repo_link(remote), None, "{remote}");
         }
         assert!(is_repo_link("https://gitlab.com/a/b"));
-        for url in ["http://gitlab.com/a/b", "https://GitLab.com/a/b", "https://gitlab.com/a/b/", "https://gitlab.com/a/b?x=1", "https://u@gitlab.com/a/b", "https://gitlab.com:443/a/b", "https://gitlab.com/a/.", "https://github.com/a/b", "javascript:alert(1)"] {
+        for url in ["http://gitlab.com/a/b", "https://GitLab.com/a/b", "https://gitlab.com/a/b/", "https://gitlab.com/a/b?x=1", "https://u@gitlab.com/a/b", "https://gitlab.com:443/a/b", "https://gitlab.com/a/.", "javascript:alert(1)"] {
             assert!(!is_repo_link(url), "{url}");
         }
         assert!(!is_repo_link(&format!("https://gitlab.com/a/{}", "b".repeat(600))));
