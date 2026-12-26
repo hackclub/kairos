@@ -180,7 +180,7 @@ pub(crate) fn string_words(v: &Value, cap: usize) -> usize {
 }
 
 // `file:///home/u/p`, `file:///c%3A/Users/u/p` or a bare `/c:/Users/u/p` to a local path.
-pub(crate) fn uri_path(s: &str) -> Option<PathBuf> {
+pub fn uri_path(s: &str) -> Option<PathBuf> {
     let s = match s.strip_prefix("file://") {
         Some(rest) => rest.strip_prefix("localhost").unwrap_or(rest),
         None if s.contains("://") => return None,
