@@ -936,7 +936,8 @@ mod tests {
         for _ in 0..TRIAL_STARTS {
             assert!(!begin(bin, data, version));
         }
-        assert!(begin(bin, data, version));
+        // What the next start does, with the files of the target that is tested here.
+        assert!(roll_back_for(bin, data, LINUX));
         cleanup(bin);
     }
 
