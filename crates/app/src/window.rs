@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{Days, Local, NaiveDate};
@@ -8,7 +8,7 @@ use kairos_core::event::log_files;
 use kairos_core::paths;
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode, Weak};
 
-use crate::api::Api;
+use crate::api::{starting_again, Api};
 use crate::data::{self, duration, Day, Log};
 use crate::{draw, frames, now, settings, single, tools, view, App, ToolRow};
 
@@ -23,8 +23,6 @@ const REFRESH: Duration = Duration::from_secs(5);
 const WEEK_REFRESH: Duration = Duration::from_secs(60);
 /// How often one is taken.
 const FRAMES_REFRESH: Duration = Duration::from_secs(30);
-/// launchd can take 15 seconds to start kairosd again after an update.
-const STARTS_AGAIN: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct State {
@@ -33,8 +31,6 @@ struct State {
     date: Option<NaiveDate>,
     week: Option<NaiveDate>,
     lit: Option<usize>,
-    /// When kairosd last answered.
-    seen: Option<Instant>,
 }
 
 thread_local!(static STATE: RefCell<State> = RefCell::default());
@@ -233,24 +229,13 @@ fn to_front(app: &App) {
     });
 }
 
-/// Whether kairosd, which doesn't answer now, did so recently enough that it is likely starting again.
-pub fn starting_again() -> bool {
-    cfg!(target_os = "macos") && lately(with(|s| s.seen).map(|t| t.elapsed()))
-}
-
-fn lately(seen: Option<Duration>) -> bool {
-    seen.is_some_and(|ago| ago < STARTS_AGAIN)
-}
-
 pub fn load_status(weak: Weak<App>) {
     thread::spawn(move || {
         let status = Api::new().and_then(|a| a.status()).ok();
         let has_frames = paths::frames_page(&paths::data_dir()).is_some();
         let _ = weak.upgrade_in_event_loop(move |app| {
             app.set_has_frames(has_frames);
-            if status.is_some() {
-                with(|s| s.seen = Some(Instant::now()));
-            } else if starting_again() {
+            if starting_again(status.as_ref()) {
                 return;
             }
             app.set_trouble(view::trouble(status.as_ref(), now()).unwrap_or_default().into());
@@ -356,14 +341,5 @@ mod tests {
         assert_eq!(to_show(&format!("{VERSION}0")), None);
         assert_eq!(to_show(&format!("{VERSION}0{ON_FRAMES}")), None);
         assert_eq!(to_show("0.0.1 frames"), None);
-    }
-
-    #[test]
-    fn only_a_kairosd_that_answered_in_the_last_20_seconds_may_be_starting_again() {
-        assert!(!lately(None), "a window opened while it isn't running says so");
-        assert!(lately(Some(Duration::from_secs(19))));
-        assert!(!lately(Some(Duration::from_secs(20))));
-        with(|s| s.seen = Some(Instant::now()));
-        assert_eq!(starting_again(), cfg!(target_os = "macos"));
     }
 }

@@ -1,6 +1,7 @@
 //! kairosd's local API: how tracking is going, pausing it, and the frames.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use chrono::NaiveDate;
@@ -40,6 +41,30 @@ impl Status {
     pub fn signed_out(&self) -> bool {
         self.username.is_none() || self.token_rejected
     }
+}
+
+/// launchd can take 15 seconds to start kairosd again after an update.
+const STARTS_AGAIN: Duration = Duration::from_secs(20);
+
+thread_local!(static SEEN: Cell<Option<Instant>> = const { Cell::new(None) });
+
+/// Whether kairosd, which may not have answered now, did so recently enough that it is likely starting again. Call it on
+/// the window's thread.
+pub fn starting_again(status: Option<&Status>) -> bool {
+    if status.is_some() {
+        SEEN.set(Some(Instant::now()));
+        return false;
+    }
+    cfg!(target_os = "macos") && lately(SEEN.get().map(|t| t.elapsed()))
+}
+
+/// Something the person asked of kairosd didn't work, so what is on the screen has to say how it is.
+pub fn stop_waiting() {
+    SEEN.set(None);
+}
+
+fn lately(seen: Option<Duration>) -> bool {
+    seen.is_some_and(|ago| ago < STARTS_AGAIN)
 }
 
 const NOTICES: Duration = Duration::from_secs(90);
@@ -171,5 +196,22 @@ impl Frames {
             return Err(res.json().map_or_else(|_| anyhow!(NO_ANSWER), |r: Refused| anyhow!(r.error)));
         }
         res.json().map_err(|_| anyhow!(NO_ANSWER))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_kairosd_that_answered_in_the_last_20_seconds_may_be_starting_again() {
+        assert!(!lately(None), "a window opened while it isn't running says so");
+        assert!(lately(Some(Duration::from_secs(19))));
+        assert!(!lately(Some(Duration::from_secs(20))));
+        assert!(!starting_again(None));
+        assert!(!starting_again(Some(&Status::default())), "it answers");
+        assert_eq!(starting_again(None), cfg!(target_os = "macos"));
+        stop_waiting();
+        assert!(!starting_again(None), "a click that didn't work");
     }
 }

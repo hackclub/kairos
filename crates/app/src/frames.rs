@@ -13,12 +13,14 @@ use chrono::{DateTime, Local, NaiveDate};
 use kairos_core::paths;
 use slint::{ComponentHandle, Image, Model, SharedString, Timer, TimerMode, VecModel, Weak};
 
-use crate::api::{Frame, Frames, FramesDay};
+use crate::api::{starting_again, Frame, Frames, FramesDay, NOT_RUNNING};
 use crate::pictures::{Job, Loader, Pixels, Size};
 use crate::{view, App, Fact, FrameCell, FrameRun};
 
 /// Frames of one app and project with less than this between them are one run.
 const RUN_GAP: f64 = 300.0;
+/// While kairosd is starting again.
+const TRY_AGAIN: Duration = Duration::from_secs(5);
 const WATCH_EVERY: Duration = Duration::from_millis(300);
 /// kairosd takes up to 64 KB at once, about 970 pictures.
 const MOVE_AT_ONCE: usize = 500;
@@ -220,6 +222,14 @@ pub fn load(weak: Weak<App>) {
             app.set_frames_skipped(skipped.map_or_else(String::new, |f| format!("No frames of {f}: a file with the same name is in a folder you excluded.")).into());
             match answer {
                 Ok(answer) => show(&app, answer),
+                Err(e) if with(|s| s.day.is_none()) && e.to_string() == NOT_RUNNING && starting_again(None) => {
+                    let weak = app.as_weak();
+                    Timer::single_shot(TRY_AGAIN, move || {
+                        if weak.upgrade().is_some_and(|a| a.get_tab() == 4 && !a.get_frames_busy()) {
+                            load(weak);
+                        }
+                    });
+                }
                 Err(e) if with(|s| s.day.is_none()) => app.set_frames_empty(format!("Couldn't load your frames: {e}").into()),
                 // What is on the screen is still right.
                 Err(_) => {}

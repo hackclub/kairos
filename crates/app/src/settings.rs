@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use kairos_core::{account, exclude, paths};
 use slint::{ComponentHandle, Timer, Weak};
 
-use crate::api::{Api, Status};
+use crate::api::{starting_again, Api, Status};
 use crate::{now, view, window, App};
 
 /// kairosd asks for a newer version every 20 minutes or so.
@@ -93,7 +93,7 @@ fn show(app: &App, status: Option<&Status>) {
     let acct = acct.filter(|_| !status.is_some_and(|s| s.token_rejected));
     app.set_site(acct.as_ref().map_or_else(String::new, |a| settings_page(&a.server)).into());
     app.set_user(acct.map_or_else(String::new, |a| a.username).into());
-    if status.is_some() || !window::starting_again() {
+    if !starting_again(status) {
         app.set_version(status.map_or(env!("CARGO_PKG_VERSION"), |s| &s.version).into());
         app.set_version_note(status.map_or_else(String::new, |s| version_note(s, now())).into());
     }

@@ -10,7 +10,7 @@ use kairos_core::paths;
 use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 
-use crate::api::{Api, Pause, Signin, Status};
+use crate::api::{starting_again, stop_waiting, Api, Pause, Signin, Status};
 use crate::data::{self, duration, Day};
 use crate::{draw, now, single, view, Panel};
 
@@ -222,12 +222,16 @@ fn ask(weak: Weak<Panel>, api: Api, call: impl FnOnce(&Api) -> Result<()> + Send
     static ASKED: AtomicU32 = AtomicU32::new(0);
     let this = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
     thread::spawn(move || {
-        if let Err(e) = call(&api) {
+        let done = call(&api);
+        if let Err(e) = &done {
             eprintln!("kairos-app: {e:#}");
         }
         let day = data::load(&paths::data_dir(), Local::now().date_naive(), now());
         let status = api.status().ok();
         let _ = weak.upgrade_in_event_loop(move |p| {
+            if done.is_err() {
+                stop_waiting();
+            }
             if ASKED.load(Ordering::Relaxed) == this {
                 show(&p, &day, status.as_ref());
             }
@@ -236,6 +240,18 @@ fn ask(weak: Weak<Panel>, api: Api, call: impl FnOnce(&Api) -> Result<()> + Send
 }
 
 fn show(p: &Panel, day: &Day, status: Option<&Status>) {
+    // An update can end kairosd while the panel it opened is still there.
+    if !starting_again(status) {
+        show_status(p, day, status);
+    }
+    p.set_total(duration(day.secs).into());
+    p.set_agents(if day.agent_secs >= 30.0 { duration(day.agent_secs).into() } else { Default::default() });
+    p.set_projects(view::panel_projects(day));
+    let cell = (112.0 * p.window().scale_factor() / 25.0).round().max(1.0) as u32;
+    p.set_dial(draw::dial(day, now(), None, cell));
+}
+
+fn show_status(p: &Panel, day: &Day, status: Option<&Status>) {
     let paused = status.and_then(|s| s.paused_until).filter(|u| *u > now());
     let live = day.sessions.iter().rev().find(|s| s.live);
     let (now_project, tool) = match (view::trouble(status, now()), live) {
@@ -251,11 +267,6 @@ fn show(p: &Panel, day: &Day, status: Option<&Status>) {
     p.set_tracking(view::tracking(status, now()));
     p.set_now_project(now_project.into());
     p.set_now_tool(tool.into());
-    p.set_total(duration(day.secs).into());
-    p.set_agents(if day.agent_secs >= 30.0 { duration(day.agent_secs).into() } else { Default::default() });
-    p.set_projects(view::panel_projects(day));
-    let cell = (112.0 * p.window().scale_factor() / 25.0).round().max(1.0) as u32;
-    p.set_dial(draw::dial(day, now(), None, cell));
 }
 
 pub fn select_backend() -> Result<()> {
