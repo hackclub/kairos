@@ -87,7 +87,7 @@ struct Saved {
     // Who the server that took these is, so another account on this computer sends everything again.
     account: String,
     hours: Vec<Row>,
-    /// None in a file from before 0.1.68.
+    /// None in a file from before 0.1.67.
     #[serde(default)]
     names: Option<Names>,
 }
@@ -234,7 +234,7 @@ impl Totals {
         let mut rows: Vec<Row> = self
             .sums
             .iter()
-            // Before 0.1.68 a project could go by its folder's whole Windows path.
+            // Before 0.1.67 a project could go by its folder's whole Windows path.
             .filter(|(k, _)| !k.project.as_ref().is_some_and(|p| p.contains('\\')))
             .filter(|(k, n)| !n.is_zero() && sent.get(&***k).map_or(true, |s| grew(**n, *s)))
             .map(|(k, n)| Row::new(k, *n))

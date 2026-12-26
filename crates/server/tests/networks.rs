@@ -104,7 +104,7 @@ async fn the_dashboard_says_when_a_devices_clock_stays_wrong_and_stops_once_its_
     let (mut here, mut there) = (Chain::default(), Chain::default());
     let now = kairos_server::util::now;
     let hint = "The clock on ";
-    const AGENT: &str = "kairosd/0.1.68";
+    const AGENT: &str = "kairosd/0.1.67";
 
     send(&app, &laptop, &mut here, "41.33.1.2", AGENT, Some(now() - 14_400.0)).await;
     assert!(!b.get("/me").await.body.contains(hint), "one upload can be a sleep");
