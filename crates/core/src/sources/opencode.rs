@@ -746,7 +746,7 @@ fn tool_work(asked: f64, ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, sta
             None => command.to_string(),
         };
         let output = meta["output"].as_str().map_or_else(reply, str::to_string);
-        work::commits(ts, cwd, sid, &cmd, &output, out);
+        work::commits(ts, cwd, sid, &cmd, &output, meta["exit"].as_i64() == Some(0), out);
         return;
     }
     if let Some(files) = meta["files"].as_array() {

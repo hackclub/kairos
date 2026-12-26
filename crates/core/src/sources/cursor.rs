@@ -279,7 +279,7 @@ impl Composer {
                 work::edit(b.ts, cwd, session, path, counts, &mut out);
             }
             if let Some((command, output)) = &b.commit {
-                work::commits(b.ts, cwd, session, command, output, &mut out);
+                work::commits(b.ts, cwd, session, command, output, false, &mut out);
             }
         }
         out

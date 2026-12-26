@@ -398,7 +398,7 @@ impl Log {
         if output.trim().is_empty() && (!done || printed) {
             return;
         }
-        work::commits(ts, self.dir(dir).as_deref(), &self.session, command, output, out);
+        work::commits(ts, self.dir(dir).as_deref(), &self.session, command, output, done, out);
     }
 }
 

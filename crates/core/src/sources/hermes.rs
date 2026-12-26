@@ -305,11 +305,11 @@ fn result(t: &mut Turn, r: &Row, out: &mut Vec<Found>) {
                 t.dir = Some(PathBuf::from(d));
             }
             let Some(output) = res.get("output").and_then(Value::as_str) else { return };
-            let failed = res.get("exit_code").and_then(Value::as_i64).is_some_and(|c| c != 0);
-            if output.trim().is_empty() && failed {
+            let exit = res.get("exit_code").and_then(Value::as_i64);
+            if output.trim().is_empty() && exit.is_some_and(|c| c != 0) {
                 return;
             }
-            work::commits(r.ts, dir.as_deref(), &r.session, &cmd, output, out);
+            work::commits(r.ts, dir.as_deref(), &r.session, &cmd, output, exit == Some(0), out);
         }
         Call::Clarify { asked, shown } => {
             if res.get("outcome").and_then(Value::as_str) != Some("submitted") {

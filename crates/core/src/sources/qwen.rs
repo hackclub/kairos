@@ -139,7 +139,8 @@ fn agent_work(t: &mut Turn, e: &Value, ts: f64, ps: &[&Value], out: &mut Vec<Fou
                         .and_then(|d| d.as_str().or_else(|| d.get("output").and_then(Value::as_str)))
                         .or_else(|| ps.iter().find_map(|p| p.pointer("/functionResponse/response/output")?.as_str()))
                         .unwrap_or("");
-                    work::commits(ts, t.cwd.as_deref(), &t.session, &cmd, output, out);
+                    let succeeded = rd.and_then(|d| d.get("exitCode")).and_then(Value::as_i64) == Some(0);
+                    work::commits(ts, t.cwd.as_deref(), &t.session, &cmd, output, succeeded, out);
                 }
             }
         }

@@ -592,7 +592,8 @@ fn agent_work(c: &mut Conv, e: &Value, ts: f64, out: &mut Vec<Found>) {
         }
         Some("RUN_COMMAND") => {
             if let Some(cmd) = c.commands.pop_front().filter(|cmd| cmd.contains("commit")) {
-                work::commits(ts, c.cwd.as_deref(), &c.id, &cmd, content, out);
+                let succeeded = content.lines().any(|l| l.trim() == "The command completed successfully.");
+                work::commits(ts, c.cwd.as_deref(), &c.id, &cmd, content, succeeded, out);
             }
         }
         Some("GENERIC") => {
@@ -610,7 +611,7 @@ fn agent_work(c: &mut Conv, e: &Value, ts: f64, out: &mut Vec<Found>) {
                 created(c, rest.trim(), ts, out);
             } else if first.starts_with("Command exited with code") {
                 if let Some(cmd) = c.commands.pop_front().filter(|cmd| cmd.contains("commit")) {
-                    work::commits(ts, c.cwd.as_deref(), &c.id, &cmd, content, out);
+                    work::commits(ts, c.cwd.as_deref(), &c.id, &cmd, content, first.starts_with("Command exited with code 0."), out);
                 }
             }
         }

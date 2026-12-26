@@ -311,7 +311,7 @@ fn result(t: &mut Turn, m: &Value, ts: f64, out: &mut Vec<Found>) {
         Call::Shell(cmd) => {
             let output = text(m);
             let output = if output == "(no output)" { "" } else { output.as_str() };
-            work::commits(ts, t.cwd.as_deref(), &t.session, &cmd, output, out);
+            work::commits(ts, t.cwd.as_deref(), &t.session, &cmd, output, !failed, out);
         }
         _ => {}
     }
