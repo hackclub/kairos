@@ -12,8 +12,11 @@ use crate::api::Api;
 use crate::data::{self, duration, Day, Log};
 use crate::{draw, now, settings, single, tools, view, App, ToolRow};
 
-/// Asks the window that is already open to come to the front.
+/// Asks the window that is already open to come to the front, or to close when it isn't from the version in the note: it
+/// stays open over an update, and whoever opens Kairos after one gets the installed version.
 const SHOW: &str = "app.show";
+const LOCK: &str = "app.lock";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REFRESH: Duration = Duration::from_secs(5);
 const WEEK_REFRESH: Duration = Duration::from_secs(60);
 
@@ -37,10 +40,15 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
 }
 
 pub fn run() -> Result<()> {
-    let Some(_lock) = single::lock("app.lock")? else {
-        single::ask(SHOW);
-        return Ok(());
-    };
+    let mut lock = single::lock(LOCK)?;
+    if lock.is_none() {
+        single::ask(SHOW, VERSION);
+        // One that closes lets go of the lock before it takes the note.
+        if single::taken(SHOW, Duration::from_secs(5)) {
+            lock = single::lock(LOCK)?;
+        }
+    }
+    let Some(lock) = lock else { return Ok(()) };
     single::asked(SHOW);
     slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select()?;
     let app = App::new()?;
@@ -112,12 +120,19 @@ pub fn run() -> Result<()> {
     });
     front.start(TimerMode::Repeated, Duration::from_millis(300), {
         let weak = app.as_weak();
+        let mut lock = Some(lock);
         move || {
-            if single::asked(SHOW) {
-                if let Some(app) = weak.upgrade() {
-                    to_front(&app);
-                }
+            // Still empty while it is being written.
+            let Some(version) = single::read(SHOW).filter(|v| !v.is_empty()) else { return };
+            let Some(app) = weak.upgrade() else { return };
+            if version == VERSION {
+                to_front(&app);
+            } else {
+                let _ = app.hide();
+                lock.take();
+                let _ = slint::quit_event_loop();
             }
+            single::asked(SHOW);
         }
     });
     #[cfg(windows)]

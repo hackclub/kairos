@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use kairos_core::paths;
 
@@ -40,11 +40,28 @@ impl Lock {
 }
 
 /// Leaves a note for the kairos-app that holds the lock.
-pub fn ask(what: &str) {
-    let _ = std::fs::write(path(what), "");
+pub fn ask(what: &str, note: &str) {
+    let _ = std::fs::write(path(what), note);
+}
+
+/// The note, if there is one. It stays there.
+pub fn read(what: &str) -> Option<String> {
+    std::fs::read_to_string(path(what)).ok()
 }
 
 /// Whether there was a note, which this takes away.
 pub fn asked(what: &str) -> bool {
     std::fs::remove_file(path(what)).is_ok()
+}
+
+/// Waits for the kairos-app that holds the lock to take the note away.
+pub fn taken(what: &str, within: Duration) -> bool {
+    let start = Instant::now();
+    while path(what).exists() {
+        if start.elapsed() > within {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }

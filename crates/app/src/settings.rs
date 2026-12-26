@@ -27,9 +27,11 @@ thread_local! {
 /// The `kairos login` that waits for the browser.
 static SIGNING_IN: Mutex<Option<Child>> = Mutex::new(None);
 
-/// The kairos command, which is installed next to this.
+/// The installed kairos command, or while developing the one next to this.
 fn kairos(args: &[&str]) -> Option<Command> {
-    let path = std::env::current_exe().ok()?.with_file_name(if cfg!(windows) { "kairos.exe" } else { "kairos" });
+    let name = if cfg!(windows) { "kairos.exe" } else { "kairos" };
+    let installed = paths::install_dir().map(|d| d.join(name)).filter(|p| p.is_file());
+    let path = installed.or_else(|| Some(std::env::current_exe().ok()?.with_file_name(name)))?;
     let mut cmd = Command::new(path);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]

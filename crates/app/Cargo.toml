@@ -22,6 +22,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "blo
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030", "raw-window-handle-06"] }
 rfd = "=0.18.0"
 
+# Loads fontconfig when it runs, so the app also starts, and can be built for arm64, without it.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "=0.12.0", default-features = false, features = ["fontconfig-dlopen"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 

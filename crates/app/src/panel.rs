@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use chrono::Local;
-use kairos_core::paths;
+use kairos_core::{paths, update};
 use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 
@@ -68,6 +69,11 @@ fn place(icon: Anchor, screen: Rect, w: i32, h: i32, margin: i32) -> (i32, i32) 
     (x, y.min(screen.y + screen.h - h - margin).max(screen.y + margin))
 }
 
+/// After an update this may still be the version before, from a file that is gone.
+fn installed() -> Option<PathBuf> {
+    Some(update::app_exe(&paths::install_dir()?, update::current_target()?)).filter(|p| p.is_file())
+}
+
 pub enum Left {
     Closed,
     ToSignIn,
@@ -78,7 +84,7 @@ pub fn run(args: &[String]) -> Result<Left> {
     let anchor = Anchor::parse(&args[..args.len().min(4)]);
     let clicked = args.get(4).and_then(|t| t.parse().ok()).and_then(|t| Duration::try_from_secs_f64(t).ok()).map_or_else(SystemTime::now, |t| UNIX_EPOCH + t);
     let Some(lock) = single::lock("panel.lock")? else {
-        single::ask(TOGGLE);
+        single::ask(TOGGLE, "");
         return Ok(Left::Closed);
     };
     single::asked(TOGGLE);
@@ -109,8 +115,8 @@ pub fn run(args: &[String]) -> Result<Left> {
     panel.on_open({
         let close = close.clone();
         move || {
-            if let Ok(me) = std::env::current_exe() {
-                let _ = Command::new(me).spawn();
+            if let Some(app) = installed().or_else(|| std::env::current_exe().ok()) {
+                let _ = Command::new(app).spawn();
             }
             close();
         }

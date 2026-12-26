@@ -2612,6 +2612,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs",
+ "fontique",
  "kairos-core",
  "reqwest",
  "rfd",
