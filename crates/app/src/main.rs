@@ -55,7 +55,7 @@ fn main() -> ExitCode {
             Ok(panel::Left::Closed) => Ok(()),
             Err(e) => Err(e),
         },
-        _ => window::run(),
+        what => window::run(what == Some("frames")),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

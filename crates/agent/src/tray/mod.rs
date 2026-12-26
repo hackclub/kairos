@@ -68,6 +68,7 @@ impl Controller {
         match action {
             Action::OpenApp => app::window(self),
             Action::OpenDashboard => open::url(&format!("{}/me", self.server())),
+            Action::OpenFrames if app::works() => app::frames(self),
             Action::OpenFrames => {
                 if let Some(u) = crate::frames::page::url() {
                     open::url(&u);

@@ -84,4 +84,6 @@ is "a double click opens that one" "$(kept wrote frame_deleted picture)" "$fourt
 press 526 468; press 62 200 2; shot frames-view; press 170 $bar; press -86 $bar; press -59 $bar 2
 is "View opens the picked one, and it steps to the next" "$(kept wrote frame_deleted picture)" "$fifth"; is "it is gone" "$(kept project "$fifth")" gone
 press -58 28; shot frames-closed; is "the picked one is still there" "$(kept project "$third")" none
+press 425 34; shot tab-before; "$bin/kairos-app" frames; is "a second start asks the open window" $? 0; sleep 2; shot tab-after; kill $app; sleep 2
+"$bin/kairos-app" frames & app=$!; sleep 5; shot tab-new; is "one window" "$(pgrep -x kairos-app)" "$app"
 kill $app $d; exit $failed

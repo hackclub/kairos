@@ -31,4 +31,9 @@ click $x $y; click $((X + 315)) $((Y + 175)); sleep 1; is "Sign in closes it" "$
 is "asks kairosd to sign in" "$(status signin)" "{'failed': {'reason': \"can't reach the server\"}}"
 click $x $y; shot signin; button 260; sleep 1.5; shot window; is "opens the window" "$(pgrep -af 'kairos-app$' | wc -l)" 1
 timeout 10 bin/kairos-app; is "one window" "$(open)" 1; pkill -x kairos-app; sleep .3
+python3 "$(dirname "$0")/frames.py" "$KAIROS_DIR"; sleep 2
+# Past "Open Kairos" and "Open dashboard".
+frames() { xdotool mousemove $x $y; sleep .15; xdotool click 3; sleep 1; shot "$1"; xdotool key Down Down Down; sleep .3; xdotool key Return; sleep 3; }
+frames menu; shot tray-frames; is "Your frames opens the app" "$(pgrep -af 'kairos-app frames$' | wc -l)" 1; first=$(pgrep -x kairos-app)
+frames menu-again; is "and once more leaves that one" "$(pgrep -x kairos-app)" "$first"; pkill -x kairos-app; sleep .3
 pkill -x kairosd; exit $failed

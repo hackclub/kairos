@@ -81,6 +81,11 @@ pub fn window(ctrl: &Arc<Controller>) {
     start(ctrl, Vec::new());
 }
 
+/// The window on its Frames tab.
+pub fn frames(ctrl: &Arc<Controller>) {
+    start(ctrl, vec!["frames".into()]);
+}
+
 fn start(ctrl: &Arc<Controller>, args: Vec<String>) {
     let Some((app, at)) = path().and_then(|p| Some((p.clone(), written(&p)?))) else { return };
     let mut child = match command(&app).args(args).spawn() {

@@ -114,5 +114,7 @@ Is 'a double click opens that one' (Kept wrote frame_deleted picture) $pics[3]; 
 Press (Tile 2); Press 'View' 2; Shot 'frames-view'; Press 'Next picture'; Press 'Delete picture'; Press 'Delete' 2
 Is 'View opens the picked one, and it steps to the next' (Kept wrote frame_deleted picture) $pics[4]; Is 'it is gone' (Kept project $pics[4]) 'gone'
 Keys '{ESC}'; Shot 'frames-closed'; Is 'the picked one is still there' (Kept project $pics[2]) 'none'
+Press 'Today'; Start-Process "$bin\kairos-app.exe" frames -Wait; Start-Sleep 2; Shot 'tab-after'; Press (Tile 2); Is 'a second start leaves one window' (Panels) 1; Stop-Process -Id $p.Id; Start-Sleep 1
+$p = Start-Process "$bin\kairos-app.exe" frames -PassThru; Start-Sleep 5; Shot 'tab-new'; Press (Tile 2)
 Stop-Process -Id $p.Id, $d.Id
 if ($bad) { throw 'Frames did not work' }

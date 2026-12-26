@@ -40,5 +40,7 @@ click 540 250; shot small-picked; xdotool mousemove --window $w 640 300 click --
 xdotool windowsize $w 1120 740; sleep .5; xdotool mousemove --window $w 640 300 click --repeat 60 --delay 20 4; sleep .5
 xdotool key Tab Tab Tab Tab Return; sleep .3; xdotool key Down Down; sleep .5; shot frames-keys; xdotool key Return; sleep .5; shot frames-keys-chosen
 kill $d; sleep 1; click 128 200; click 211 200 1.5; shot frames-trouble; is "says when it can't" "$(kept pictures)" $((n - 1))
+kill -0 $app || failed=1; kill $app; sleep .5; "$bin/kairosd" 2>> shots/kairosd-frames.log & sleep 2; "$bin/kairos-app" & app=$!; sleep 3
+w=$(xdotool search --onlyvisible --name "^Kairos$" | tail -1); shot tab-before; timeout 10 "$bin/kairos-app" frames; is "a second start asks the open window" "$?" 0; sleep 1.5; shot tab-after
 kill -0 $app || failed=1
 exit $failed

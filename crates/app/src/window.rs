@@ -13,8 +13,10 @@ use crate::data::{self, duration, Day, Log};
 use crate::{draw, frames, now, settings, single, tools, view, App, ToolRow};
 
 /// Asks the window that is already open to come to the front, or to close when it isn't from the version in the note: it
-/// stays open over an update, and whoever opens Kairos after one gets the installed version.
+/// stays open over an update, and whoever opens Kairos after one gets the installed version. `ON_FRAMES` follows the version
+/// when it should show the Frames tab.
 const SHOW: &str = "app.show";
+const ON_FRAMES: &str = " frames";
 const LOCK: &str = "app.lock";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REFRESH: Duration = Duration::from_secs(5);
@@ -41,10 +43,19 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with_borrow_mut(f)
 }
 
-pub fn run() -> Result<()> {
+/// What a note asks of a window of this version: to come to the front, on the Frames tab or as it is. None is to close.
+fn to_show(note: &str) -> Option<bool> {
+    match note.strip_prefix(VERSION)? {
+        "" => Some(false),
+        ON_FRAMES => Some(true),
+        _ => None,
+    }
+}
+
+pub fn run(on_frames: bool) -> Result<()> {
     let mut lock = single::lock(LOCK)?;
     if lock.is_none() {
-        single::ask(SHOW, VERSION);
+        single::ask(SHOW, &format!("{VERSION}{}", if on_frames { ON_FRAMES } else { "" }));
         // One that closes lets go of the lock before it takes the note.
         if single::taken(SHOW, Duration::from_secs(5)) {
             lock = single::lock(LOCK)?;
@@ -138,9 +149,12 @@ pub fn run() -> Result<()> {
                 crate::open();
             }
             // Still empty while it is being written.
-            let Some(version) = single::read(SHOW).filter(|v| !v.is_empty()) else { return };
+            let Some(note) = single::read(SHOW).filter(|n| !n.is_empty()) else { return };
             let Some(app) = weak.upgrade() else { return };
-            if version == VERSION {
+            if let Some(on_frames) = to_show(&note) {
+                if on_frames {
+                    show_frames(&app);
+                }
                 to_front(&app);
             } else {
                 let _ = app.hide();
@@ -150,6 +164,9 @@ pub fn run() -> Result<()> {
             single::asked(SHOW);
         }
     });
+    if on_frames {
+        show_frames(&app);
+    }
     #[cfg(windows)]
     fit(&app);
     app.show()?;
@@ -181,6 +198,16 @@ fn fit(app: &App) {
 fn moved(d: NaiveDate, by: i64) -> NaiveDate {
     let n = Days::new(by.unsigned_abs());
     if by < 0 { d.checked_sub_days(n) } else { d.checked_add_days(n) }.unwrap_or(d)
+}
+
+fn show_frames(app: &App) {
+    // The tab is only there with frames, and `load_status` may not have looked yet.
+    let has_frames = paths::frames_page(&paths::data_dir()).is_some();
+    app.set_has_frames(has_frames);
+    if has_frames && app.get_tab() != 4 {
+        app.set_tab(4);
+        app.invoke_frames_opened();
+    }
 }
 
 fn to_front(app: &App) {
@@ -298,4 +325,18 @@ fn load_tools(weak: Weak<App>) {
 
 fn device_name() -> String {
     kairos_core::pairing::hostname()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_says_what_to_show_and_one_from_another_version_closes_the_window() {
+        assert_eq!(to_show(VERSION), Some(false));
+        assert_eq!(to_show(&format!("{VERSION}{ON_FRAMES}")), Some(true));
+        assert_eq!(to_show(&format!("{VERSION}0")), None);
+        assert_eq!(to_show(&format!("{VERSION}0{ON_FRAMES}")), None);
+        assert_eq!(to_show("0.0.1 frames"), None);
+    }
 }
