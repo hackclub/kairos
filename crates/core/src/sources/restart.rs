@@ -166,6 +166,7 @@ impl Session {
                     let whole: Value = serde_json::from_str(&r.get::<_, String>(data).unwrap()).unwrap();
                     let mut times: Vec<i64> = whole["content"].as_array().into_iter().flatten().flat_map(|c| [&c["time"]["created"], &c["time"]["completed"]]).filter_map(Value::as_i64).collect();
                     times.push(from);
+                    times.extend(whole["state"]["time"]["start"].as_i64());
                     times.sort();
                     times.dedup();
                     for ms in times.into_iter().filter(|ms| *ms < to) {
@@ -285,7 +286,9 @@ fn unfinished(whole: &Value, ms: i64) -> Value {
     let mut v = whole.clone();
     let after = |v: &Value| v.as_i64().is_some_and(|t| t > ms);
     let tool = |v: &mut Value| {
-        if v["type"] == "tool" && (after(&v["time"]["completed"]) || after(&v["state"]["time"]["end"])) {
+        if v["type"] == "tool" && after(&v["state"]["time"]["start"]) {
+            v["state"] = json!({ "status": "pending", "input": {}, "raw": "" });
+        } else if v["type"] == "tool" && (after(&v["time"]["completed"]) || after(&v["state"]["time"]["end"])) {
             v["state"] = json!({ "status": "running", "input": v["state"]["input"], "time": { "start": v["state"]["time"]["start"] } });
         }
     };
@@ -584,6 +587,54 @@ fn a_line_of_antigravity_is_done_when_it_was_seen_even_if_it_was_held_over_a_res
     write(1, 40.0);
     let mut r = Reader::from(Tool::Antigravity, dir.path(), &r.saved());
     assert_eq!(done(&r.poll(start + 50.0)), [40.0]);
+}
+
+#[test]
+fn an_opencode_tool_that_waits_before_it_runs_starts_the_agent_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir_all(home.join(OPENCODE).parent().unwrap()).unwrap();
+    let c = open(home);
+    c.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+         INSERT INTO session VALUES ('s1', NULL, '/w/p', 1000000, 1000000);",
+    )
+    .unwrap();
+    let message = |id: &str, from: i64, to: i64, data: Value| {
+        c.execute("INSERT INTO message VALUES (?1, 's1', ?2, ?3, ?4)", rusqlite::params![id, from, to, data.to_string()]).unwrap();
+    };
+    let part = |msg: &str, id: &str, from: i64, to: i64, data: Value| {
+        c.execute("INSERT INTO part VALUES (?1, ?2, 's1', ?3, ?4, ?5)", rusqlite::params![id, msg, from, to, data.to_string()]).unwrap();
+    };
+    let ask = |id: &str, at: i64| {
+        message(id, at, at, json!({ "role": "user", "time": { "created": at } }));
+        part(id, &format!("{id}-t"), at, at, json!({ "type": "text", "text": "fix the parser" }));
+    };
+    let answer = |id: &str, from: i64, to: i64, finish: &str| {
+        message(id, from, to, json!({ "role": "assistant", "time": { "created": from, "completed": to }, "finish": finish }));
+    };
+    let ran = |from: i64, to: i64| json!({ "type": "tool", "tool": "bash", "state": { "status": "completed", "input": {}, "time": { "start": from, "end": to } } });
+    ask("m1", 1_001_000);
+    answer("m2", 1_002_000, 1_070_000, "tool-calls");
+    part("m2", "m2-a", 1_003_000, 1_061_000, ran(1_059_000, 1_061_000));
+    part("m2", "m2-b", 1_004_000, 1_069_000, ran(1_060_000, 1_069_000));
+    answer("m3", 1_071_000, 1_080_000, "stop");
+    ask("m4", 1_100_000);
+    answer("m5", 1_101_000, 1_120_000, "stop");
+    part("m5", "m5-a", 1_102_000, 1_102_000, json!({ "type": "tool", "tool": "bash", "state": { "status": "pending", "input": {}, "raw": "" } }));
+    drop(c);
+
+    let session = Session::of_home(Tool::OpenCode, home);
+    let wrong = session.problems();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let found = Reader::from(Tool::OpenCode, home, NEW).poll(3000.0);
+    let at: Vec<(&str, f64)> = found.iter().map(|f| (f.kind.name(), f.ts)).collect();
+    assert_eq!(
+        at,
+        [("prompt", 1001.0), ("agent_start", 1059.0), ("reply_done", 1080.0), ("prompt", 1100.0), ("agent_start", 1101.0), ("reply_done", 1120.0)]
+    );
 }
 
 fn put(path: &Path, lines: &[&Value]) {
