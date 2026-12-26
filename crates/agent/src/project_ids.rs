@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use kairos_core::account;
 use kairos_core::event::{Event, Kind};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::named_after_path;
@@ -16,6 +17,9 @@ struct Seen {
     at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     link: Option<String>,
+    /// Who was signed in when `link` was reported, empty for nobody. None from before 0.1.68.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     /// The ids it had before that the log doesn't say yet are this one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     was: Vec<String>,
@@ -73,7 +77,7 @@ impl ProjectIds {
                 seen.was.clone()
             }
             None => {
-                self.roots.insert(key, Seen { id: id.to_string(), at: now, link: None, was: Vec::new(), unsent: false });
+                self.roots.insert(key, Seen { id: id.to_string(), at: now, link: None, account: None, was: Vec::new(), unsent: false });
                 self.evict();
                 Vec::new()
             }
@@ -83,9 +87,11 @@ impl ProjectIds {
     }
 
     /// True when no root has had `url` yet, so it's sent once, not once per look, restart or clone. Again after a restart
-    /// until `written` has it.
+    /// until `written` has it, and for another account, whose uploads start at the end of the log.
     pub fn link(&mut self, root: &Path, url: &str) -> bool {
-        let sent = self.roots.values().any(|s| s.link.as_deref() == Some(url));
+        let account = self.signed_in();
+        let has = |s: &Seen| s.link.as_deref() == Some(url) && (account.is_empty() || s.account.as_ref().is_none_or(|a| *a == account));
+        let sent = self.roots.values().any(has);
         let key = root.to_string_lossy().into_owned();
         // The server takes a project to be on GitHub, so that's only news about one that was somewhere else.
         let elsewhere = |id: &str| self.roots.values().any(|s| s.id == id && s.link.is_some());
@@ -94,13 +100,23 @@ impl ProjectIds {
         }
         let Some(seen) = self.roots.get_mut(&key) else { return false };
         let first = self.told.insert((key, url.to_string()));
-        if seen.link.as_deref() == Some(url) {
-            return first && seen.unsent;
+        if has(seen) {
+            let again = first && seen.unsent;
+            if seen.account.is_none() {
+                seen.account = Some(account);
+                self.save();
+            }
+            return again;
         }
         seen.link = Some(url.to_string());
+        seen.account = Some(account);
         seen.unsent = !sent;
         self.save();
         !sent
+    }
+
+    fn signed_in(&self) -> String {
+        self.path.parent().and_then(account::load).map_or(String::new(), |a| format!("{}@{}", a.username, a.server))
     }
 
     /// `e` is in the log, so it needn't be reported again.
@@ -234,6 +250,32 @@ mod tests {
         ids.observe(b, "ada/game", 2.0);
         assert!(!ids.link(b, gitlab), "nor for another clone");
         assert!(ids.link(a, codeberg), "it moved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_account_gets_the_address_too_and_the_same_one_doesnt_again() {
+        let dir = tmp("accounts");
+        let sign_in = |name: &str, token: &str| {
+            account::save(&dir, &account::Account { server: "https://k.example".into(), token: token.into(), username: name.into() }).unwrap();
+        };
+        let (a, b, url) = (Path::new("/p/a"), Path::new("/p/b"), "https://gitlab.com/ada/game");
+        let old = serde_json::json!({ "/p/a": { "id": "ada/game", "at": 1.0, "link": url }, "/p/b": { "id": "ada/game", "at": 1.0, "link": url } });
+        fs::write(dir.join(FILE), old.to_string()).unwrap();
+        sign_in("ada", "t1");
+        let mut ids = ProjectIds::load(&dir);
+        assert!(!ids.link(a, url) && !ids.link(b, url), "sent by an earlier version");
+        sign_in("ada", "t2");
+        assert!(!ids.link(a, url), "the same account again");
+        account::remove(&dir).unwrap();
+        assert!(!ids.link(a, url), "signed out");
+
+        sign_in("bea", "t3");
+        let mut ids = ProjectIds::load(&dir);
+        assert!(ids.link(a, url));
+        assert!(!ids.link(a, url) && !ids.link(b, url), "once");
+        ids.written(&Event::new(1.0, Some("ada/game".into()), Kind::ProjectRepo { url: url.into() }));
+        assert!(!ProjectIds::load(&dir).link(a, url), "nor after a restart");
         let _ = fs::remove_dir_all(&dir);
     }
 
