@@ -2,8 +2,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+
+use crate::child;
+
+const LIMIT: Duration = Duration::from_secs(10);
 
 pub const UUID: &str = "kairos-focus@obayy.dev";
 
@@ -46,8 +51,7 @@ pub enum InstallOutcome {
 }
 
 fn run(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    child::text(Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()), LIMIT)
 }
 
 fn listed(current: &str) -> Vec<&str> {

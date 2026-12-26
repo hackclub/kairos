@@ -6,7 +6,11 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+use kairos_core::child;
+
+const SYSTEMD_LIMIT: Duration = Duration::from_secs(10);
 
 const WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
 const DISPLAY: &str = "DISPLAY";
@@ -241,14 +245,9 @@ pub fn parse_start_time(stat: &str) -> Option<u64> {
 }
 
 fn systemd_env() -> Option<SessionEnv> {
-    let out = Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    Some(parse_show_environment(&String::from_utf8_lossy(&out.stdout)))
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", "show-environment"]).stdin(Stdio::null()).stderr(Stdio::null());
+    Some(parse_show_environment(&child::text(&mut cmd, SYSTEMD_LIMIT)?))
 }
 
 fn proc_env(uid: u32) -> Option<SessionEnv> {

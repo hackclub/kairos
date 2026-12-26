@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kairos_core::child;
 use kairos_core::event::{Event, FileChange, Kind, Via, MAX_CHANGES, MAX_PATH_LEN};
 use kairos_core::sources::wsl::{distro_root, windows_path};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -432,8 +433,7 @@ impl Git {
                     wait_us = (wait_us * 2).min(10_000);
                 }
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child::stop(child);
                     return Err(Fail::Timeout);
                 }
             }

@@ -4,19 +4,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-#[cfg(windows)]
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(windows)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(windows)]
-use std::sync::mpsc;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+use kairos_core::child;
 use kairos_core::sources::wsl::{distro_root, windows_path, Copied, Wsl};
 use kairos_core::sources::{antigravity, claude, codex, opencode, Source};
 use serde_json::Value;
@@ -454,32 +452,9 @@ pub fn command() -> Command {
 #[cfg(windows)]
 fn run_wsl(args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     let mut cmd = command();
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-    let Ok(mut child) = cmd.spawn() else { return None };
-    let Some(mut out) = child.stdout.take() else {
-        let _ = child.kill();
-        return None;
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let Ok(out) = rx.recv_timeout(Duration::from_secs(2)) else { return None };
+    let (status, out) = child::output(&mut cmd, timeout).ok()??;
     status.success().then_some(out)
 }
 
