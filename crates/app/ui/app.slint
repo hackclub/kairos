@@ -22,6 +22,18 @@ export struct SessionRow {
 export struct ProjectRow { name: string, tools: string, total: string, share: float, parts: [Part], days: [float] }
 export struct Column { label: string, now: bool, cells: [color] }
 export struct ToolRow { name: string, note: string }
+export struct FrameCell { shown: bool, id: int, x: length, y: length, time: string, picture: bool, picked: bool, small: image }
+export struct FrameRun {
+    shown: bool,
+    y: length,
+    card-y: length,
+    card-height: length,
+    app: string,
+    project: string,
+    shared: bool,
+    facts: string,
+}
+export struct Fact { name: string, value: string }
 
 global Look {
     out property <color> paper: #f5f5f8;
@@ -181,6 +193,7 @@ component Chip inherits Rectangle {
     in property <string> text;
     in property <color> text-color: Look.ink;
     in property <color> fill: Look.tint;
+    in property <color> ring: Look.field;
     in property <bool> enabled: true;
     in property <string> label: root.text;
     callback clicked;
@@ -192,10 +205,10 @@ component Chip inherits Rectangle {
     background: touch.has-hover && root.enabled ? root.fill.darker(6%) : root.fill;
     height: 36px;
     HorizontalLayout {
-        padding-left: 14px; padding-right: 14px;
+        padding-left: 14px; padding-right: 14px; alignment: center;
         Text { text: root.text; font-weight: 600; font-size: 14px; color: root.text-color; opacity: root.enabled ? 1 : 0.5; vertical-alignment: center; }
     }
-    if keys.has-focus: Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; border-width: 2px; border-color: Look.field; }
+    if keys.has-focus: Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; border-width: 2px; border-color: root.ring; }
     keys := FocusScope {
         enabled: root.enabled;
         focus-on-click: false;
@@ -293,13 +306,14 @@ component Step inherits Rectangle {
 component Head inherits HorizontalLayout {
     in property <string> text;
     in property <bool> steps;
+    in property <bool> has-previous: true;
     in property <bool> has-next;
     in property <string> unit;
     callback step(int);
     height: 32px;
     spacing: 6px;
     Text { text: root.text; font-family: Look.head; font-weight: 600; font-size: 26px; color: Look.ink; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-    if root.steps: Step { back: true; label: "Previous " + root.unit; clicked => { root.step(-1); } }
+    if root.steps: Step { back: true; enabled: root.has-previous; label: "Previous " + root.unit; clicked => { root.step(-1); } }
     if root.steps: Step { enabled: root.has-next; label: "Next " + root.unit; clicked => { root.step(1); } }
 }
 
@@ -352,6 +366,235 @@ component ToolList inherits VerticalLayout {
             Live { color: #2fbf9a; }
             Text { text: t.name; font-size: 16px; font-weight: 600; color: Look.ink; vertical-alignment: center; horizontal-stretch: 1; }
             Text { text: t.note; font-size: 14px; color: Look.soft; vertical-alignment: center; }
+        }
+    }
+}
+
+component Check inherits Rectangle {
+    in property <bool> on;
+    width: 24px; height: 24px;
+    background: root.on ? Look.field : white;
+    if !root.on: Rectangle { width: 14px; height: 14px; border-width: 2px; border-color: Look.ink; }
+    if root.on: Rectangle {
+        width: 14px; height: 14px;
+        for i in 6: Rectangle { width: 2px; height: 4px; x: 1px + i * 2px; y: (i < 2 ? 5px + i * 2px : 11px - i * 2px); background: white; }
+    }
+}
+
+component FrameTile inherits Rectangle {
+    in property <FrameCell> item;
+    in property <length> picture-height;
+    in property <bool> picking;
+    callback flip;
+    callback view;
+    if root.item.picture: Rectangle {
+        accessible-role: checkbox;
+        accessible-label: "Pick the picture from " + root.item.time;
+        accessible-checkable: true;
+        accessible-checked: root.item.picked;
+        accessible-action-default => { root.flip(); }
+        forward-focus: keys;
+        if root.item.picked || touch.has-hover || keys.has-focus: Rectangle { x: -3px; y: -3px; width: parent.width + 6px; height: root.picture-height + 6px; background: root.item.picked || keys.has-focus ? Look.field : Look.field-soft; }
+        Rectangle {
+            y: 0; height: root.picture-height; background: Look.tint;
+            Image { width: 100%; height: 100%; source: root.item.small; image-fit: fill; }
+            if root.picking || touch.has-hover || keys.has-focus: Check { x: 8px; y: 8px; on: root.item.picked; }
+        }
+        keys := FocusScope {
+            focus-on-click: false;
+            key-pressed(e) => {
+                if (e.text == " ") { root.flip(); return accept; }
+                if (e.text == Key.Return) { root.view(); return accept; }
+                return reject;
+            }
+        }
+        touch := TouchArea { mouse-cursor: pointer; clicked => { root.flip(); } double-clicked => { root.view(); } }
+    }
+    if !root.item.picture: Rectangle {
+        y: 0; height: root.picture-height; background: Look.paper;
+        Text { text: "Nothing changed"; font-size: 13px; color: Look.soft; }
+    }
+    Text { y: root.picture-height + 7px; x: 0; text: root.item.time; font-family: Look.mono; font-size: 12px; color: Look.soft; }
+}
+
+component Choice inherits Rectangle {
+    in property <[string]> options;
+    in property <bool> enabled: true;
+    in-out property <int> chosen: -1;
+    out property <bool> other: root.chosen >= root.options.length;
+    function moved(e: KeyEvent) -> bool {
+        if (e.text == Key.DownArrow) { root.chosen = min(root.chosen + 1, root.options.length); return true; }
+        if (e.text == Key.UpArrow) { root.chosen = max(root.chosen - 1, 0); return true; }
+        return false;
+    }
+    property <string> shown: root.chosen < 0 ? "Pick a project" : root.other ? "Other…" : root.options[root.chosen];
+    accessible-role: combobox;
+    accessible-label: "Project";
+    accessible-value: root.shown;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { list.show(); }
+    forward-focus: keys;
+    height: 40px;
+    background: white;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 38px;
+        Text { text: root.shown; color: root.chosen < 0 ? Look.soft : Look.ink; font-size: 15px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+    }
+    for i in 5: Rectangle { width: 2px; height: 2px; x: parent.width - 24px + i * 2px; y: 21px - abs(i - 2) * 2px; background: Look.ink; }
+    if keys.has-focus: Rectangle { x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 8px; border-width: 2px; border-color: white; }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { list.show(); return accept; }
+            return root.moved(e) ? accept : reject;
+        }
+    }
+    TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { list.show(); } }
+    list := PopupWindow {
+        x: 0; y: root.height + 2px;
+        width: root.width;
+        height: min(root.options.length + 1, 5) * 36px + 4px;
+        forward-focus: listed;
+        Rectangle {
+            background: Look.card;
+            border-width: 2px; border-color: Look.ink;
+            listed := FocusScope {
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.text == Key.Return || e.text == " " || e.text == Key.Escape) { list.close(); return accept; }
+                    return root.moved(e) ? accept : reject;
+                }
+            }
+            property <int> chosen: root.chosen;
+            changed chosen => { rows.content-y = -max(0px, min((self.chosen - 2) * 36px, (root.options.length + 1) * 36px - rows.visible-height)); }
+            rows := ScrollView {
+                x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    for i in root.options.length + 1: Rectangle {
+                        height: 36px;
+                        accessible-role: list-item;
+                        accessible-label: name.text;
+                        accessible-action-default => { root.chosen = i; list.close(); }
+                        background: over.has-hover || i == root.chosen ? Look.tint : transparent;
+                        name := Text { x: 12px; width: parent.width - 24px; text: i < root.options.length ? root.options[i] : "Other…"; color: Look.ink; font-size: 15px; vertical-alignment: center; overflow: elide; }
+                        over := TouchArea { mouse-cursor: pointer; clicked => { root.chosen = i; list.close(); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Field inherits Rectangle {
+    in property <string> hint;
+    in-out property <string> text <=> input.text;
+    callback accepted;
+    forward-focus: input;
+    height: 40px;
+    background: white;
+    if input.has-focus: Rectangle { x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 8px; border-width: 2px; border-color: white; }
+    Rectangle {
+        x: 14px; width: parent.width - 28px; clip: true;
+        if input.text == "": Text { x: 0; text: root.hint; color: Look.soft; font-size: 15px; }
+        input := TextInput {
+            width: 100%; height: 100%;
+            accessible-label: root.hint;
+            single-line: true; vertical-alignment: center; font-size: 15px; color: Look.ink;
+            selection-background-color: Look.field; selection-foreground-color: white;
+            accepted => { root.accepted(); }
+        }
+    }
+}
+
+component Viewer inherits Rectangle {
+    in property <string> title;
+    in property <[Fact]> facts;
+    in property <image> large;
+    in property <length> large-width;
+    in property <length> large-height;
+    in property <int> at;
+    in property <int> count;
+    in property <bool> playing;
+    in property <bool> busy;
+    in property <string> trouble;
+    in-out property <bool> confirming;
+    callback close;
+    callback step(int);
+    callback go(int);
+    callback play-or-pause;
+    callback delete;
+    background: Look.card;
+    forward-focus: keys;
+    init => { keys.focus(); }
+    // The button that had it is gone.
+    changed confirming => { keys.focus(); }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow) { root.step(-1); return accept; }
+            if (e.text == Key.RightArrow) { root.step(1); return accept; }
+            if (e.text == " ") { root.play-or-pause(); return accept; }
+            if (e.text == Key.Escape) { if (root.confirming) { root.confirming = false; } else { root.close(); } return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                height: 56px; padding: 10px; padding-left: 24px; padding-right: 24px; spacing: 20px;
+                Text { text: root.title; font-family: Look.mono; font-size: 14px; color: Look.ink; vertical-alignment: center; }
+                HorizontalLayout {
+                    horizontal-stretch: 1; spacing: 16px; alignment: start;
+                    for f in root.facts: HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: f.name; font-size: 14px; color: Look.soft; vertical-alignment: center; }
+                        Text { text: f.value; font-size: 14px; font-weight: 600; color: Look.ink; vertical-alignment: center; overflow: elide; max-width: min(self.preferred-width, 200px); }
+                    }
+                }
+                Chip { text: "Close"; clicked => { root.close(); } }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: Look.tint;
+                clip: true;
+                // Drawn at its own size, or as large as fits when the screen counts more than one pixel as one.
+                property <float> by: min(root.large-width / 1px / max(1, root.large.width), root.large-height / 1px / max(1, root.large.height), 1);
+                Image { source: root.large; width: root.large.width * parent.by * 1px; height: root.large.height * parent.by * 1px; image-fit: fill; accessible-role: image; accessible-label: root.title; }
+            }
+            HorizontalLayout {
+                height: 64px; padding: 14px; padding-left: 24px; padding-right: 24px; spacing: 10px;
+                if !root.confirming: VerticalLayout { alignment: center; Step { back: true; label: "Previous picture"; enabled: root.at > 0; clicked => { root.step(-1); } } }
+                if !root.confirming: Chip { width: 78px; text: root.playing ? "Pause" : "Play"; clicked => { root.play-or-pause(); } }
+                if !root.confirming: VerticalLayout { alignment: center; Step { label: "Next picture"; enabled: root.at < root.count - 1; clicked => { root.step(1); } } }
+                if !root.confirming: Rectangle {
+                    horizontal-stretch: 1; min-width: 60px;
+                    accessible-role: slider;
+                    accessible-label: "Where in the day";
+                    accessible-value: root.at + 1;
+                    accessible-value-minimum: 1;
+                    accessible-value-maximum: root.count;
+                    accessible-action-increment => { root.step(1); }
+                    accessible-action-decrement => { root.step(-1); }
+                    property <length> room: self.width - 14px;
+                    property <length> now: root.count > 1 ? self.room * root.at / (root.count - 1) : 0px;
+                    Rectangle { x: 0; height: 4px; background: Look.line; }
+                    Rectangle { x: 0; width: parent.now; height: 4px; background: Look.field; }
+                    Rectangle { x: parent.now; width: 14px; height: 14px; background: Look.field; }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        function to-pointer() {
+                            root.go(round(max(0, min(1, (self.mouse-x - 7px) / max(1px, parent.room))) * (root.count - 1)));
+                        }
+                        pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { self.to-pointer(); } }
+                        moved => { self.to-pointer(); }
+                    }
+                }
+                if !root.confirming: Text { min-width: 92px; text: (root.at + 1) + " of " + root.count; font-family: Look.mono; font-size: 13px; color: Look.soft; horizontal-alignment: right; vertical-alignment: center; }
+                if !root.confirming: Chip { text: "Delete picture"; enabled: !root.busy; clicked => { if (root.playing) { root.play-or-pause(); } root.confirming = true; } }
+                if root.confirming: Text { text: "Delete this picture?"; font-weight: 600; color: Look.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                if root.confirming: Chip { text: "Cancel"; clicked => { root.confirming = false; } }
+                if root.confirming: Chip { text: "Delete"; fill: Look.field; ring: white; text-color: white; clicked => { root.delete(); } }
+            }
+            if root.trouble != "": HorizontalLayout { padding-left: 24px; padding-right: 24px; padding-bottom: 14px; Text { text: root.trouble; color: Look.ink; wrap: word-wrap; } }
         }
     }
 }
@@ -409,6 +652,67 @@ export component App inherits Window {
     callback sign-in;
     callback sign-out;
     public function put-on-clipboard() { report.select-all(); report.copy(); }
+    in property <bool> has-frames;
+    in property <string> frames-day;
+    in property <bool> frames-prev;
+    in property <bool> frames-next;
+    in property <int> frames-count;
+    in property <string> frames-caption;
+    in property <int> frames-apps;
+    in property <int> frames-shared;
+    in property <string> frames-empty;
+    in property <string> frames-skipped;
+    in property <string> frames-trouble;
+    in property <bool> frames-busy;
+    in property <[FrameCell]> frame-cells;
+    in property <[FrameRun]> frame-runs;
+    in property <length> frame-width;
+    in property <length> frame-height;
+    in property <length> frames-height;
+    in property <int> picked-count;
+    in-out property <bool> confirming;
+    in property <[string]> frame-projects;
+    in-out property <int> chosen-project: -1;
+    private property <string> typed-project;
+    // How far the frames are scrolled, and the room they have.
+    out property <length> frames-top: -scroll.content-y - 62px;
+    out property <length> frames-width: root.width - 464px;
+    out property <length> frames-visible: scroll.visible-height;
+    in property <bool> viewing;
+    in property <bool> playing;
+    in property <string> viewer-title;
+    in property <[Fact]> viewer-facts;
+    in property <int> viewer-at;
+    in property <int> viewer-count;
+    in property <image> large;
+    out property <length> large-width: root.width - 48px;
+    out property <length> large-height: root.height - 152px;
+    callback frames-opened;
+    callback frames-moved;
+    callback step-frames(int);
+    callback flip-frame(int);
+    callback view-frame(int);
+    callback pick-all;
+    callback pick-none;
+    callback watch-day;
+    callback view-picked;
+    callback delete-picked;
+    callback put-in-project(int, string);
+    callback close-viewer;
+    callback viewer-sized;
+    callback play-or-pause;
+    callback step-picture(int);
+    callback go-to-picture(int);
+    callback delete-viewed;
+    public function scroll-to-top() { scroll.content-y = 0; }
+    changed frames-top => { root.frames-moved(); }
+    changed frames-width => { root.frames-moved(); }
+    changed frames-visible => { root.frames-moved(); }
+    changed large-width => { root.viewer-sized(); }
+    changed large-height => { root.viewer-sized(); }
+    changed tab => { scroll.content-y = 0; }
+    changed frames-height => { scroll.content-y = min(0px, max(scroll.content-y, scroll.visible-height - root.frames-height - 102px)); }
+    changed has-frames => { if (!root.has-frames && root.tab == 4) { root.close-viewer(); root.tab = 0; } }
     callback hover(int);
     callback step-day(int);
     callback step-week(int);
@@ -425,6 +729,7 @@ export component App inherits Window {
 
     report := TextInput { visible: false; single-line: false; read-only: true; text: root.report; }
     HorizontalLayout {
+        visible: !root.viewing;
         Rectangle {
             width: 384px;
             background: Look.field;
@@ -512,6 +817,59 @@ export component App inherits Window {
                         }
                         if root.sign-in-note != "" && root.user == "": Text { text: root.sign-in-note; color: white; font-weight: 600; wrap: word-wrap; }
                     }
+                    if root.tab == 4 && root.picked-count == 0: VerticalLayout {
+                        padding-top: 30px;
+                        if root.frames-day != "": Text { text: root.frames-count; color: white; font-family: Look.head; font-weight: 700; font-size: 54px; letter-spacing: -1.5px; }
+                        if root.frames-day != "": Text { text: root.frames-caption; color: Look.field-soft; font-size: 16px; }
+                        if root.frames-count > 0: VerticalLayout {
+                            padding-top: 18px;
+                            for r in [{ name: "Apps", n: root.frames-apps }, { name: "Shared", n: root.frames-shared }]: HorizontalLayout {
+                                height: 32px;
+                                Text { text: r.name; color: white; font-size: 16px; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: r.n; color: white; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                            }
+                        }
+                        if root.frames-day != "": Rectangle { height: 16px; }
+                        Text { text: "A picture of the app you make things in, every 30 seconds. They stay here unless you share the project."; color: #dcd9f8; font-size: 16px; wrap: word-wrap; }
+                        if root.frames-count > 0: HorizontalLayout {
+                            alignment: start; padding-top: 18px; spacing: 8px;
+                            Chip { text: "Watch the day"; fill: white; text-color: Look.field; height: 44px; clicked => { root.watch-day(); } }
+                            Chip { text: "Pick all"; fill: #524bb8; text-color: white; ring: white; height: 44px; clicked => { root.pick-all(); } }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                    if root.tab == 4 && root.picked-count > 0: VerticalLayout {
+                        padding-top: 30px;
+                        Text { text: root.picked-count; color: white; font-family: Look.head; font-weight: 700; font-size: 54px; letter-spacing: -1.5px; }
+                        Text { text: root.picked-count == 1 ? "picture picked" : "pictures picked"; color: Look.field-soft; font-size: 16px; }
+                        Rectangle { height: 18px; }
+                        HorizontalLayout {
+                            alignment: start; spacing: 8px;
+                            if !root.confirming: Chip { text: "View"; fill: #524bb8; text-color: white; ring: white; clicked => { root.view-picked(); } }
+                            if !root.confirming: Chip { text: "Delete"; fill: #524bb8; text-color: white; ring: white; enabled: !root.frames-busy; clicked => { root.confirming = true; } }
+                            if !root.confirming: Chip { text: "Clear"; fill: #524bb8; text-color: white; ring: white; clicked => { root.pick-none(); } }
+                            if root.confirming: Text { text: "Delete " + root.picked-count + (root.picked-count == 1 ? " picture?" : " pictures?"); color: white; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                            if root.confirming: Rectangle { width: 6px; }
+                            if root.confirming: Chip { text: "Delete"; fill: white; text-color: Look.field; clicked => { root.delete-picked(); } }
+                            if root.confirming: Chip { text: "Cancel"; fill: #524bb8; text-color: white; ring: white; clicked => { root.confirming = false; } }
+                        }
+                        Rectangle { height: 26px; }
+                        project := Choice { options: root.frame-projects; chosen <=> root.chosen-project; enabled: !root.frames-busy; }
+                        if project.other: Rectangle { height: 8px; }
+                        if project.other: Field { hint: "Project name"; text <=> root.typed-project; init => { self.focus(); } accepted => { put-in.clicked(); } }
+                        Rectangle { height: 10px; }
+                        HorizontalLayout {
+                            alignment: start;
+                            put-in := Chip {
+                                text: "Put in project"; fill: white; text-color: Look.field; height: 44px;
+                                enabled: !root.frames-busy && project.chosen >= 0 && (!project.other || root.typed-project != "");
+                                clicked => { root.put-in-project(project.chosen, project.other ? root.typed-project : ""); root.typed-project = ""; }
+                            }
+                        }
+                        if root.frames-trouble != "": Rectangle { height: 12px; }
+                        if root.frames-trouble != "": Text { text: root.frames-trouble; color: white; font-weight: 600; wrap: word-wrap; }
+                        Rectangle { vertical-stretch: 1; }
+                    }
                 }
             }
         }
@@ -521,11 +879,12 @@ export component App inherits Window {
                 height: 58px; padding-left: 28px; spacing: 4px; padding-top: 16px; padding-bottom: 8px;
                 Tab { text: "Today"; current: root.tab == 0; clicked => { root.tab = 0; } }
                 Tab { text: "Week"; current: root.tab == 1; clicked => { root.tab = 1; } }
+                if root.has-frames: Tab { text: "Frames"; current: root.tab == 4; clicked => { root.tab = 4; root.frames-opened(); } }
                 Tab { text: "This device"; current: root.tab == 2; clicked => { root.tab = 2; } }
                 Tab { text: "Settings"; current: root.tab == 3; clicked => { root.tab = 3; root.settings-opened(); } }
                 Rectangle { }
             }
-            ScrollView {
+            scroll := ScrollView {
                 vertical-stretch: 1;
                 content-width: self.visible-width;
                 VerticalLayout {
@@ -618,8 +977,52 @@ export component App inherits Window {
                             }
                         }
                     }
+                    if root.tab == 4: VerticalLayout {
+                        Head { text: root.frames-day == "" ? "Frames" : root.frames-day; steps: true; has-previous: root.frames-prev && !root.frames-busy; has-next: root.frames-next && !root.frames-busy; unit: "day"; step(n) => { root.step-frames(n); } }
+                        Rectangle { height: 14px; }
+                        if root.frames-skipped != "": Text { text: root.frames-skipped; color: Look.soft; font-size: 14px; wrap: word-wrap; }
+                        if root.frames-skipped != "": Rectangle { height: 14px; }
+                        if root.frames-empty != "": Text { text: root.frames-empty; color: Look.soft; font-size: 16px; wrap: word-wrap; }
+                        if root.frames-empty == "": Rectangle {
+                            height: root.frames-height;
+                            for r in root.frame-runs: Rectangle {
+                                visible: r.shown;
+                                x: 0; y: r.card-y; height: r.card-height;
+                                background: Look.card;
+                                VerticalLayout {
+                                    x: 20px; y: r.y - r.card-y + 14px; width: parent.width - 40px; alignment: start; spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: r.app; font-size: 17px; font-weight: 600; color: Look.ink; }
+                                        Text { text: r.project; font-size: 14px; color: Look.soft; vertical-alignment: bottom; overflow: elide; horizontal-stretch: 1; }
+                                        if r.shared: HorizontalLayout { horizontal-stretch: 0; spacing: 7px; Live { color: #2fbf9a; } Text { text: "Shared"; font-size: 14px; color: Look.ink; vertical-alignment: center; } }
+                                    }
+                                    Text { text: r.facts; font-size: 14px; color: Look.soft; }
+                                }
+                            }
+                            for f in root.frame-cells: FrameTile {
+                                visible: f.shown;
+                                x: f.x; y: f.y; width: root.frame-width; height: root.frame-height + 25px;
+                                item: f; picture-height: root.frame-height; picking: root.picked-count > 0;
+                                flip => { root.flip-frame(f.id); }
+                                view => { root.view-frame(f.id); }
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+    if root.viewing: Viewer {
+        title: root.viewer-title; facts: root.viewer-facts;
+        large: root.large; large-width: root.large-width; large-height: root.large-height;
+        at: root.viewer-at; count: root.viewer-count; playing: root.playing;
+        busy: root.frames-busy; trouble: root.frames-trouble;
+        confirming <=> root.confirming;
+        close => { root.close-viewer(); }
+        step(n) => { root.step-picture(n); }
+        go(n) => { root.go-to-picture(n); }
+        play-or-pause => { root.play-or-pause(); }
+        delete => { root.delete-viewed(); }
     }
 }

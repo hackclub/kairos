@@ -3,7 +3,7 @@
 use chrono::{DateTime, Days, Local, NaiveDate};
 use slint::{Color, ModelRc, SharedString, VecModel};
 
-use crate::api::{Signin, Status};
+use crate::api::{Signin, Status, NOT_RUNNING};
 use crate::data::{duration, short, ByWork, Day, Project, Session, Work};
 use crate::{draw, Column, KindRow, Part, ProjectRow, SessionRow};
 
@@ -22,9 +22,12 @@ fn color(w: Work) -> Color {
 
 /// The last part of a project's id, or all of it when another one shown ends the same.
 fn name(project: Option<&str>, all: &[Option<&str>]) -> SharedString {
-    let Some(p) = project else { return NO_PROJECT.into() };
+    project.map_or_else(|| NO_PROJECT.into(), |p| project_name(p, all).into())
+}
+
+pub fn project_name<'a>(p: &'a str, all: &[Option<&str>]) -> &'a str {
     let twice = all.iter().flatten().filter(|o| **o != p).any(|o| short(o) == short(p));
-    if twice { p } else { short(p) }.into()
+    if twice { p } else { short(p) }
 }
 
 pub fn clock(t: f64) -> SharedString {
@@ -33,7 +36,7 @@ pub fn clock(t: f64) -> SharedString {
 
 /// What keeps Kairos from tracking and sending as usual right now, in the tray menu's words.
 pub fn trouble(status: Option<&Status>, now: f64) -> Option<String> {
-    let Some(s) = status else { return Some("Kairos isn't running".into()) };
+    let Some(s) = status else { return Some(NOT_RUNNING.into()) };
     if let Signin::Waiting { code } = &s.signin {
         return Some(format!("Signing in… enter code {code}"));
     }

@@ -1,12 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! The screens over what kairosd records: the small panel a click on the tray icon opens, and the full window. It runs only
-//! while one of them is open and only reads, apart from asking kairosd to pause and
+//! while one of them is open and only reads, apart from asking kairosd to pause, to delete and move frames, and
 //! what is changed in Settings.
 
 mod api;
 mod data;
 mod draw;
+mod frames;
 mod panel;
+mod pictures;
 mod settings;
 mod single;
 mod tools;
