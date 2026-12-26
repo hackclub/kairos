@@ -51,9 +51,9 @@ pub fn spawn(dir: PathBuf, status: Shared) {
         if let Ok(Some(_lock)) = update::lock(&dir) {
             update::cleanup(&install_dir);
         }
-        let (mut failures, mut client) = (0, None);
+        let (mut failures, mut client, mut app_done) = (0, None, false);
         loop {
-            match check(&dir, &install_dir, target, &status, &mut client) {
+            match check(&dir, &install_dir, target, &status, &mut client, &mut app_done) {
                 Ok(Some(version)) => restart(&dir, &install_dir, target, &format!("updated to {version}")),
                 Ok(None) => failures = 0,
                 Err(e) => {
@@ -70,7 +70,7 @@ pub fn spawn(dir: PathBuf, status: Shared) {
     });
 }
 
-fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared, client: &mut Option<update::Client>) -> Result<Option<String>> {
+fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared, client: &mut Option<update::Client>, app_done: &mut bool) -> Result<Option<String>> {
     let server = update::server_for(dir);
     client.take_if(|c| c.server() != server.trim_end_matches('/'));
     let client = match client {
@@ -79,6 +79,10 @@ fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared, client: 
     };
     let release = client.latest()?;
     let Some(version) = release.newer_than(env!("CARGO_PKG_VERSION"))?.map(|v| v.to_string()) else {
+        status::set(status, |s| s.newest_at = Some(crate::now()));
+        if !*app_done {
+            *app_done = add_app(dir, install_dir, target, client, &release)?;
+        }
         return Ok(None);
     };
     if update::skipped(dir).is_some_and(|v| v == release.version) {
@@ -97,6 +101,35 @@ fn check(dir: &Path, install_dir: &Path, target: &str, status: &Shared, client: 
         return Err(e);
     }
     Ok(Some(version))
+}
+
+/// Gets a kairos-app that is missing or another version. True once that is settled for as long as this kairosd runs: an
+/// antivirus that keeps deleting it would have it downloaded again and again.
+fn add_app(dir: &Path, install_dir: &Path, target: &str, client: &update::Client, release: &update::Release) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if crate::platform::display_env().is_empty() {
+        return Ok(false);
+    }
+    let Some(_lock) = update::lock(dir)? else { return Ok(false) };
+    match client.add_app(release, target, install_dir, env!("CARGO_PKG_VERSION")) {
+        Ok(update::App::Added) => {
+            diag!("kairosd: added kairos-app {}", release.version);
+            menu_entry(install_dir, target);
+            Ok(true)
+        }
+        Ok(update::App::Settled) => Ok(true),
+        Ok(update::App::NotNow) => Ok(false),
+        Err(e) if e.is::<update::Blocked>() => {
+            diag!("kairosd: update failed: {e:#}");
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Puts Kairos in the Start menu or app menu, or takes it out when the app is gone.
+fn menu_entry(install_dir: &Path, target: &str) {
+    entry(&install_dir.join(&update::binaries(target)[0]), "menu-entry");
 }
 
 /// Called by a starting kairosd once it holds the instance lock. If the update that installed it keeps starting without
@@ -130,8 +163,11 @@ pub fn watch() {
         drop(instance);
         diag!("kairosd: the updated kairosd is not running, put the previous version back");
         let names = update::binaries(target);
+        if !update::app_exe(&install_dir, target).exists() {
+            menu_entry(&install_dir, target);
+        }
         if cfg!(windows) {
-            uninstall_entry(&install_dir.join(&names[0]));
+            entry(&install_dir.join(&names[0]), "uninstall-entry");
         }
         if let Err(e) = start(&dir, &install_dir.join(&names[1]), &[]) {
             diag!("kairosd: could not start it ({e}), it runs from the next start");
@@ -162,22 +198,19 @@ pub fn start_again(dir: &Path, why: &str) {
     }
 }
 
-fn uninstall_entry(kairos: &Path) {
-    let _ = quiet(Command::new(kairos).arg("uninstall-entry")).spawn().and_then(|c| child::finish(c, ENTRY_LIMIT));
+fn entry(kairos: &Path, which: &str) {
+    let _ = quiet(Command::new(kairos).arg(which)).spawn().and_then(|c| child::finish(c, ENTRY_LIMIT));
 }
 
 fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     let names = update::binaries(target);
-    if cfg!(windows) {
-        uninstall_entry(&install_dir.join(&names[0]));
+    if !update::app_exe(install_dir, target).exists() {
+        menu_entry(install_dir, target);
     }
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
-    let supervisor = supervisor(
-        std::env::var("INVOCATION_ID").ok().as_deref(),
-        cgroup.as_deref(),
-        std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
-    );
-    if let Some(name) = supervisor {
+    if cfg!(windows) {
+        entry(&install_dir.join(&names[0]), "uninstall-entry");
+    }
+    if let Some(name) = supervised() {
         diag!("kairosd: {why}, exiting so {name} starts it");
         crate::stop::flush();
         std::process::exit(RESTART);
@@ -206,6 +239,12 @@ pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
         cmd.stderr(Stdio::null()).creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// What started kairosd and starts it again.
+pub fn supervised() -> Option<&'static str> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+    supervisor(std::env::var("INVOCATION_ID").ok().as_deref(), cgroup.as_deref(), std::env::var("XPC_SERVICE_NAME").ok().as_deref())
 }
 
 /// `INVOCATION_ID` alone is not enough: terminals started by systemd pass it on to shells.

@@ -65,6 +65,32 @@ fn place(from: &Path, to: &Path) -> Result<()> {
     swapped.with_context(|| format!("writing {}", to.display()))
 }
 
+/// Without one to place, an app from an earlier install goes away, so it never runs beside a newer kairosd. Kairosd gets
+/// an app that is missing here by itself, so nothing that goes wrong with it holds up the install.
+fn place_app(me: &Path, dir: &Path, target: &str, desktop: bool) {
+    // Whoever installs Kairos again gets back an app they removed.
+    update::forget_app_note(dir);
+    // The installed kairos has none to bring: a Mac's is not next to it.
+    if same_file(me, &dir.join(exe("kairos"))) {
+        return;
+    }
+    let (from, to) = (me.with_file_name(update::app_file(target)), update::app_exe(dir, target));
+    let placed = from.is_file()
+        && (desktop || to.exists())
+        && if cfg!(target_os = "macos") {
+            update::install_bundle(&from, dir, target, env!("CARGO_PKG_VERSION")).is_ok()
+        } else {
+            place(&from, &to).is_ok()
+        };
+    if placed {
+        update::app_placed(dir, env!("CARGO_PKG_VERSION"));
+    }
+    // Where macOS wouldn't let the old one go, it would only refuse again, and say so again.
+    if !placed && !(cfg!(target_os = "macos") && from.is_file()) {
+        update::remove_app(dir, target);
+    }
+}
+
 /// Moves `tmp` over `to`. A file that is in use can't be replaced but can be renamed, so `to` goes aside to `.old` once;
 /// if `tmp` never gets there, `to` is put back.
 fn swap_in(tmp: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>, pause: Duration) -> std::io::Result<()> {
@@ -118,6 +144,14 @@ pub fn daemon_pid() -> Option<u32> {
     fs::read_to_string(paths::data_dir().join("kairosd.pid")).ok()?.trim().parse().ok()
 }
 
+fn close_app() {
+    if cfg!(windows) {
+        run("taskkill", &["/IM", "kairos-app.exe", "/F"]);
+    }
+    #[cfg(unix)]
+    run("pkill", &["-x", "-U", &unsafe { libc::getuid() }.to_string(), "kairos-app"]);
+}
+
 fn terminate(pid: u32) {
     let pid = pid.to_string();
     if cfg!(windows) {
@@ -168,6 +202,8 @@ fn replace(daemon: &Path, pid: u32) -> Result<&'static str> {
     Ok("started the new version")
 }
 
+pub use gen::desktop_exec;
+
 #[allow(dead_code)]
 mod gen {
     use std::path::{Path, PathBuf};
@@ -189,18 +225,23 @@ mod gen {
         )
     }
 
-    pub fn desktop_entry(daemon: &Path) -> String {
+    /// The value of `Exec` in a desktop entry.
+    pub fn desktop_exec(program: &Path) -> String {
         let mut quoted = String::new();
-        for c in daemon.display().to_string().chars() {
+        for c in program.display().to_string().chars() {
             if matches!(c, '"' | '`' | '$' | '\\') {
                 quoted.push('\\');
             }
             quoted.push(c);
         }
-        let exec = quoted.replace('\\', "\\\\").replace('%', "%%");
+        format!("\"{}\"", quoted.replace('\\', "\\\\").replace('%', "%%"))
+    }
+
+    pub fn desktop_entry(daemon: &Path) -> String {
+        let exec = desktop_exec(daemon);
         format!(
             "[Desktop Entry]\nType=Application\nName=Kairos\nComment=Kairos focus time tracker\n\
-             Exec=\"{exec}\"\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
+             Exec={exec}\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
         )
     }
 
@@ -234,7 +275,14 @@ mod gen {
         Dword(u32),
     }
 
+    /// Desktops turn an entry off by adding a line to it.
+    pub fn entry_on(text: &str) -> bool {
+        !text.lines().any(|l| matches!(l.replace(' ', "").as_str(), "Hidden=true" | "X-GNOME-Autostart-enabled=false"))
+    }
+
     pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Where Task Manager keeps what was turned off in it: an odd first byte is off.
+    pub const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     pub const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kairos";
     pub const ENV_KEY: &str = "Environment";
     pub const PATH_MARK: &str = "# kairos";
@@ -363,7 +411,7 @@ mod reg {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
         HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND,
-        RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+        RRF_RT_REG_BINARY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
 
@@ -469,6 +517,14 @@ mod reg {
         };
     }
 
+    pub fn first_byte(key: &str, name: &str) -> Option<u8> {
+        let (key, name, mut buf, mut len) = (wide(key), wide(name), [0u8; 64], 64u32);
+        let rc = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_BINARY, null_mut(), buf.as_mut_ptr().cast(), &mut len)
+        };
+        (rc == ERROR_SUCCESS && len > 0).then_some(buf[0])
+    }
+
     pub fn delete_value(key: &str, name: &str) -> io::Result<()> {
         match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr()) } {
             ERROR_FILE_NOT_FOUND => Ok(()),
@@ -525,7 +581,7 @@ mod os {
     }
 
     fn write_entry(dir: &Path, version: &str) -> Result<()> {
-        let size: u64 = ["kairos.exe", "kairosd.exe"].iter().filter_map(|n| fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
+        let size: u64 = ["kairos.exe", "kairosd.exe", "kairos-app.exe"].iter().filter_map(|n| fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
         let size_kb = u32::try_from(size / 1024).unwrap_or(u32::MAX);
         reg::set(gen::UNINSTALL_KEY, &gen::uninstall_values(dir, version, size_kb))
             .context("could not add Kairos to Apps & features")
@@ -542,6 +598,18 @@ mod os {
         reg::delete_value(gen::RUN_KEY, "Kairos").context("could not remove Kairos from the apps that start at login")?;
         reg::delete_key(gen::UNINSTALL_KEY).context("could not remove Kairos from Apps & features")?;
         Ok(())
+    }
+
+    pub fn at_login() -> bool {
+        reg::get(gen::RUN_KEY, "Kairos").is_some() && reg::first_byte(gen::APPROVED_KEY, "Kairos").is_none_or(|b| b % 2 == 0)
+    }
+
+    pub fn set_at_login(daemon: &Path, on: bool) -> Result<()> {
+        if !on {
+            return reg::delete_value(gen::RUN_KEY, "Kairos").context("could not remove Kairos from the apps that start at login");
+        }
+        reg::delete_value(gen::APPROVED_KEY, "Kairos").context("could not turn Kairos back on in Task Manager's list")?;
+        reg::set(gen::RUN_KEY, &[("Kairos", RegValue::Str(gen::run_value(daemon)))]).context("could not register Kairos to start when you log in")
     }
 
     pub fn autostart() -> String {
@@ -612,10 +680,7 @@ mod os {
 
     pub fn enable(daemon: &Path, _desktop: bool) -> Result<Autostart> {
         let path = plist_path()?;
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::create_dir_all(paths::data_dir())?;
-        fs::write(&path, gen::launch_agent(daemon, &paths::data_dir().join("kairosd.log")))
-            .with_context(|| format!("writing {}", path.display()))?;
+        write_plist(&path, daemon)?;
         let file = path.display().to_string();
         let service = service();
         let domain = service.rsplit_once('/').map_or("", |(d, _)| d);
@@ -636,10 +701,30 @@ mod os {
 
     pub fn disable() -> Result<()> {
         stop();
+        remove_plist()
+    }
+
+    fn remove_plist() -> Result<()> {
         match fs::remove_file(plist_path()?) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("removing the login item"),
             _ => Ok(()),
         }
+    }
+
+    pub fn at_login() -> bool {
+        plist_path().is_ok_and(|p| p.is_file())
+    }
+
+    /// launchd only looks for the plist at login: a job it has loaded runs on without it, and is still started again when
+    /// kairosd updates or crashes. `launchctl disable` may not leave it that.
+    pub fn set_at_login(daemon: &Path, on: bool) -> Result<()> {
+        if on { write_plist(&plist_path()?, daemon) } else { remove_plist() }
+    }
+
+    fn write_plist(path: &Path, daemon: &Path) -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::create_dir_all(paths::data_dir())?;
+        fs::write(path, gen::launch_agent(daemon, &paths::data_dir().join("kairosd.log"))).with_context(|| format!("writing {}", path.display()))
     }
 
     pub fn autostart() -> String {
@@ -769,6 +854,30 @@ mod os {
         }
         stop_running();
         Ok(())
+    }
+
+    pub fn at_login() -> bool {
+        if unit_path().is_ok_and(|p| p.is_file()) {
+            return output("systemctl", &["--user", "is-enabled", UNIT]).as_deref() == Some("enabled");
+        }
+        desktop_path().and_then(|p| Ok(fs::read_to_string(p)?)).is_ok_and(|t| gen::entry_on(&t))
+    }
+
+    pub fn set_at_login(daemon: &Path, on: bool) -> Result<()> {
+        if unit_path()?.is_file() {
+            if !run("systemctl", &["--user", if on { "enable" } else { "disable" }, UNIT]) {
+                bail!("systemd refused");
+            }
+            return Ok(());
+        }
+        let entry = desktop_path()?;
+        if on {
+            return write(&entry, gen::desktop_entry(daemon));
+        }
+        match fs::remove_file(&entry) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("removing the autostart entry"),
+            _ => Ok(()),
+        }
     }
 
     pub fn autostart() -> String {
@@ -944,10 +1053,30 @@ pub fn start_now(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-struct Here {
+/// `kairos autostart`: whether Kairos starts at login, and changing that. A kairosd that runs keeps running.
+pub fn at_login(args: &[String]) -> Result<()> {
+    let on = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {
+            println!("{}", if os::at_login() { "on" } else { "off" });
+            return Ok(());
+        }
+        ["on"] => true,
+        ["off"] => false,
+        _ => bail!("usage: kairos autostart [on|off]"),
+    };
+    let daemon = install_dir()?.join(exe("kairosd"));
+    if !daemon.is_file() {
+        bail!("Kairos isn't installed yet. Get it from the website first.");
+    }
+    os::set_at_login(&daemon, on)?;
+    println!("{}", if on { "Kairos starts when you log in." } else { "Kairos won't start when you log in. Run kairos start to start it." });
+    Ok(())
+}
+
+pub struct Here {
     wsl: bool,
     gnome: bool,
-    desktop: bool,
+    pub desktop: bool,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -961,7 +1090,7 @@ fn has_local_desktop(display: Option<&str>, wayland: Option<&str>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn here() -> Here {
+pub fn here() -> Here {
     Here {
         wsl: is_wsl(fs::read_to_string("/proc/version").ok().as_deref(), std::env::var("WSL_DISTRO_NAME").ok().as_deref()),
         gnome: kairos_core::gnome_extension::is_gnome_session(),
@@ -970,7 +1099,7 @@ fn here() -> Here {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn here() -> Here {
+pub fn here() -> Here {
     Here { wsl: false, gnome: false, desktop: true }
 }
 
@@ -1102,6 +1231,12 @@ pub fn install(args: &[String]) -> Result<()> {
     place(&me, &dir.join(exe("kairos")))?;
     let daemon = dir.join(exe("kairosd"));
     place(&daemon_src, &daemon)?;
+    if let Some(target) = update::current_target() {
+        place_app(&me, &dir, target, env.desktop);
+    }
+    if let Err(e) = crate::menu::sync() {
+        println!("Note: {e:#}");
+    }
     let started = os::enable(&daemon, env.desktop)?;
     desktop_integration();
     println!("{}", started_line(started, env.desktop, user_for_hint().as_deref()));
@@ -1222,8 +1357,12 @@ pub fn uninstall(args: &[String]) -> Result<()> {
         }
     }
     let dir = install_dir()?;
+    close_app();
     os::stop();
     os::disable()?;
+    if let Err(e) = crate::menu::remove() {
+        println!("Note: {e:#}");
+    }
     remove_desktop_integration();
     if let Err(e) = onpath::remove(&dir) {
         println!("Could not take Kairos off your PATH ({e:#}).");
@@ -1247,11 +1386,15 @@ pub fn uninstall(args: &[String]) -> Result<()> {
         update::cleanup(&dir);
     }
     let mut busy = Vec::new();
-    for name in ["kairos", "kairosd"] {
+    for name in ["kairos", "kairosd", "kairos-app"] {
         let path = dir.join(exe(name));
         if !remove(&path) {
             busy.push(path);
         }
+    }
+    update::forget_app_note(&dir);
+    if cfg!(target_os = "macos") && !update::current_target().is_none_or(|t| update::remove_app(&dir, t)) {
+        println!("Could not remove Kairos from your Applications folder.");
     }
     // Asked once the rest is done, so closing the window here leaves only the plugin (and Windows' kairos.exe), but
     // before remove_later, whose retries would run out while someone reads.
@@ -1398,6 +1541,14 @@ mod tests {
         assert!(p.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"));
         assert!(p.contains("<key>StandardErrorPath</key><string>/tmp/x.log</string>"));
         assert!(p.contains("<key>StandardOutPath</key><string>/tmp/x.log</string>"));
+    }
+
+    #[test]
+    fn an_entry_a_desktop_turned_off_is_off() {
+        let ours = desktop_entry(Path::new("/x/kairosd"));
+        assert!(entry_on(&ours));
+        assert!(!entry_on(&ours.replace("enabled=true", "enabled=false")));
+        assert!(!entry_on(&format!("{ours}Hidden=true\n")));
     }
 
     #[test]

@@ -27,6 +27,21 @@ pub fn update(args: &[String]) -> Result<()> {
     let client = release::Client::new(&release::server_for(&data))?;
     let latest = client.latest().with_context(|| format!("could not check {} for updates", client.server()))?;
     let Some(version) = latest.newer_than(&installed)?.map(|v| v.to_string()) else {
+        if !check_only && install::here().desktop {
+            if let Some(_lock) = release::lock(&data)? {
+                release::forget_app_note(&dir);
+                match client.add_app(&latest, target, &dir, &installed) {
+                    Ok(release::App::Added) => {
+                        println!("Added the Kairos app.");
+                        if let Err(e) = crate::menu::sync() {
+                            println!("Note: {e:#}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => println!("Note: {e:#}"),
+                }
+            }
+        }
         println!("Kairos {installed} is up to date.");
         return Ok(());
     };
@@ -39,6 +54,7 @@ pub fn update(args: &[String]) -> Result<()> {
         bail!("another update is running right now, try again in a minute");
     };
     release::cleanup(&dir);
+    release::forget_app_note(&dir);
     println!("Downloading Kairos {version}...");
     client.install(&latest, target, &dir)?;
     drop(lock);

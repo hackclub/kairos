@@ -2,3 +2,4 @@
 *.bak-*
 deploy/kairos-server
 deploy/.env
+crates/app/target

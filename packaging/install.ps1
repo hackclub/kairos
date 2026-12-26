@@ -38,7 +38,9 @@ try {
     foreach ($name in $names) {
         if (-not $files.$name) { throw "Kairos $version has no $name for $target." }
     }
-    # curl 7.66 and later fetches both files at once. A file it didn't bring whole is fetched again below.
+    $app = 'kairos-app.exe'
+    if ($files.$app) { $names += $app }
+    # curl 7.66 and later fetches them all at once. A file it didn't bring whole is fetched again below.
     $parallel = $false
     if ($curl) {
         try { $parallel = [version](((& $curl.Source --version)[0] -split ' ')[1]) -ge [version]'7.66.0' } catch {}
@@ -52,20 +54,26 @@ try {
         $file = Join-Path $tmp $name
         $url = "$server/download/$version/$target/$name"
         try {
-            $got = (Test-Path $file) -and (Get-Item $file).Length -eq [int64]$info.size
-            if (-not $got -and $curl) {
-                & $curl.Source -fsL --compressed -o $file $url
-                $got = $LASTEXITCODE -eq 0
+            try {
+                $got = (Test-Path $file) -and (Get-Item $file).Length -eq [int64]$info.size
+                if (-not $got -and $curl) {
+                    & $curl.Source -fsL --compressed -o $file $url
+                    $got = $LASTEXITCODE -eq 0
+                }
+                if (-not $got) { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file }
+            } catch {
+                throw "$name could not be downloaded. Try again in a few minutes."
             }
-            if (-not $got) { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file }
+            if ((Get-Item $file).Length -ne [int64]$info.size) {
+                throw "the downloaded $name is incomplete, so nothing was installed. Try again."
+            }
+            if ((Get-FileHash -Algorithm SHA256 -Path $file).Hash -ne $info.sha256) {
+                throw "the downloaded $name does not match its checksum, so nothing was installed."
+            }
         } catch {
-            throw "$name could not be downloaded. Try again in a few minutes."
-        }
-        if ((Get-Item $file).Length -ne [int64]$info.size) {
-            throw "the downloaded $name is incomplete, so nothing was installed. Try again."
-        }
-        if ((Get-FileHash -Algorithm SHA256 -Path $file).Hash -ne $info.sha256) {
-            throw "the downloaded $name does not match its checksum, so nothing was installed."
+            # Kairos installs without the app, and gets it later by itself.
+            if ($name -ne $app) { throw }
+            if (Test-Path $file) { Remove-Item -Force $file }
         }
     }
 

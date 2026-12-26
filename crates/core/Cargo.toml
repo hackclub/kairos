@@ -29,6 +29,12 @@ getrandom = "=0.3.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "system-proxy", "json", "blocking"], optional = true }
 flate2 = { version = "=1.1.11", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tar = { version = "=0.4.47", default-features = false }
+
+[dev-dependencies]
+tar = { version = "=0.4.47", default-features = false }
+
 [[bench]]
 name = "perf"
 harness = false

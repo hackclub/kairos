@@ -1,0 +1,44 @@
+# On its own, so nothing else that builds in this repo pulls in a window toolkit.
+[workspace]
+
+[package]
+name = "kairos-app"
+version = "0.1.66"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[[bin]]
+name = "kairos-app"
+path = "src/main.rs"
+
+[dependencies]
+kairos-core = { path = "../core", features = ["client"] }
+anyhow = "=1.0.104"
+chrono = { version = "=0.4.45", default-features = false, features = ["std", "clock"] }
+dirs = "=6.0.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030", "raw-window-handle-06"] }
+rfd = "=0.18.0"
+
+# Loads fontconfig when it runs, so the app also starts, and can be built for arm64, without it.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "=0.12.0", default-features = false, features = ["fontconfig-dlopen"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+winresource = { version = "=0.1.31", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

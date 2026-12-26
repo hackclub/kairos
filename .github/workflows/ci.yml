@@ -69,24 +69,33 @@ jobs:
           - { os: macos-latest, target: macos-aarch64 }
           - { os: macos-15-intel, target: macos-x86_64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/app
       - name: build
         shell: bash
-        env:
-          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
-          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
         run: |
           set -eu
           ext=""
           if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
+          cargo build --release --locked --manifest-path crates/app/Cargo.toml & app=$!
           cargo build --profile dist --locked -p kairos-cli -p kairos-agent
-          mkdir -p "dist/${{ matrix.target }}"
-          cp "target/dist/kairos$ext" "target/dist/kairosd$ext" "dist/${{ matrix.target }}/"
-          if [ "$RUNNER_OS" = macOS ]; then sh packaging/macos-sign.sh "dist/${{ matrix.target }}"; fi
+          wait $app
+          dist="dist/${{ matrix.target }}"
+          mkdir -p "$dist"
+          cp "crates/app/target/release/kairos-app$ext" target/dist/
+          cp "target/dist/kairos$ext" "target/dist/kairosd$ext" "target/dist/kairos-app$ext" "$dist/"
+          if [ "$RUNNER_OS" = macOS ]; then
+            sh packaging/macos-app.sh bundle "$dist"
+            codesign --force --sign - --identifier dev.obayy.kairos.app "$dist/Kairos.app"
+            sh packaging/macos-app.sh archive "$dist"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: kairos-${{ matrix.target }}
@@ -134,7 +143,7 @@ jobs:
           Start-Sleep -Seconds 3
           $value = (Get-ItemProperty -Path $runKey).Kairos
           if ($value -ne ('"' + $dir + '\kairosd.exe"')) { Fail "unexpected Run value: $value" }
-          if (-not (Test-Path "$dir\kairos.exe")) { Fail 'kairos.exe was not installed' }
+          foreach ($n in 'kairos.exe', 'kairos-app.exe') { if (-not (Test-Path "$dir\$n")) { Fail "$n was not installed" } }
           Running 'after install'
           $entry = Get-ItemProperty -Path $entryKey
           if ($entry.DisplayName -ne 'Kairos') { Fail "unexpected DisplayName: $($entry.DisplayName)" }
@@ -179,7 +188,7 @@ jobs:
           if ("$(UserPath)" -cne "$pathBefore") { Fail "the user PATH changed: was '$pathBefore', now '$(UserPath)'" }
           if (Get-Process kairosd -ErrorAction SilentlyContinue) { Fail 'kairosd is still running' }
           if (Test-Path "$dir\kairosd.exe") { Fail 'kairosd.exe is still installed' }
-          if (Test-Path "$dir\kairos.exe") { Fail 'kairos.exe is still installed' }
+          foreach ($n in 'kairos.exe', 'kairos-app.exe') { if (Test-Path "$dir\$n") { Fail "$n is still installed" } }
           Start-Sleep -Seconds 12
           if (Test-Path $dir) { Fail 'install folder was not cleaned up' }
       - name: windows update roll back test
@@ -269,7 +278,7 @@ jobs:
             Stop-Process -Id $web.Id -Force
           }
           Start-Sleep -Seconds 3
-          if (-not (Test-Path "$dir\kairosd.exe")) { throw 'install.ps1 did not install kairosd.exe' }
+          foreach ($n in 'kairosd.exe', 'kairos-app.exe') { if (-not (Test-Path "$dir\$n")) { throw "install.ps1 did not install $n" } }
           if (-not (Get-Process kairosd -ErrorAction SilentlyContinue)) { throw 'kairosd is not running' }
           if (-not (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Kairos')) { throw 'no Apps & features entry' }
           if (($env:Path -split ';').TrimEnd('\') -notcontains $dir) { throw 'install.ps1 did not put the install folder on this session PATH' }
@@ -303,11 +312,15 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:8099/ || { python3 --version; cat "$RUNNER_TEMP/web.log"; exit 1; }
           if [ "$RUNNER_OS" = macOS ]; then
             bin="$HOME/Library/Application Support/Kairos/bin"
+            app="$HOME/Applications/Kairos.app/Contents/MacOS/kairos-app"
           else
             bin="$HOME/.local/bin"
+            app="$bin/kairos-app"
           fi
           export KAIROS_SERVER=http://127.0.0.1:8099
-          sh packaging/install.sh --no-login
+          # There is no screen on Linux here, but with this set the app comes too.
+          DISPLAY=:9 sh packaging/install.sh --no-login
+          "$app" --version
           test -x "$bin/kairos"
           test -x "$bin/kairosd"
           grep -qs '# kairos' "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"
@@ -326,6 +339,7 @@ jobs:
           "$bin/kairos" uninstall
           test ! -e "$bin/kairosd"
           test ! -e "$bin/kairos"
+          test ! -e "$app"
           ! grep -qs '# kairos' "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"
           test ! -e "$config/autostart/kairos.desktop"
           test ! -e "$config/systemd/user/kairosd.service"

@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use super::app;
 use super::icon;
 use super::menu::{Action, Item};
 use super::{Controller, View};
@@ -12,6 +13,8 @@ use crate::diag::diag;
 struct Tray {
     icon: TrayIcon,
     shown: View,
+    #[cfg(windows)]
+    light: bool,
 }
 
 /// `&` marks a mnemonic in menu text; `&&` shows one.
@@ -40,27 +43,54 @@ fn image(paused: bool) -> Result<Icon> {
         s if s > 0 => s as u32,
         _ => 32,
     };
-    let img = icon::on_field(paused, size);
+    let img = icon::mark(if light_taskbar() { icon::ON_LIGHT } else { icon::ON_DARK }, paused, size);
     Ok(Icon::from_rgba(img.rgba, img.size, img.size)?)
+}
+
+/// Windows 10 and 11 keep the taskbar's color apart from the apps'. Dark when it can't be read, as on older versions.
+#[cfg(windows)]
+fn light_taskbar() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("SystemUsesLightTheme"));
+    let (mut value, mut len) = (0u32, 4u32);
+    // SAFETY: both strings are NUL-terminated, and `value` has the 4 bytes `len` says.
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&raw mut value).cast(), &mut len)
+    };
+    read == 0 && value == 1
 }
 
 #[cfg(target_os = "macos")]
 fn image(paused: bool) -> Result<Icon> {
-    let img = icon::template(paused, 64);
+    let img = icon::mark(icon::TEMPLATE, paused, 63);
     Ok(Icon::from_rgba(img.rgba, img.size, img.size)?)
 }
 
 impl Tray {
     fn new(view: View) -> Result<Tray> {
-        let builder = TrayIconBuilder::new().with_menu(Box::new(build_menu(&view.items)?)).with_tooltip(&view.tooltip);
+        let builder = TrayIconBuilder::new().with_menu(Box::new(build_menu(&view.items)?)).with_tooltip(&view.tooltip).with_menu_on_left_click(!view.panel);
         #[cfg(windows)]
         let builder = builder.with_icon(image(view.paused)?);
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(image(view.paused)?);
-        Ok(Tray { icon: builder.build()?, shown: view })
+        Ok(Tray {
+            icon: builder.build()?,
+            shown: view,
+            #[cfg(windows)]
+            light: light_taskbar(),
+        })
     }
 
     fn refresh(&mut self, ctrl: &Controller) {
+        #[cfg(windows)]
+        if light_taskbar() != self.light {
+            self.light = !self.light;
+            if let Err(e) = image(self.shown.paused).and_then(|i| Ok(self.icon.set_icon(Some(i))?)) {
+                diag!("kairosd: tray icon update failed: {e:#}");
+            }
+        }
         let view = ctrl.view();
         if view == self.shown {
             return;
@@ -78,6 +108,9 @@ impl Tray {
         if view.tooltip != self.shown.tooltip {
             self.icon.set_tooltip(Some(&view.tooltip))?;
         }
+        if view.panel != self.shown.panel {
+            self.icon.set_show_menu_on_left_click(!view.panel);
+        }
         if view.paused != self.shown.paused {
             #[cfg(windows)]
             self.icon.set_icon(Some(image(view.paused)?))?;
@@ -89,7 +122,7 @@ impl Tray {
 }
 
 fn route_events(ctrl: &Arc<Controller>) {
-    let ctrl = ctrl.clone();
+    let (ctrl, clicks) = (ctrl.clone(), ctrl.clone());
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| match Action::from_id(e.id.as_ref()) {
         // Ends the message loop below, which takes the icon down first: Windows leaves a dead one there otherwise.
         // SAFETY: only posts to this thread's queue, and menu events come on the tray's thread.
@@ -98,8 +131,42 @@ fn route_events(ctrl: &Arc<Controller>) {
         Some(action) => ctrl.act(action),
         None => diag!("kairosd: unknown tray menu id {:?}", e.id.as_ref()),
     }));
-    // Without a handler these pile up in a channel nobody reads.
-    TrayIconEvent::set_event_handler(Some(|_| {}));
+    let pressed = Mutex::new(0.0);
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        let TrayIconEvent::Click { rect, button: MouseButton::Left, button_state, .. } = e else { return };
+        let mut pressed = pressed.lock().unwrap_or_else(|e| e.into_inner());
+        if button_state == MouseButtonState::Down {
+            *pressed = crate::now();
+        } else if app::works() {
+            let scale = pixels_per_unit();
+            let units = |n: f64| (n / scale).round() as i32;
+            let at = [units(rect.position.x), units(rect.position.y), units(rect.size.width.into()), units(rect.size.height.into())];
+            app::panel(&clicks, at, *pressed);
+        }
+    }));
+}
+
+#[cfg(windows)]
+fn pixels_per_unit() -> f64 {
+    1.0
+}
+
+/// The icon's place comes multiplied by the scale of the screen it is on, which two screens side by side needn't share.
+/// Undoing that gives points, where every screen has its own place.
+#[cfg(target_os = "macos")]
+fn pixels_per_unit() -> f64 {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSScreen};
+
+    let Some(mtm) = MainThreadMarker::new() else { return 1.0 };
+    let at = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let under = screens.iter().find(|s| {
+        let f = s.frame();
+        // The top row of a screen is its upper edge, which the menu bar touches.
+        (f.origin.x..f.origin.x + f.size.width).contains(&at.x) && at.y >= f.origin.y && at.y <= f.origin.y + f.size.height
+    });
+    under.map_or(1.0, |s| s.backingScaleFactor())
 }
 
 #[cfg(windows)]

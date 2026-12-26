@@ -8,6 +8,7 @@ mod hackatime;
 mod hook;
 mod install;
 mod labels;
+mod menu;
 mod pwsh;
 mod remote;
 mod report;
@@ -22,7 +23,7 @@ use kairos_core::{analyze, find_session_files, parse_file, Options, Report};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 
-const USAGE: &str = "usage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos labels [N]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos start\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print\n       kairos remote add HOST... | remove HOST...";
+const USAGE: &str = "usage: kairos report [--date YYYY-MM-DD] [--rule v1|v3|v4|v5|v6|v7|v8|v9] [--json [--spans [--tune KEY=VALUE]...]]\n       kairos verify [--date YYYY-MM-DD]\n       kairos install [--no-login] [--keep-wakatime] [--server URL]\n       kairos uninstall\n       kairos wakatime [on|off]\n       kairos hackatime\n       kairos exclude [PATH | --list | --remove PATH]\n       kairos labels [N]\n       kairos login [--server URL]\n       kairos logout\n       kairos status\n       kairos start\n       kairos autostart [on|off]\n       kairos update [--check]\n       kairos doctor\n       kairos hook\n       kairos hooks print\n       kairos remote add HOST... | remove HOST...";
 
 struct Args {
     opts: Options,
@@ -177,6 +178,10 @@ fn run() -> Result<ExitCode> {
             install::start_now(&raw[1..])?;
             return Ok(ExitCode::SUCCESS);
         }
+        Some("autostart") => {
+            install::at_login(&raw[1..])?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some("pause") => {
             daemon::pause(&raw[1..])?;
             return Ok(ExitCode::SUCCESS);
@@ -219,6 +224,10 @@ fn run() -> Result<ExitCode> {
         }
         Some("uninstall-entry") => {
             install::refresh_entry(env!("CARGO_PKG_VERSION"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("menu-entry") => {
+            menu::sync()?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("verify") => {

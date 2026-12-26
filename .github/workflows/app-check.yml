@@ -1,0 +1,103 @@
+name: app-check
+on:
+  workflow_dispatch:
+  # Dispatch only finds workflows on main; before that, pushing to this branch runs it.
+  push:
+    branches: [desktop-app]
+concurrency:
+  group: app-check-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  KAIROS_SERVER: http://127.0.0.1:9
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/app
+          cache-on-failure: true
+      - name: packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xfwm4 xfce4-panel xterm xdotool xclip zenity imagemagick dbus-x11 libfontconfig1-dev libxkbcommon-x11-0 >/dev/null
+      - name: tests
+        shell: bash
+        run: cargo test --locked --manifest-path crates/app/Cargo.toml && cargo test --locked -p kairos-agent tray && cargo test --locked -p kairos-cli install
+      - name: build
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path crates/app/Cargo.toml & app=$!
+          cargo build --locked -p kairos-agent -p kairos-cli
+          wait $app
+          mkdir -p bin shots
+          cp crates/app/target/release/kairos-app target/debug/kairosd target/debug/kairos bin/ 2>/dev/null || cp crates/app/target/release/kairos-app.exe target/debug/kairosd.exe target/debug/kairos.exe bin/
+          ls -l bin
+          python3 crates/app/tests/demo.py "$RUNNER_TEMP/demo" || python crates/app/tests/demo.py "$RUNNER_TEMP/demo"
+      - name: screens on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: crates/app/tests/windows.ps1
+      - name: screens on macOS
+        if: runner.os == 'macOS'
+        run: bash crates/app/tests/macos.sh
+      - name: screens on Linux
+        if: runner.os == 'Linux'
+        run: bash crates/app/tests/linux.sh && bash crates/app/tests/linux-settings.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: app-${{ runner.os }}
+          path: |
+            shots
+            bin/kairos-app*
+  # From the last release without the app to one with it, and on from there. Nothing here is signed with Kairos's own keys.
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libxkbcommon-x11-0 >/dev/null
+      - uses: actions/cache@v4
+        with:
+          path: |
+            u/target
+            u/target-app
+          key: update-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/app/Cargo.lock') }}
+      - name: build the releases
+        shell: bash
+        run: bash tests/app-update/build.sh u
+      - name: update on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: tests/app-update/windows.ps1 u
+      - name: update on macOS
+        if: runner.os == 'macOS'
+        run: bash tests/app-update/macos.sh u
+      - name: update on Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run -a bash tests/app-update/linux.sh u
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: update-${{ runner.os }}
+          path: |
+            u/shots
+            u/*.log

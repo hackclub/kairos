@@ -43,7 +43,7 @@ fn sign(dist: &Path, version: &str, key: &update::SigningKey, published_at: Stri
             ensure!(update::plain_name(&file), "{name}/{file} has a name that cannot be served");
             files.insert(file.clone(), file_info(&dir.join(&file))?);
         }
-        for bin in update::binaries(&name) {
+        for bin in update::binaries(&name).into_iter().chain([update::app_file(&name)]) {
             ensure!(files.contains_key(&bin), "{name} is missing {bin}");
         }
         fs::write(dir.join(SUMS), update::sums_file(&files))?;
@@ -81,6 +81,7 @@ fn verify(dist: &Path, keys: &[update::VerifyingKey], version: Option<&str>) -> 
     }
     for (target, t) in &m.targets {
         let dir = dist.join(target);
+        // Releases up to 0.1.66 have no kairos-app, and the server can go back to one of them.
         for bin in update::binaries(target) {
             ensure!(t.files.contains_key(&bin), "the manifest has no {target}/{bin}");
         }
@@ -167,7 +168,7 @@ mod tests {
     fn dist(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kairos-release-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        for (t, files) in [("linux-x86_64", ["kairos", "kairosd"]), ("windows-x86_64", ["kairos.exe", "kairosd.exe"])] {
+        for (t, files) in [("linux-x86_64", ["kairos", "kairosd", "kairos-app"]), ("windows-x86_64", ["kairos.exe", "kairosd.exe", "kairos-app.exe"])] {
             fs::create_dir_all(d.join(t)).unwrap();
             for f in files {
                 fs::write(d.join(t).join(f), format!("{t}/{f} bytes")).unwrap();
@@ -199,12 +200,38 @@ mod tests {
         assert_eq!(m.version, "1.4.0");
         assert_eq!(m.targets.len(), 2);
         let sums = fs::read_to_string(d.join("linux-x86_64/SHA256SUMS")).unwrap();
-        assert_eq!(sums.lines().count(), 2);
+        assert_eq!(sums.lines().count(), 3);
         assert!(sums.ends_with("  kairosd\n"));
         assert!(verify(&d, &[key(1).verifying_key()], Some("1.5.0")).is_err());
         let again = sign(&d, "1.4.0", &key(1), "2026-11-19T00:00:00Z".into()).unwrap();
         assert_eq!(again, m, "re-signing a signed tree is stable");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// What the server's image build does with the release it serves, on every push.
+    #[test]
+    fn a_release_without_the_app_still_verifies_but_a_new_one_needs_it() {
+        let d = signed("two");
+        let mut m = check(&d).unwrap();
+        for (target, t) in &mut m.targets {
+            let app = update::app_file(target);
+            t.files.remove(&app).unwrap();
+            fs::remove_file(d.join(target).join(app)).unwrap();
+            fs::write(d.join(target).join(SUMS), update::sums_file(&t.files)).unwrap();
+        }
+        fs::write(d.join(MANIFEST), m.to_bytes()).unwrap();
+        fs::write(d.join(SIGNATURE), update::sign(&m.to_bytes(), &key(1))).unwrap();
+        assert_eq!(check(&d).unwrap(), m);
+        let e = sign(&d, "1.4.0", &key(1), String::new()).unwrap_err();
+        assert!(e.to_string().contains("linux-x86_64 is missing kairos-app"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_listed_app_has_to_be_there() {
+        let d = signed("no-app");
+        fs::remove_file(d.join("windows-x86_64/kairos-app.exe")).unwrap();
+        fails(&d, "windows-x86_64/kairos-app.exe is missing");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::status::{Signin, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    OpenApp,
     OpenDashboard,
     OpenFrames,
     SignIn,
@@ -17,6 +18,7 @@ pub enum Action {
 impl Action {
     pub fn id(self) -> &'static str {
         match self {
+            Action::OpenApp => "app",
             Action::OpenDashboard => "dashboard",
             Action::OpenFrames => "frames",
             Action::SignIn => "signin",
@@ -30,6 +32,7 @@ impl Action {
 
     pub fn from_id(id: &str) -> Option<Action> {
         Some(match id {
+            "app" => Action::OpenApp,
             "dashboard" => Action::OpenDashboard,
             "frames" => Action::OpenFrames,
             "signin" => Action::SignIn,
@@ -69,6 +72,9 @@ fn model_in<Tz: TimeZone>(s: &Status, now: f64, tz: &Tz) -> Vec<Item> {
     if !projects.is_empty() {
         items.extend(projects.into_iter().map(Item::Label));
         items.push(Item::Separator);
+    }
+    if s.app {
+        items.push(Item::Entry(Action::OpenApp, "Open Kairos".into()));
     }
     items.push(Item::Entry(Action::OpenDashboard, "Open dashboard".into()));
     if s.frames {
@@ -225,6 +231,14 @@ mod tests {
         let items = model(&Status { frames: true, ..signed_in() });
         assert_eq!(labels(&items)[2..4], ["Open dashboard", "Your frames"]);
         assert_eq!(Action::from_id(Action::OpenFrames.id()), Some(Action::OpenFrames));
+    }
+
+    #[test]
+    fn the_app_is_offered_when_it_is_there() {
+        assert!(!has(&model(&signed_in()), Action::OpenApp));
+        let items = model(&Status { app: true, ..signed_in() });
+        assert_eq!(labels(&items)[2..4], ["Open Kairos", "Open dashboard"]);
+        assert_eq!(Action::from_id(Action::OpenApp.id()), Some(Action::OpenApp));
     }
 
     #[test]

@@ -788,6 +788,12 @@ pub fn load_events(path: &Path) -> std::io::Result<Vec<Event>> {
     Ok(out)
 }
 
+/// When a day starts here. Not always at 00:00: some places skip that hour when their clocks go forward.
+pub fn day_start<T: chrono::TimeZone>(tz: &T, day: chrono::NaiveDate) -> f64 {
+    let hours = (0..4).filter_map(|h| day.and_hms_opt(h, 0, 0));
+    hours.filter_map(|t| tz.from_local_datetime(&t).earliest()).next().map_or(0.0, |t| t.timestamp() as f64)
+}
+
 pub fn log_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .into_iter()
