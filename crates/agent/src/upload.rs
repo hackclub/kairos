@@ -38,8 +38,8 @@ enum Fail {
 }
 
 enum Reply {
-    /// With the receipt the server sent, if any.
-    Accepted(Option<String>),
+    /// With the last event the server has now and the receipt it sent, if any.
+    Accepted(Option<String>, Option<String>),
     Mismatch(Option<String>),
 }
 
@@ -63,7 +63,11 @@ fn post(client: &Client, acct: &Account, body: String) -> Result<Reply, Fail> {
         .map_err(|e| if e.is_connect() || e.is_timeout() { Fail::Down(e.to_string()) } else { Fail::Retry(e.to_string()) })?;
     let status = res.status();
     match status {
-        StatusCode::OK => Ok(Reply::Accepted(receipt(&res))),
+        StatusCode::OK => {
+            let token = receipt(&res);
+            let v: Value = res.json().map_err(|e| Fail::Retry(format!("unreadable 200 body: {e}")))?;
+            Ok(Reply::Accepted(v["last_hash"].as_str().map(str::to_string), token))
+        }
         StatusCode::CONFLICT => {
             let v: Value = res.json().map_err(|e| Fail::Retry(format!("unreadable 409 body: {e}")))?;
             Ok(Reply::Mismatch(v["last_hash"].as_str().map(str::to_string)))
@@ -127,7 +131,10 @@ fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usiz
         let reply = post(client, acct, body);
         slow::note_n("upload_post", "events", posting, batch.lines.len());
         match reply? {
-            Reply::Accepted(token) => {
+            Reply::Accepted(last, _) if last != batch.end.last_hash => {
+                return Err(Fail::Retry("the answer doesn't say the events were taken".into()));
+            }
+            Reply::Accepted(_, token) => {
                 if token.is_some() && !only_receipts(&batch.lines) {
                     kept = token;
                 }
@@ -264,6 +271,8 @@ mod tests {
         force: Option<Option<String>>,
         clocks: Vec<f64>,
         during: Option<Box<dyn FnOnce() + Send>>,
+        /// Something else answers 200 for the server, once.
+        elsewhere: Option<Value>,
     }
 
     fn read_request(s: &mut TcpStream) -> Option<(String, Option<f64>, Vec<u8>)> {
@@ -331,6 +340,10 @@ mod tests {
                     f();
                 }
                 srv.clocks.extend(clock);
+                if let Some(v) = srv.elsewhere.take() {
+                    reply(&mut s, 200, &v);
+                    continue;
+                }
                 let v: Value = serde_json::from_slice(&body).unwrap();
                 let events = v["events"].as_array().unwrap();
                 assert!(events.len() <= 5000);
@@ -385,6 +398,23 @@ mod tests {
 
     fn hashes(ev: &[Event]) -> Vec<String> {
         ev.iter().map(|e| e.hash.clone()).collect()
+    }
+
+    #[test]
+    fn a_200_that_is_not_the_servers_moves_nothing() {
+        let dir = tmp("elsewhere");
+        let ev = chain(3);
+        write_log(&dir, "2026-11-18", &ev);
+        for answer in [serde_json::json!("<html>sign in to the wifi</html>"), serde_json::json!({ "ok": true })] {
+            let srv = Arc::new(Mutex::new(Srv { elsewhere: Some(answer), ..Srv::default() }));
+            let acct = account(&stub(srv.clone()));
+            State::default().save(&dir).unwrap();
+            assert!(matches!(sync(&dir, &acct, &Client::new(), 100), Err(Fail::Retry(_))));
+            assert_eq!(State::load(&dir), State::default());
+            assert_eq!(sync(&dir, &acct, &Client::new(), 100).unwrap().0, 3);
+            assert_eq!(srv.lock().unwrap().got, hashes(&ev));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
