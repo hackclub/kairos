@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kairos_core::account::{self, Account};
+use kairos_core::alive;
 use kairos_core::event::{Event, Kind};
 use kairos_core::upload::{self, Failing, State};
 use reqwest::blocking::Client;
@@ -117,6 +118,7 @@ fn sync(dir: &Path, acct: &Account, client: &Client, max: usize) -> Result<(usiz
         saved.save(dir).map(|()| true).map_err(|e| Fail::Retry(format!("saving upload.json: {e}")))
     };
     loop {
+        alive::moved();
         let flushing = Instant::now();
         upload::flush(dir);
         slow::note("upload_flush", "log", flushing);
@@ -179,6 +181,7 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
             Ok(c) => c,
             Err(e) => return diag!("kairosd: upload disabled: {e}"),
         };
+        let _worker = crate::stuck::worker("uploader");
         let mut wait = FIRST;
         let mut backoff = EVERY;
         let mut halted: Option<Account> = None;
@@ -192,7 +195,7 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
             });
         };
         loop {
-            thread::sleep(wait);
+            alive::rest(|| thread::sleep(wait));
             wait = EVERY;
             let acct = account::load(&dir);
             status::set(&status, |s| {

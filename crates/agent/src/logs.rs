@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kairos_core::alive;
 use kairos_core::event::{load_events_with, log_files, Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{editor_folders_version, loose_project, project_of, save_editor_folders, Project};
@@ -16,6 +17,7 @@ use serde_json::{json, Map, Value};
 
 use crate::diag::diag;
 use crate::exclusions::Excluded;
+use crate::log::first_ran;
 use crate::sessions::Sessions;
 use crate::slow;
 use crate::shadow::Shadow;
@@ -271,11 +273,13 @@ impl Logs {
         t3: &mut FromApp,
         projects: &mut Lookups,
         saved_at: &mut Option<Instant>,
+        first: f64,
     ) {
         let wsl_reader = wsl.is_some();
         let pass = Instant::now();
         let mut pass_found = 0;
         for s in srcs.iter_mut().chain(wsl.iter_mut().flat_map(|w| w.running())) {
+            alive::moved();
             let polled = Instant::now();
             let label = if wsl_reader { s.harness() } else { s.name() };
             let found = s.poll();
@@ -289,14 +293,23 @@ impl Logs {
             let ex = self.excluded.current();
             let (mut events, mut ended) = (Vec::new(), Vec::new());
             for mut f in found {
+                alive::moved();
                 let thread = f.kind.session().and_then(|id| s.t3_thread(id));
                 t3.note(f.ts, &mut f.kind, thread.as_deref());
                 if let (Some(session), Some(cwd)) = (f.kind.session(), f.cwd.as_deref()) {
                     self.sessions.note(session, cwd);
                 }
+                // From before Kairos first ran here, in a chat copied from another device.
+                if f.ts < first {
+                    continue;
+                }
                 let harness = s.harness_of(&f);
                 let turn_ended = matches!(f.kind, Kind::ReplyDone { .. }).then(|| claude_dir(harness, &f.kind));
                 if let Some(e) = event_of(f, harness, &ex, projects, &self.watch) {
+                    // One typed on another machine doesn't show that this one was on.
+                    if matches!(e.kind, Kind::Prompt { .. }) && !s.name().contains("@ssh:") {
+                        crate::off::saw(e.ts);
+                    }
                     events.push(e);
                 }
                 ended.extend(turn_ended);
@@ -357,7 +370,7 @@ impl Logs {
         }
     }
 
-    fn run(&self, mut srcs: Vec<Box<dyn sources::Source>>, mut wsl: Option<crate::wsl::Readers>, saved: Value) {
+    fn run(&self, mut srcs: Vec<Box<dyn sources::Source>>, mut wsl: Option<crate::wsl::Readers>, saved: Value, mut first: f64) {
         let mut t3 = FromApp::new(t3code::default_dbs());
         FROM_APP.iter().filter_map(|k| saved.get(*k)).for_each(|v| t3.restore(v));
         let mut projects = Lookups::new();
@@ -373,7 +386,9 @@ impl Logs {
             if wsl.is_none() {
                 srcs.extend(crate::remote::found());
             }
-            self.poll(&mut srcs, wsl.as_mut(), &mut t3, &mut projects, &mut saved_at);
+            // The clock can have been ahead when Kairos first ran.
+            first = first.min(now());
+            self.poll(&mut srcs, wsl.as_mut(), &mut t3, &mut projects, &mut saved_at, first);
             if wsl.is_none() {
                 if health_at.elapsed() >= HEALTH_EVERY {
                     self.report();
@@ -389,7 +404,7 @@ impl Logs {
                 save_editor_folders();
                 slow::note("source_state_save", "editor_folders", saving);
             }
-            thread::sleep(EVERY);
+            alive::rest(|| thread::sleep(EVERY));
         }
     }
 }
@@ -417,7 +432,9 @@ pub fn spawn(
     shadow: Arc<Shadow>,
     status: Shared,
 ) {
+    let first = state_path.parent().and_then(first_ran).unwrap_or_else(now);
     reader("logs", move || {
+        let _worker = crate::stuck::worker("agent reader");
         let mut srcs = sources::all();
         srcs.extend(crate::remote::readers());
         let mut state: Map<String, Value> = fs::read_to_string(&state_path)
@@ -448,10 +465,11 @@ pub fn spawn(
         if cfg!(windows) {
             let logs = logs.clone();
             reader("logs-wsl", move || {
-                logs.run(Vec::new(), Some(crate::wsl::Readers::new(logs.state_path.with_file_name("wsl"))), saved);
+                let _worker = crate::stuck::worker("WSL reader");
+                logs.run(Vec::new(), Some(crate::wsl::Readers::new(logs.state_path.with_file_name("wsl"))), saved, first);
             });
         }
-        logs.run(srcs, None, from_app);
+        logs.run(srcs, None, from_app, first);
     });
 }
 
@@ -489,7 +507,7 @@ mod tests {
         };
         let poll = |wait: Duration| {
             let mut srcs: Vec<Box<dyn sources::Source>> = vec![Box::new(Slow(wait))];
-            logs.poll(&mut srcs, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None);
+            logs.poll(&mut srcs, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None, 0.0);
         };
         let reported = || {
             logs.report();
@@ -646,7 +664,7 @@ mod tests {
                 Box::new(One { name: "codex", cwd: Some(a), block: None, health: Health::default() }),
                 Box::new(One { name: "pi", cwd: Some(ab), block: Some((started, release)), health: Health::default() }),
             ];
-            other.poll(&mut srcs, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None);
+            other.poll(&mut srcs, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None, 0.0);
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut saved: Map<String, Value> = serde_json::from_slice(&fs::read(&logs.state_path).unwrap()).unwrap();
@@ -700,7 +718,7 @@ mod tests {
         let wsl = thread::spawn(move || {
             let source = One { name: "codex@wsl:running", cwd: Some(ab), block: Some((started, release)), health: Health::default() };
             let mut wsl = crate::wsl::Readers::new(other.state_path.with_file_name("wsl"));
-            other.poll(&mut [Box::new(source)], Some(&mut wsl), &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None);
+            other.poll(&mut [Box::new(source)], Some(&mut wsl), &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None, 0.0);
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         let mut native: [Box<dyn sources::Source>; 1] = [Box::new(One {
@@ -709,13 +727,13 @@ mod tests {
         let mut saved = Some(Instant::now());
         let tmp = logs.state_path.with_extension("json.tmp");
         fs::create_dir(&tmp).unwrap();
-        logs.poll(&mut native, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut saved);
+        logs.poll(&mut native, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut saved, 0.0);
         assert!(saved.is_none());
         assert!(matches!(rx.try_recv(), Ok(Msg::Event(e)) if e.kind.session() == Some("codex")));
         assert_eq!(logs.sessions.cwd("codex"), Some(a));
         assert_eq!(logs.status.read().unwrap().readers["codex"].read, 1);
         fs::remove_dir(tmp).unwrap();
-        logs.poll(&mut native, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut saved);
+        logs.poll(&mut native, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut saved, 0.0);
         let disk = || {
             let mut saved: Map<String, Value> = serde_json::from_slice(&fs::read(&logs.state_path).unwrap()).unwrap();
             saved.remove(OUTBOX);
@@ -730,6 +748,30 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Msg::Event(Event { kind: Kind::Reader { read: 2, unreadable: 0, .. }, .. }))));
         logs.report();
         assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_chat_copied_from_another_device_starts_when_kairos_did() {
+        let (base, a, _) = repos("copied");
+        let (logs, rx) = logs(&base);
+        let chats = base.join("projects");
+        fs::create_dir_all(chats.join("p")).unwrap();
+        let mut srcs: [Box<dyn sources::Source>; 1] = [Box::new(sources::claude::Claude::without_t3(vec![chats.clone()]))];
+        let time = |m: u32| chrono::DateTime::parse_from_rfc3339(&format!("2026-12-24T01:{m:02}:00Z")).unwrap().timestamp() as f64;
+        let mut poll = || logs.poll(&mut srcs, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None, time(20));
+        poll();
+        let lines = [10, 19, 21, 30].map(|m| {
+            json!({"type": "user", "message": {"role": "user", "content": "please fix the failing parser test now"}, "timestamp": format!("2026-12-24T01:{m}:00Z"),
+                "origin": {"kind": "human"}, "promptSource": "queued", "entrypoint": "cli", "cwd": a, "sessionId": "s1"}).to_string() + "\n"
+        });
+        fs::write(chats.join("p").join("s1.jsonl"), lines.concat()).unwrap();
+        poll();
+        let sent: Vec<f64> = rx.try_iter().filter_map(|m| match m {
+            Msg::Event(e) if matches!(e.kind, Kind::Prompt { .. }) => Some(e.ts),
+            _ => None,
+        }).collect();
+        assert_eq!(sent, [time(21), time(30)]);
         fs::remove_dir_all(base).unwrap();
     }
 

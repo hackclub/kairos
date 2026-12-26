@@ -71,7 +71,7 @@ objc2-core-foundation = { version = "=0.3.2", default-features = false, features
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
     "std", "CGEventSource", "CGEventTypes", "CGWindow",
 ] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSDate", "NSTimer"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSDate", "NSNotification", "NSOperation", "NSString", "NSTimer"] }
 
 [dev-dependencies]
 chrono-tz = "=0.10.4"

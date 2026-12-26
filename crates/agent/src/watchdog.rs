@@ -61,6 +61,21 @@ pub fn spawn(dir: &Path) {
     }
 }
 
+/// launchd starts kairosd again only after an exit that failed, so the one it started waits here while another runs, and
+/// returns what to exit with. It doesn't take over itself: an update may have put a newer kairosd in its place by then.
+pub fn stand_by(dir: &Path) -> i32 {
+    let mut free = 0;
+    while free < 5 {
+        thread::sleep(Duration::from_secs(1));
+        if dir.join(paths::QUIT_MARKER).exists() {
+            return 0;
+        }
+        free = if instance::running(dir).unwrap_or(true) { 0 } else { free + 1 };
+    }
+    diag!("kairosd: the other one ended, exiting so launchd starts it again");
+    update::RESTART
+}
+
 pub fn run() {
     let dir = paths::data_dir();
     crate::diag::init(&dir);

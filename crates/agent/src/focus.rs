@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kairos_core::alive;
 use kairos_core::event::{App, Class, Event, Kind, Testing};
 
 use crate::browser::BrowserState;
@@ -92,13 +93,14 @@ pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: 
 }
 
 fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded, godot: godot::Handle) {
+    let _worker = crate::stuck::worker("focus reader");
     let mut current: Option<Foreground> = None;
     let mut last: Option<Seen> = None;
     let mut recheck = RECHECK;
     let mut looks = Looks { slow: Vec::new() };
     let mut looked: Option<Foreground> = None;
     loop {
-        match reports.recv_timeout(recheck) {
+        match alive::rest(|| reports.recv_timeout(recheck)) {
             Ok(report) => {
                 current = report;
                 while let Ok(newer) = reports.try_recv() {

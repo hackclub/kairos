@@ -1,4 +1,5 @@
 pub mod account;
+pub mod alive;
 pub mod brand;
 pub mod child;
 pub mod credit;

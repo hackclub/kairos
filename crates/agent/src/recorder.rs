@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
+use kairos_core::alive;
 use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS, TURN_MAX_SECS};
 use kairos_core::event::{input_bits, load_events_with, log_files, Class, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
@@ -96,9 +97,13 @@ impl Pauses {
         }
     }
 
+    fn at(&self, at: f64) -> Option<(f64, f64)> {
+        self.0.iter().find(|p| p.0 <= at && at < p.1).copied()
+    }
+
     /// When the pause that covers `at` began.
     fn covering(&self, at: f64) -> Option<f64> {
-        self.0.iter().find(|p| p.0 <= at && at < p.1).map(|p| p.0)
+        self.at(at).map(|p| p.0)
     }
 }
 
@@ -271,6 +276,11 @@ fn describe(e: &Event) -> String {
         s.push_str(&format!(" harness={h}"));
     }
     s
+}
+
+/// When the pause that covers `at`, a time near the end of the log, was set to end.
+pub fn pause_end(dir: &Path, at: f64) -> Option<f64> {
+    load_startup(dir, Local::now().date_naive()).1.at(at).map(|p| p.1)
 }
 
 impl Recorder {
@@ -646,10 +656,11 @@ impl Recorder {
     }
 
     pub fn run(mut self, backends: Backends, rx: Receiver<Msg>) -> Result<()> {
+        let _worker = crate::stuck::worker("recorder");
         self.started();
         self.set_backends(&backends);
         loop {
-            let msg = rx.recv_timeout(self.next_wake());
+            let msg = alive::rest(|| rx.recv_timeout(self.next_wake()));
             self.looked(now(), machine::clocks());
             match msg {
                 Ok(msg) => {

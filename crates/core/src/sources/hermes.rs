@@ -409,6 +409,7 @@ fn remade(c: &Connection, after: i64) -> bool {
 }
 
 fn open(db: &Path) -> Option<Connection> {
+    crate::alive::moved();
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     c.busy_timeout(Duration::from_secs(5)).ok()?;
     Some(c)

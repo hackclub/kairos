@@ -80,6 +80,7 @@ impl State {
             .filter_entry(|e| e.depth() == 0 || !(IGNORED_DIRS.iter().any(|d| e.file_name() == *d) || ex.covers(e.path())));
         let mut refused = false;
         for entry in walk {
+            kairos_core::alive::moved();
             let entry = match entry {
                 Ok(e) if e.file_type().is_dir() => e,
                 Ok(_) => continue,
@@ -614,8 +615,9 @@ pub fn spawn(
         let mut pending: HashMap<PathBuf, (String, Saves)> = HashMap::new();
         let mut first: Option<Instant> = None;
         let mut last = Instant::now();
+        let _worker = crate::stuck::worker("file watcher");
         loop {
-            let msg = rx.recv_timeout(Duration::from_millis(500));
+            let msg = kairos_core::alive::rest(|| rx.recv_timeout(Duration::from_millis(500)));
             let latest = excluded.current();
             if !Arc::ptr_eq(&latest, &ex) {
                 ex = latest;

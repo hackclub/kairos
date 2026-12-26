@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::icon;
 use super::menu::{Action, Item};
@@ -98,8 +98,12 @@ fn route_events(ctrl: &Arc<Controller>) {
         Some(action) => ctrl.act(action),
         None => diag!("kairosd: unknown tray menu id {:?}", e.id.as_ref()),
     }));
-    // Without a handler these pile up in a channel nobody reads.
-    TrayIconEvent::set_event_handler(Some(|_| {}));
+    // Either button opens the menu, on Windows when it's let go. Without a handler these pile up in a channel nobody reads.
+    let opens = if cfg!(windows) { MouseButtonState::Up } else { MouseButtonState::Down };
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| match e {
+        TrayIconEvent::Click { button: MouseButton::Left | MouseButton::Right, button_state, .. } if button_state == opens => crate::off::opened(),
+        _ => {}
+    }));
 }
 
 #[cfg(windows)]
@@ -147,13 +151,23 @@ pub fn run(ctrl: Arc<Controller>) -> Result<()> {
     use anyhow::anyhow;
     use block2::RcBlock;
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use objc2_foundation::NSTimer;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationWillTerminateNotification};
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSTimer};
 
     let mtm = MainThreadMarker::new().ok_or_else(|| anyhow!("the tray needs the main thread"))?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     route_events(&ctrl);
+    let quit = RcBlock::new(|_: NonNull<NSNotification>| crate::stop::told_to_quit());
+    // SAFETY: the block captures nothing, and with no queue it runs on the thread that posts, which is this one.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationWillTerminateNotification),
+            None,
+            None,
+            &quit,
+        );
+    }
 
     // The icon is created from inside the running loop (tray-icon asks for that).
     let tray: RefCell<Option<Tray>> = RefCell::new(None);

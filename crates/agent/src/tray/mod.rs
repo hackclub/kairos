@@ -56,11 +56,14 @@ impl Controller {
     pub fn view(&self) -> View {
         let mut s = self.status.read().map(|g| g.clone()).unwrap_or_default();
         s.frames = crate::frames::page_url(&self.dir).is_some();
+        s.was_off = crate::off::told();
         let now = now();
         View { items: menu_model(&s, now), tooltip: tooltip(&s), paused: is_paused(&s, now) }
     }
 
     pub fn act(self: &Arc<Self>, action: Action) {
+        // Not every Linux panel says when it opens the menu.
+        crate::off::opened();
         match action {
             Action::OpenDashboard => open::url(&format!("{}/me", self.server())),
             Action::OpenFrames => {

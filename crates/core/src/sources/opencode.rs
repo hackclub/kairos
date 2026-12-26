@@ -964,6 +964,7 @@ impl OpenCode {
         let updated = if whole { schema.baseline(c)?.1 } else { None };
         let mut result = Ok(());
         for session in schema.touched(c, self.cursor, (!whole).then_some(self.cursor - RECENT_MS))? {
+            crate::alive::moved();
             if let Err(e) = self.session(c, schema, session, since, out) {
                 // A locked database would make every session wait for the same timeout.
                 if matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
@@ -980,6 +981,7 @@ impl OpenCode {
 }
 
 pub(crate) fn open(db: &Path) -> Option<Connection> {
+    crate::alive::moved();
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     c.busy_timeout(Duration::from_secs(2)).ok()?;
     Some(c)
