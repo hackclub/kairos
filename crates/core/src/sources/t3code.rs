@@ -199,6 +199,10 @@ const ITEMS: &str = "
     LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(i.payload_json, '$.messageId')
     WHERE ?1 IS NULL OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?1";
 
+const ASKED: &str = "
+    SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                   WHERE status = 'resolved' AND json_extract(payload_json, '$.nativeRequestRef.nativeId') = ?1)";
+
 // A new session's id reaches T3 Code's store a moment after Claude Code writes the first prompt down.
 const WAIT: Duration = Duration::from_millis(500);
 const TRIES: usize = 4;
@@ -286,6 +290,23 @@ impl T3Code {
             }
         }
         Some(true)
+    }
+
+    /// Whether T3 Code asked the person to approve the tool call `call` and they answered. `None` when its store can't say.
+    pub fn asked(&self, call: &str) -> Option<bool> {
+        let known = |db: &PathBuf| -> rusqlite::Result<bool> {
+            let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            conn.busy_timeout(Duration::from_millis(250))?;
+            conn.query_row(ASKED, [call], |r| r.get(0))
+        };
+        let mut answer = None;
+        for db in self.dbs.iter().filter(|db| db.exists()) {
+            if known(db).ok()? {
+                return Some(true);
+            }
+            answer = Some(false);
+        }
+        answer
     }
 
     fn running(&self) -> bool {
@@ -547,6 +568,14 @@ pub(crate) mod tests {
             let fields = if by.is_empty() { String::new() } else { format!(r#","createdBy":"{by}","creationSource":"{source}""#) };
             let payload = format!(r#"{{"id":"{message}","role":"user","text":"hi"{fields}{extra}}}"#);
             self.conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?1, ?2)", [&message, &payload]).unwrap();
+        }
+
+        pub(crate) fn request(&self, call: &str, status: &str) {
+            self.conn
+                .execute_batch("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, status TEXT NOT NULL, payload_json TEXT NOT NULL)")
+                .unwrap();
+            let payload = serde_json::json!({ "nativeRequestRef": { "driver": "claudeAgent", "nativeId": call, "strength": "strong" } }).to_string();
+            self.conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('request-' || ?1, ?2, ?3)", [call, status, &payload]).unwrap();
         }
 
         fn typed(&self, session: &str, after: Option<u32>, at: u32) -> Option<bool> {
