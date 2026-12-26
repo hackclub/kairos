@@ -680,6 +680,7 @@ fn heartbeats(ctx: &Ctx, body: &[u8], req: &Req, via: Via) -> Resp {
         user_agent: req.user_agent.map(str::to_string),
         machine_name: req.machine_name.map(str::to_string),
         timezone: req.timezone.map(str::to_string),
+        to: None,
         body: body.to_vec(),
     });
     Resp::json(202, &serde_json::json!({ "responses": responses }))
@@ -1493,9 +1494,9 @@ mod tests {
         assert_eq!(queued.len(), 2, "only what was accepted");
         assert_eq!(
             queued[0],
-            Entry { bulk: true, user_agent: ua.clone(), machine_name: Some("laptop".into()), timezone: Some("Europe/Berlin".into()), body: beats.to_vec() }
+            Entry { bulk: true, user_agent: ua.clone(), machine_name: Some("laptop".into()), timezone: Some("Europe/Berlin".into()), to: None, body: beats.to_vec() }
         );
-        assert_eq!(queued[1], Entry { bulk: false, user_agent: ua, machine_name: None, timezone: None, body: br#"{"time":5}"#.to_vec() });
+        assert_eq!(queued[1], Entry { bulk: false, user_agent: ua, machine_name: None, timezone: None, to: None, body: br#"{"time":5}"#.to_vec() });
         assert!(ctx.shadow.nudged(), "wakatime-cli just ran, so the shadow runs too");
     }
 
