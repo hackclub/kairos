@@ -16,8 +16,18 @@ const SIGN_IN: i32 = 10;
 /// One that fails this soon never showed anything.
 const AT_ONCE: Duration = Duration::from_secs(3);
 
-/// Whether the kairos-app written at that time runs here. None while that is being tried.
-static TRIED: Mutex<Option<(SystemTime, Option<bool>)>> = Mutex::new(None);
+/// An app that didn't start is tried again this much later: the desktop may not have been ready.
+const AGAIN: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tried {
+    Now,
+    Works,
+    Failed(Instant),
+}
+
+/// How the kairos-app written at that time did here.
+static TRIED: Mutex<Option<(SystemTime, Tried)>> = Mutex::new(None);
 
 fn path() -> Option<PathBuf> {
     let name = if cfg!(windows) { "kairos-app.exe" } else { "kairos-app" };
@@ -32,13 +42,16 @@ fn written(app: &Path) -> Option<SystemTime> {
 pub fn works() -> bool {
     let Some((app, at)) = path().and_then(|p| Some((p.clone(), written(&p)?))) else { return false };
     let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, works)) = tried.filter(|t| t.0 == at) {
-        return works == Some(true);
+    match tried.filter(|t| t.0 == at) {
+        Some((_, Tried::Works)) => return true,
+        Some((_, Tried::Now)) => return false,
+        Some((_, Tried::Failed(when))) if when.elapsed() < AGAIN => return false,
+        _ => *tried = Some((at, Tried::Now)),
     }
-    *tried = Some((at, None));
+    drop(tried);
     // On its own thread: the first start of a new program can wait on a virus scan.
     std::thread::spawn(move || {
-        let ran = crate::update::quiet(Command::new(&app).arg("--version")).stderr(Stdio::null()).status();
+        let ran = command(&app).arg("check").status();
         if !matches!(&ran, Ok(s) if s.success()) {
             diag!("kairosd: kairos-app doesn't run here: {ran:?}");
         }
@@ -50,7 +63,7 @@ pub fn works() -> bool {
 fn settle(at: SystemTime, works: bool) {
     let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
     if tried.is_some_and(|t| t.0 == at) {
-        *tried = Some((at, Some(works)));
+        *tried = Some((at, if works { Tried::Works } else { Tried::Failed(Instant::now()) }));
     }
 }
 
@@ -106,7 +119,10 @@ fn command(app: &Path) -> Command {
     let mut cmd = Command::new(app);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    // Elsewhere why it couldn't start goes to kairosd's log. On Windows kairosd has no such output to pass on.
+    #[cfg(windows)]
+    cmd.stderr(Stdio::null());
     cmd
 }
 

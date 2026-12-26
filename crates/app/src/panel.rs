@@ -254,7 +254,7 @@ fn show(p: &Panel, day: &Day, status: Option<&Status>) {
     p.set_dial(draw::dial(day, now(), None, cell));
 }
 
-fn select_backend() -> Result<()> {
+pub fn select_backend() -> Result<()> {
     let select = slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into());
     let select = select.with_winit_window_attributes_hook(|a| {
         #[cfg(windows)]
