@@ -27,15 +27,17 @@ echo "     Spotlight finds: $(mdfind "kMDItemCFBundleIdentifier == $id")"
 
 old=$(pgrep -x kairos-app); latest 0.1.68; wait_for 60 0.1.68/0.1.68 all; is "update with the window open" "$(all)" 0.1.68/0.1.68
 sleep 8; is "the window stays" "$(pgrep -x kairos-app)" "$old"; shot window-after-update; tcc "replacing it while open"
-kill "$old"; sleep 1; open -b $id; sleep 4; new=$(pgrep -x kairos-app); is "the next one is the new file" "$(ps -o comm= -p "${new:-0}")" "$app"
-is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; kill $new
+open -b $id; sleep 4; new=$(pgrep -x kairos-app); is "opening Kairos closes it and opens the new one" "$([ "$new" != "$old" ] && ps -o comm= -p "${new:-0}")" "$app"; shot window-new
+open -b $id; sleep 3; is "once more leaves that one" "$(pgrep -x kairos-app)" "$new"
+is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; pkill -x kairos-app
 is "nothing is left over" "$(ls "$bin" | grep -c old)" 0
 
 latest 0.1.69; wait_for 60 0.1.69/0.1.69 all; is "a broken update goes in" "$(all)" 0.1.69/0.1.69
 wait_for 150 0.1.68/0.1.68 all; is "and all three come back" "$(all)" 0.1.68/0.1.68; tcc "putting it back"
 is "the app that came back is whole" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; open -b $id; sleep 4; is "and opens" "$(windows)" 1; pkill -x kairos-app
 
-latest 0.1.68; rm -rf "$bundle"; "$bin/kairos" update; is "kairos update brings a deleted app back" "$(all)" 0.1.68/0.1.68
+latest 0.1.68; mkdir -p "$out/trash"; mv "$bundle" "$out/trash/"; pkill -x kairosd; sleep 30; is "an app moved to the Trash stays there" "$(all)" 0.1.68/
+"$bin/kairos" update; is "until kairos update" "$(all)" 0.1.68/0.1.68
 "$bin/kairos" doctor | grep -E '^kairos'
 open -b $id; sleep 3; "$bin/kairos" uninstall; sleep 1; is "uninstall removes everything" "$(windows)/$(ls -d "$bundle" "$bin" 2>/dev/null)" 0/; tcc "removing it"
 

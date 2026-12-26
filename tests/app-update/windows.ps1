@@ -54,9 +54,10 @@ try {
   $old = (Windows)[0].Id
   Latest 0.1.68; WaitFor 90 '0.1.68/0.1.68' { All }; Is 'update with the window open' (All) '0.1.68/0.1.68'
   Start-Sleep 10; Is 'the window stays' (Windows).Id $old; Shot 'window-after-update'
-  Stop-Process -Id $old; Start-Sleep 1; Start-Process $link; Start-Sleep 4
-  Is 'the next one is the new file' (Windows)[0].Path "$dir\kairos-app.exe"
+  Start-Process $link; Start-Sleep 5
+  Is 'opening Kairos closes it and opens the new one' "$((Windows).Count) $((Windows).Path) $((Windows).Id -ne $old)" "1 $dir\kairos-app.exe True"; Shot 'window-new'
   $open = (Windows)[0].Id
+  Start-Process $link; Start-Sleep 3; Is 'once more leaves that one' (Windows).Id $open
 
   Latest 0.1.69; WaitFor 90 '0.1.69/0.1.69' { All }; Is 'a broken update goes in, with the window open again' (All) '0.1.69/0.1.69'
   WaitFor 180 '0.1.68/0.1.68' { All }; Is 'and all three come back' (All) '0.1.68/0.1.68'
@@ -65,7 +66,8 @@ try {
   Stop-Process -Id $open
 
   Latest 0.1.68; Start-Sleep 1; Remove-Item "$dir\kairos-app.exe"
-  & "$dir\kairos.exe" update; Is 'kairos update brings a deleted app back' (All) '0.1.68/0.1.68'
+  Get-Process kairosd | Stop-Process -Force; Start-Sleep 1; & "$dir\kairos.exe" start; Start-Sleep 20; Is 'a deleted app stays deleted' (All) '0.1.68/'
+  & "$dir\kairos.exe" update; Is 'until kairos update' (All) '0.1.68/0.1.68'
   & "$dir\kairos.exe" doctor | Select-String '^kairos'
   Get-Content "$data\kairosd.log" | Where-Object { $_ -notmatch 'wakatime-cli' } | Select-Object -Last 60 | Set-Content "$Out\kairosd.log"
 

@@ -43,13 +43,11 @@ release() {
         tool="$out/kairos-release-old$ext"
     fi
     if [ "${target%%-*}" = macos ]; then
-        [ ! -f "$dir/kairos-app" ] || sh "$src/packaging/macos-app.sh" bundle "$dir"
-        if [ -n "${MACOS_SIGN_P12:-}" ]; then
-            sh "$repo/packaging/macos-sign.sh" "$dir"
-        elif [ -d "$dir/Kairos.app" ]; then
+        if [ -f "$dir/kairos-app" ]; then
+            sh "$src/packaging/macos-app.sh" bundle "$dir"
             codesign --force --sign - --identifier dev.obayy.kairos.app "$dir/Kairos.app"
+            sh "$src/packaging/macos-app.sh" archive "$dir"
         fi
-        [ ! -d "$dir/Kairos.app" ] || sh "$src/packaging/macos-app.sh" archive "$dir"
     fi
     "$tool" sign --dist "$dist" --version "$v"
 }
