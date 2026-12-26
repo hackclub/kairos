@@ -105,7 +105,7 @@ pub const ALL: &[Harness] = &[
         id: "codex",
         source: Source::Npm("@openai/codex"),
         bin: "codex",
-        stores: &[".codex/sessions"],
+        stores: &[".codex/sessions", ".codex/history.jsonl"],
         state: &[".codex"],
         // It looks for a newer version in the background and offers it the next time it opens.
         first_run: &[(&["Trust and continue"], &[ENTER]), (&["Update available", "esc skip"], &[ESC])],
