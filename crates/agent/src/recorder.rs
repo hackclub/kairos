@@ -8,6 +8,7 @@ use chrono::{Local, NaiveDate, TimeZone};
 use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS, TURN_MAX_SECS};
 use kairos_core::event::{input_bits, load_events_with, log_files, Class, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
+use kairos_core::project::renames;
 
 use crate::diag::diag;
 use crate::log::Log;
@@ -159,12 +160,13 @@ impl Today {
         let start = midnight(self.date);
         let mut secs = 0.0;
         let mut projects: BTreeMap<String, f64> = BTreeMap::new();
-        for c in Rule::CURRENT.apply(&self.events) {
+        let renames = renames(&self.events);
+        for c in Rule::CURRENT.apply_renamed(&self.events, &[], &renames) {
             if c.end > start {
                 let counted = c.end - c.start.max(start);
                 secs += counted;
                 if let Some(p) = c.project {
-                    *projects.entry(p).or_default() += counted;
+                    *projects.entry(renames.get(&p).cloned().unwrap_or(p)).or_default() += counted;
                 }
             }
         }
@@ -711,6 +713,27 @@ mod tests {
         assert_eq!(day.credited_secs(), 120.0, "the terminal in front since before midnight");
         assert_eq!(day.by_project, [("o/r".to_string(), 120.0)]);
         assert_eq!(day.events.len(), 5, "the day before yesterday is let go");
+    }
+
+    #[test]
+    fn a_project_renamed_today_is_listed_once() {
+        let today = Local::now().date_naive();
+        let m = midnight(today);
+        let ev = |ts: f64, project: &str, kind: Kind| Event::new(m + ts, Some(project.into()), kind);
+        let editor = || Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None };
+        let present = |ts: f64| Event::new(m + ts, None, Kind::Present { input: Some(input_bits(m + ts, &[m + ts - 30.0])), keys: None, injected: None });
+        let mut day = Today::from_events(
+            today,
+            vec![
+                ev(0.0, "game", editor()),
+                present(60.0),
+                ev(60.0, "ada/game", Kind::ProjectAlias { from: "game".into() }),
+                ev(60.0, "ada/game", editor()),
+                present(120.0),
+            ],
+        );
+        assert_eq!(day.credited_secs(), 120.0);
+        assert_eq!(day.by_project, [("ada/game".to_string(), 120.0)]);
     }
 
     fn recorder(name: &str) -> (Recorder, TestDir) {

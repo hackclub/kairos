@@ -1,9 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::credit::Renames;
+use crate::event::{Event, Kind};
 use crate::remote::home_of;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -439,9 +442,47 @@ pub fn normalize_remote(url: &str) -> Option<String> {
     }
 }
 
+/// Each old id in `events` and the one it goes by now, as the server has them.
+pub fn renames(events: &[Event]) -> Renames {
+    let mut moves: Vec<(f64, &str, &str)> = events
+        .iter()
+        .filter_map(|e| match (&e.kind, &e.project) {
+            (Kind::ProjectAlias { from }, Some(to)) if from != to => Some((e.ts, from.as_str(), to.as_str())),
+            _ => None,
+        })
+        .collect();
+    moves.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut parent: HashMap<&str, &str> = HashMap::new();
+    for (_, from, to) in moves {
+        parent.remove(to);
+        parent.insert(from, to);
+    }
+    let end = |id| {
+        let (mut cur, mut seen) = (id, HashSet::from([id]));
+        while let Some(&next) = parent.get(cur).filter(|n| seen.insert(**n)) {
+            cur = next;
+        }
+        cur
+    };
+    parent.keys().map(|&id| (id.to_string(), end(id).to_string())).filter(|(id, to)| id != to).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rename_follows_to_the_newest_name_and_back() {
+        let moved = |moves: &[(&str, &str)]| {
+            let ev: Vec<Event> =
+                moves.iter().enumerate().map(|(i, (from, to))| Event::new(i as f64, Some((*to).into()), Kind::ProjectAlias { from: (*from).into() })).collect();
+            renames(&ev)
+        };
+        let is = |pairs: &[(&str, &str)]| pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Renames>();
+        assert_eq!(moved(&[("a", "b"), ("b", "c")]), is(&[("a", "c"), ("b", "c")]));
+        assert_eq!(moved(&[("a", "b"), ("b", "a")]), is(&[("b", "a")]));
+        assert_eq!(moved(&[("a", "a")]), is(&[]));
+    }
 
     #[test]
     fn tool_installs_are_not_own_folders() {
