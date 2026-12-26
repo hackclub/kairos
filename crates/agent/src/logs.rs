@@ -434,7 +434,7 @@ pub fn spawn(
 ) {
     let first = state_path.parent().and_then(first_ran).unwrap_or_else(now);
     reader("logs", move || {
-        crate::stuck::worker("agent reader");
+        let _worker = crate::stuck::worker("agent reader");
         let mut srcs = sources::all();
         srcs.extend(crate::remote::readers());
         let mut state: Map<String, Value> = fs::read_to_string(&state_path)
@@ -465,7 +465,7 @@ pub fn spawn(
         if cfg!(windows) {
             let logs = logs.clone();
             reader("logs-wsl", move || {
-                crate::stuck::worker("WSL reader");
+                let _worker = crate::stuck::worker("WSL reader");
                 logs.run(Vec::new(), Some(crate::wsl::Readers::new(logs.state_path.with_file_name("wsl"))), saved, first);
             });
         }

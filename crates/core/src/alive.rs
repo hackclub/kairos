@@ -21,11 +21,16 @@ pub fn moved() {
     }
 }
 
-/// Runs `wait`, which ends by itself or may take as long as it likes, like the pause between two rounds.
-pub fn rest<T>(wait: impl FnOnce() -> T) -> T {
+/// This thread is through with its work, which is a wait without an end.
+pub fn ended() {
     if let Some(s) = SIGNS.get() {
         s.fetch_or(WAITING, Ordering::Relaxed);
     }
+}
+
+/// Runs `wait`, which ends by itself or may take as long as it likes, like the pause between two rounds.
+pub fn rest<T>(wait: impl FnOnce() -> T) -> T {
+    ended();
     let got = wait();
     moved();
     got

@@ -656,7 +656,7 @@ impl Recorder {
     }
 
     pub fn run(mut self, backends: Backends, rx: Receiver<Msg>) -> Result<()> {
-        crate::stuck::worker("recorder");
+        let _worker = crate::stuck::worker("recorder");
         self.started();
         self.set_backends(&backends);
         loop {

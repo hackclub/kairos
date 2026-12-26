@@ -181,7 +181,7 @@ pub fn spawn(dir: PathBuf, status: Shared, tx: Sender<Msg>) {
             Ok(c) => c,
             Err(e) => return diag!("kairosd: upload disabled: {e}"),
         };
-        crate::stuck::worker("uploader");
+        let _worker = crate::stuck::worker("uploader");
         let mut wait = FIRST;
         let mut backoff = EVERY;
         let mut halted: Option<Account> = None;

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use kairos_core::alive;
 
-use crate::diag::diag;
 use crate::{now, update};
 
 const LOOK: Duration = Duration::from_secs(60);
@@ -29,14 +28,28 @@ fn test() -> Option<String> {
     cfg!(debug_assertions).then(|| std::env::var(TEST).ok()).flatten()
 }
 
-/// Makes this thread one that is looked after. `name` is for the log.
-pub fn worker(name: &'static str) {
+/// A worker that returns has nothing left to do, like one with no desktop to watch. One that panicked is gone too soon and
+/// counts as stuck.
+#[must_use]
+pub struct Worker(());
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            alive::ended();
+        }
+    }
+}
+
+/// Makes this thread one that is looked after for as long as it keeps what this returns. `name` is for the log.
+pub fn worker(name: &'static str) -> Worker {
     let signs: &'static AtomicU64 = Box::leak(Box::default());
     alive::watch(signs);
     WORKERS.lock().unwrap_or_else(PoisonError::into_inner).push((name, signs));
     while test().is_some_and(|t| t == name) {
         thread::park();
     }
+    Worker(())
 }
 
 /// What each worker's signs were at the last look, and in how many looks in a row it had got no further.
@@ -99,6 +112,20 @@ mod tests {
         // Another worker that comes along in the meantime changes nothing.
         assert_eq!(looks.stuck(&[1000, 7, 1]), Some(1));
         assert_eq!(looks.stuck(&[1001, 8, 1]), None, "it came back after all");
+    }
+
+    #[test]
+    fn a_worker_that_is_done_is_not_stuck_and_one_that_panicked_is() {
+        let _ = thread::spawn(|| drop(worker("test done"))).join();
+        let _ = thread::spawn(|| {
+            let _worker = worker("test panicked");
+            panic!("on purpose");
+        })
+        .join();
+        let workers = WORKERS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let waits = |name: &str| alive::waiting(workers.iter().find(|w| w.0 == name).unwrap().1.load(Ordering::Relaxed));
+        assert!(waits("test done"));
+        assert!(!waits("test panicked"));
     }
 
     #[test]
