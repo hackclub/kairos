@@ -29,7 +29,7 @@ echo "     in the Dock as: $(osascript -e 'tell application "System Events" to g
 old=$(pgrep -x kairos-app); latest 0.1.68; wait_for 60 0.1.68/0.1.68 all; is "update with the window open" "$(all)" 0.1.68/0.1.68
 sleep 8; is "the window stays" "$(pgrep -x kairos-app)/$(on_screen)" "${old:-none}/1"; shot window-after-update; tcc "replacing it while open"
 open -b $id; sleep 4; new=$(pgrep -x kairos-app); is "opening Kairos closes it and opens the new one" "$([ "$new" != "$old" ] && ps -o comm= -p "${new:-0}")" "$app"; shot window-new
-open -b $id; sleep 3; is "once more leaves that one" "$(pgrep -x kairos-app)" "$new"; processes
+for how in "-b $id" "$bundle"; do open $how; sleep 4; is "once more leaves that one" "$(pgrep -x kairos-app)/$(on_screen)" "$new/1"; done; processes
 is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; pkill -x kairos-app
 is "nothing is left over" "$(ls "$bin" | grep -c old)" 0
 
@@ -38,8 +38,8 @@ wait_for 150 0.1.68/0.1.68 all; is "and all three come back" "$(all)" 0.1.68/0.1
 is "the app that came back is whole" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; open -b $id; sleep 4; is "and opens" "$(windows)/$(on_screen)" 1/1; pkill -x kairos-app
 
 "$app" panel 760 0 30 24 & panel=$!
-echo "     the panel is, every quarter of a second: $(for i in $(seq 12); do lsappinfo info -only ApplicationType $panel | cut -d '"' -f 4; sleep .25; done | uniq -c | xargs)"; shot panel
-open -b $id; sleep 4; echo "     opening Kairos over the panel gives $(on_screen) window(s):"; processes; shot over-panel; pkill -x kairos-app
+for i in $(seq 60); do lsappinfo info -only ApplicationType $panel | cut -d '"' -f 4; done | uniq -c | xargs > "$out/panel.log"; is "the panel stays off the Dock" "$(grep -c Foreground "$out/panel.log")" 0; cat "$out/panel.log"
+open -b $id; sleep 5; is "opening Kairos over the panel opens the window" "$(pgrep -x kairos-app | wc -l | xargs) $(kill -0 $panel 2>/dev/null && echo panel)" "1 "; shot over-panel; pkill -x kairos-app
 
 latest 0.1.68; mkdir -p "$out/trash"; mv "$bundle" "$out/trash/"; pkill -x kairosd; sleep 30; is "an app moved to the Trash stays there" "$(all)" 0.1.68/
 "$bin/kairos" update; is "until kairos update" "$(all)" 0.1.68/0.1.68

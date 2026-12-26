@@ -1,6 +1,4 @@
 use std::cell::Cell;
-use std::path::PathBuf;
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
@@ -8,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use chrono::Local;
-use kairos_core::{paths, update};
+use kairos_core::paths;
 use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 
@@ -69,11 +67,6 @@ fn place(icon: Anchor, screen: Rect, w: i32, h: i32, margin: i32) -> (i32, i32) 
     (x, y.min(screen.y + screen.h - h - margin).max(screen.y + margin))
 }
 
-/// After an update this may still be the version before, from a file that is gone.
-fn installed() -> Option<PathBuf> {
-    Some(update::app_exe(&paths::install_dir()?, update::current_target()?)).filter(|p| p.is_file())
-}
-
 pub enum Left {
     Closed,
     ToSignIn,
@@ -91,6 +84,8 @@ pub fn run(args: &[String]) -> Result<Left> {
     if lock.touched_since(clicked - SAME_CLICK) {
         return Ok(Left::Closed);
     }
+    #[cfg(target_os = "macos")]
+    crate::mac::stay_off_the_dock();
     select_backend()?;
     let panel = Panel::new()?;
     let api = Api::new()?;
@@ -115,9 +110,7 @@ pub fn run(args: &[String]) -> Result<Left> {
     panel.on_open({
         let close = close.clone();
         move || {
-            if let Some(app) = installed().or_else(|| std::env::current_exe().ok()) {
-                let _ = Command::new(app).spawn();
-            }
+            crate::open();
             close();
         }
     });
@@ -140,6 +133,11 @@ pub fn run(args: &[String]) -> Result<Left> {
         let (close, focused, left, weak) = (close.clone(), focused.clone(), left.clone(), panel.as_weak());
         let mut again = true;
         move || {
+            #[cfg(target_os = "macos")]
+            if crate::mac::opened_again() {
+                crate::open();
+                return close();
+            }
             let asked = single::asked(TOGGLE);
             if opened.elapsed() < DOUBLE_CLICK {
                 return;

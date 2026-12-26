@@ -6,6 +6,8 @@
 mod api;
 mod data;
 mod draw;
+#[cfg(target_os = "macos")]
+mod mac;
 mod panel;
 mod settings;
 mod single;
@@ -13,8 +15,10 @@ mod tools;
 mod view;
 mod window;
 
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use kairos_core::{paths, update};
 
 slint::include_modules!();
 
@@ -23,6 +27,15 @@ const SIGN_IN: u8 = 10;
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Opens the installed Kairos. After an update this may still be the version before, from a file that is gone.
+fn open() {
+    let installed = || Some(update::app_exe(&paths::install_dir()?, update::current_target()?)).filter(|p| p.is_file());
+    let Some(app) = installed().or_else(|| std::env::current_exe().ok()) else { return };
+    if let Ok(mut child) = Command::new(app).spawn() {
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 fn main() -> ExitCode {

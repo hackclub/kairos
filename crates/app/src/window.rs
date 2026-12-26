@@ -122,6 +122,10 @@ pub fn run() -> Result<()> {
         let weak = app.as_weak();
         let mut lock = Some(lock);
         move || {
+            #[cfg(target_os = "macos")]
+            if crate::mac::opened_again() {
+                crate::open();
+            }
             // Still empty while it is being written.
             let Some(version) = single::read(SHOW).filter(|v| !v.is_empty()) else { return };
             let Some(app) = weak.upgrade() else { return };
