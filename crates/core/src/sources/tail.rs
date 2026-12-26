@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use walkdir::WalkDir;
 
 use super::Health;
+use crate::alive;
 
 const MAX_READ: u64 = if cfg!(test) { 1024 * 1024 } else { 64 * 1024 * 1024 };
 // While the OS reports changes, every root is still listed this often, for anything it didn't report.
@@ -457,6 +458,7 @@ impl Tail {
         let listed: HashSet<PathBuf> = if self.walked { files.iter().cloned().collect() } else { HashSet::new() };
         let since = if self.walked { self.since } else { self.polled };
         for path in files {
+            alive::moved();
             // Never a size from a folder listing: on Windows it lags while the writer keeps the file open, and a size
             // below the offset reads as a rewrite, so the whole file would be read again.
             let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
@@ -517,6 +519,7 @@ impl Tail {
             self.again.remove(&path);
             let mut pos = 0;
             for raw in buf[..=end].split_inclusive(|&b| b == b'\n') {
+                alive::moved();
                 let at = off + pos as u64;
                 pos += raw.len();
                 let text = String::from_utf8_lossy(raw);

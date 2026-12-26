@@ -300,6 +300,7 @@ pub struct Cursor {
 }
 
 fn open(db: &Path) -> Option<Connection> {
+    crate::alive::moved();
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     c.busy_timeout(Duration::from_millis(500)).ok()?;
     Some(c)

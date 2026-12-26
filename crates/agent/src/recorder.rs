@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, NaiveDate, TimeZone};
+use kairos_core::alive;
 use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS, TURN_MAX_SECS};
 use kairos_core::event::{input_bits, load_events_with, log_files, Class, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
@@ -646,10 +647,11 @@ impl Recorder {
     }
 
     pub fn run(mut self, backends: Backends, rx: Receiver<Msg>) -> Result<()> {
+        crate::stuck::worker("recorder");
         self.started();
         self.set_backends(&backends);
         loop {
-            let msg = rx.recv_timeout(self.next_wake());
+            let msg = alive::rest(|| rx.recv_timeout(self.next_wake()));
             self.looked(now(), machine::clocks());
             match msg {
                 Ok(msg) => {

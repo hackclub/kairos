@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kairos_core::child;
+use kairos_core::{alive, child};
 use kairos_core::event::{Event, FileChange, Kind, Via, MAX_CHANGES, MAX_PATH_LEN};
 use kairos_core::sources::wsl::{distro_root, windows_path};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -381,6 +381,7 @@ impl Git {
     }
 
     fn run_with<S: Sink>(&self, root: Option<&Path>, args: &[&str], input: Option<Vec<u8>>, sink: S) -> Result<S, Fail> {
+        alive::moved();
         let started = Instant::now();
         let out = self.run_inner(root, args, input, sink);
         crate::slow::note("git", args.first().copied().unwrap_or(""), started);
@@ -1149,6 +1150,7 @@ fn plain(p: PathBuf) -> PathBuf {
 
 pub fn spawn(rx: Receiver<Cmd>, tx_self: Sender<Cmd>, out: Sender<Msg>, dir: PathBuf, excluded: Arc<Excluded>) {
     let _ = thread::Builder::new().name("git".into()).spawn(move || {
+        crate::stuck::worker("git reader");
         let mut engine = Engine::new(Git::default(), dir.join(STATE_FILE), excluded);
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
@@ -1170,7 +1172,7 @@ pub fn spawn(rx: Receiver<Cmd>, tx_self: Sender<Cmd>, out: Sender<Msg>, dir: Pat
         };
         watch(engine.restore(Instant::now(), now()), &mut watcher);
         loop {
-            match rx.recv_timeout(TICK) {
+            match alive::rest(|| rx.recv_timeout(TICK)) {
                 Ok(Cmd::Root(root, id)) => watch(engine.register(plain(root), id, Instant::now(), now()), &mut watcher),
                 Ok(Cmd::Activity(root)) => engine.activity(&plain(root)),
                 Ok(Cmd::Fs(paths)) => engine.touched(&paths, Instant::now()),

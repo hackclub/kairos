@@ -1,11 +1,12 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-pub struct Instance(#[allow(dead_code)] File);
+pub struct Instance(File);
 
 const INSTANCE: &str = "kairosd.lock";
 const WATCHDOG: &str = "kairosd-watchdog.lock";
@@ -48,6 +49,20 @@ fn within(wait: Duration, mut try_once: impl FnMut() -> Result<Option<Instance>>
 
 pub fn acquire_within(dir: &Path, wait: Duration) -> Result<Option<Instance>> {
     within(wait, || acquire(dir))
+}
+
+static HELD: Mutex<Option<Instance>> = Mutex::new(None);
+
+/// For as long as this process runs, or until `let_go`.
+pub fn hold(instance: Instance) {
+    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(instance);
+}
+
+/// A process with a thread that a driver holds stays around after it exits, and so would its lock.
+pub fn let_go() {
+    if let Some(Instance(file)) = HELD.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let _ = file.unlock();
+    }
 }
 
 /// The watchdog's own lock, so one runs per user.

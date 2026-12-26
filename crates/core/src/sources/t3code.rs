@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::antigravity;
 use super::tail::real;
+use crate::alive;
 use crate::event::{App, Kind, SentFrom};
 
 // T3 Code runs Claude Code, Codex, Pi and Antigravity, so the transcript shows one kind of prompt whether a
@@ -280,6 +281,7 @@ impl T3Code {
     /// Whether no message T3 Code has is called `id`. `None` when its store can't say.
     pub fn lacks(&self, id: &str) -> Option<bool> {
         let known = |db: &PathBuf| -> rusqlite::Result<bool> {
+            alive::moved();
             let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
             conn.busy_timeout(Duration::from_millis(250))?;
             conn.query_row("SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id = ?1)", [id], |r| r.get(0))
@@ -295,6 +297,7 @@ impl T3Code {
     /// Whether T3 Code asked the person to approve the tool call `call` and they answered. `None` when its store can't say.
     pub fn asked(&self, call: &str) -> Option<bool> {
         let known = |db: &PathBuf| -> rusqlite::Result<bool> {
+            alive::moved();
             let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
             conn.busy_timeout(Duration::from_millis(250))?;
             conn.query_row(ASKED, [call], |r| r.get(0))
@@ -413,6 +416,7 @@ fn items(db: &Path, session: &str) -> rusqlite::Result<Option<Vec<Item>>> {
 
 // The user messages T3 Code sent into each provider session, or only into `session`.
 fn sessions(db: &Path, session: Option<&str>) -> rusqlite::Result<HashMap<String, Vec<Item>>> {
+    alive::moved();
     let mut out: HashMap<String, Vec<Item>> = HashMap::new();
     if !db.exists() {
         return Ok(out);
