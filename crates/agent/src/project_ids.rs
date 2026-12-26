@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use kairos_core::event::{Event, Kind};
 use kairos_core::exclude::Exclusions;
+use kairos_core::project::named_after_path;
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "project-ids.json";
@@ -37,11 +38,21 @@ fn is_repo(id: &str) -> bool {
 impl ProjectIds {
     pub fn load(dir: &Path) -> ProjectIds {
         let path = dir.join(FILE);
-        let roots = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut roots: HashMap<String, Seen> = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // Before 0.1.68 a remote that was a Windows folder made its whole path the id, and an alias would send it again.
+        roots.retain(|_, s| !s.id.contains('\\'));
         ProjectIds { path, roots, told: HashSet::new() }
     }
 
     /// A repo id never gives way to a bare folder name: that only happens when the remote can't be read for a moment, or was removed.
+    /// `root`'s remote is the folder `remote`. An id made from that path is dropped without a word.
+    pub fn drop_path(&mut self, root: &Path, remote: &str) {
+        let key = root.to_string_lossy();
+        if self.roots.get(&*key).is_some_and(|s| named_after_path(&s.id, remote)) {
+            self.roots.remove(&*key);
+        }
+    }
+
     /// The old ids to report, again after a restart until `written` has them.
     pub fn observe(&mut self, root: &Path, id: &str, now: f64) -> Vec<String> {
         let key = root.to_string_lossy().into_owned();

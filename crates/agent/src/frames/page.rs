@@ -304,7 +304,8 @@ fn recent_projects(dir: &Path) -> Vec<String> {
         let Ok(text) = fs::read_to_string(file) else { continue };
         for line in text.lines().rev().filter(|l| l.contains("\"project\":")) {
             if let Ok(Logged { project: Some(p) }) = serde_json::from_str(line) {
-                if seen.insert(p.clone()) {
+                // Before 0.1.68 a project could go by its folder's whole Windows path.
+                if !p.contains('\\') && seen.insert(p.clone()) {
                     out.push(p);
                 }
             }
