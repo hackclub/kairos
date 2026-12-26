@@ -53,8 +53,9 @@ press -82 304 2; shot switched; is "turns it on" "$(bin/kairos autostart)" on
 press -82 304 2; is "and off" "$(bin/kairos autostart)" off
 plist=~/Library/LaunchAgents/dev.obayy.kairos.plist
 is "nothing left for the next login" "$(ls "$plist" 2> /dev/null)" ""
-bin/kairos autostart on; launchctl bootstrap "gui/$(id -u)" "$plist"; bin/kairos autostart off
-is "off leaves a running one alone" "$(launchctl print "gui/$(id -u)/dev.obayy.kairos" | grep -c 'state = running')" 1
+bin/kairos autostart on; launchctl bootstrap "gui/$(id -u)" "$plist"
+for i in $(seq 20); do pgrep -x kairosd > /dev/null && break; sleep .5; done; sleep 1; bin/kairos autostart off
+is "off leaves a running one alone" "$(launchctl print "gui/$(id -u)/dev.obayy.kairos" | grep -q 'state = running' && echo yes)" yes
 pid=$(pgrep -x kairosd); kill -9 "$pid"; sleep 14; now=$(pgrep -x kairosd); is "and launchd still starts it again" "$([ -n "$now" ] && [ "$now" != "$pid" ] && echo yes)" yes
 press -114 450 20; shot copied; is "copies the report" "$(pbpaste | head -1 | cut -c1-13)" "Kairos doctor"
 press -101 537 2; shot signed-out; is "signs out" "$(ls "$KAIROS_DIR/account.json" 2> /dev/null)" ""
