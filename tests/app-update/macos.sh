@@ -39,16 +39,21 @@ is "the app that came back is whole" "$(codesign --verify --strict --deep "$bund
 
 # PROBE
 dock() { screencapture -x -R0,700,1024,68 "$out/shots/$1.png"; }
-sleep 2; dock dock-before
-events() { grep -oE "aevt[^ ,{}]{0,3}|'?(rapp|oapp|odoc|actv)'?" "$1" | uniq -c | xargs; }
-for how in "-b $id" "$bundle"; do
-  AEDebugReceives=1 "$app" panel 760 0 30 24 2> "$out/ae-panel.log" & panel=$!
-  for i in $(seq 25); do dock "dock-$i" & sleep .04; done; wait $(jobs -p | grep -vE "^($web|$panel)$"); lsappinfo info $panel | head -12
-  before=$(wc -c < "$out/ae-panel.log"); open $how; sleep 3; echo "PROBE panel, open $how: $(processes | xargs)"; tail -c +$((before + 1)) "$out/ae-panel.log" | head -60; pkill -x kairos-app; sleep 2
-done
-AEDebugReceives=1 "$app" 2> "$out/ae-window.log" & sleep 5; lsappinfo info $! | head -12; before=$(wc -c < "$out/ae-window.log"); open -b $id
-for i in $(seq 30); do pgrep -x kairos-app | wc -l; sleep .1; done | uniq -c | xargs echo "PROBE window started by itself:"; tail -c +$((before + 1)) "$out/ae-window.log" | head -60; pkill -x kairos-app; sleep 2
-md5 -r "$out"/shots/dock-*.png | awk '{print $1}' | sort | uniq -c
+sleep 4
+for mode in without with; do
+  [ $mode = with ] && export KAIROS_PROBE=1 || unset KAIROS_PROBE
+  dock "dock-$mode-0"; "$app" panel 760 0 30 24 & panel=$!
+  shots=(); for i in $(seq 25); do dock "dock-$mode-$i" & shots+=($!); sleep .04; done
+  for i in $(seq 60); do lsappinfo info -only ApplicationType $panel | cut -d '"' -f 4; done | uniq -c | xargs echo "PROBE dock $mode:"; wait "${shots[@]}"; pkill -x kairos-app; sleep 4
+  for delay in .3 1 2 4 4; do for how in "-b $id" "$bundle"; do
+    AEDebugReceives=1 "$app" panel 760 0 30 24 2> "$out/ae.log" & panel=$!
+    sleep $delay; state=$(lsappinfo info $panel | grep -oE 'in front|!signalled|type="[A-Za-z]*"' | xargs); open $how 2> "$out/open.log"; r=$?; sleep 3
+    echo "PROBE $mode, after $delay s, open $how: exit $r, state [$state], $(grep -c rapp "$out/ae.log") rapp, $(processes | awk '{print $2, $4, $5}' | xargs) $(cat "$out/open.log")"
+    kill -0 $panel 2>/dev/null && { open $how; echo "PROBE   again: exit $?"; sleep 3; echo "PROBE   then $(processes | awk '{print $2, $4, $5}' | xargs)"; }
+    pkill -x kairos-app; sleep 4
+  done; done
+done 2>&1 | grep -v Terminated
+unset KAIROS_PROBE
 
 latest 0.1.68; mkdir -p "$out/trash"; mv "$bundle" "$out/trash/"; pkill -x kairosd; sleep 30; is "an app moved to the Trash stays there" "$(all)" 0.1.68/
 "$bin/kairos" update; is "until kairos update" "$(all)" 0.1.68/0.1.68

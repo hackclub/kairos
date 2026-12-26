@@ -85,7 +85,9 @@ pub fn run(args: &[String]) -> Result<Left> {
         return Ok(Left::Closed);
     }
     #[cfg(target_os = "macos")]
-    crate::mac::stay_off_the_dock();
+    if std::env::var_os("KAIROS_PROBE").is_some() {
+        crate::mac::stay_off_the_dock();
+    }
     select_backend()?;
     let panel = Panel::new()?;
     let api = Api::new()?;
