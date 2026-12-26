@@ -29,8 +29,8 @@ pub fn spawn(tx: Sender<Msg>) {
             thread::sleep(POLL);
             let t = now();
             let next = clocks();
-            if let (Some((awake0, total0)), Some((awake, total))) = (last, next) {
-                let slept = (total - total0) - (awake - awake0);
+            if let (Some(before), Some(after)) = (last, next) {
+                let slept = slept(before, after);
                 if slept >= MIN_SLEEP_SECS && tx.send(Msg::Event(Event::new(t, None, Kind::Slept { secs: slept.round() }))).is_err() {
                     return;
                 }
@@ -48,6 +48,11 @@ pub fn spawn(tx: Sender<Msg>) {
             }
         }
     });
+}
+
+/// How many seconds the computer slept between two readings of `clocks`.
+pub fn slept((awake0, total0): (f64, f64), (awake, total): (f64, f64)) -> f64 {
+    (total - total0) - (awake - awake0)
 }
 
 #[derive(Default)]
@@ -142,17 +147,17 @@ fn clock(id: libc::clockid_t) -> Option<f64> {
 
 /// Seconds the computer has been awake and seconds it has been on, from the same start.
 #[cfg(target_os = "linux")]
-fn clocks() -> Option<(f64, f64)> {
+pub fn clocks() -> Option<(f64, f64)> {
     Some((clock(libc::CLOCK_MONOTONIC)?, clock(libc::CLOCK_BOOTTIME)?))
 }
 
 #[cfg(target_os = "macos")]
-fn clocks() -> Option<(f64, f64)> {
+pub fn clocks() -> Option<(f64, f64)> {
     Some((clock(libc::CLOCK_UPTIME_RAW)?, clock(libc::CLOCK_MONOTONIC)?))
 }
 
 #[cfg(windows)]
-fn clocks() -> Option<(f64, f64)> {
+pub fn clocks() -> Option<(f64, f64)> {
     use windows_sys::Win32::System::WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime};
     let (mut awake, mut total) = (0u64, 0u64);
     // SAFETY: each writes one u64, in 100 ns units.
@@ -264,7 +269,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         let (awake, total) = clocks().unwrap();
         assert!(awake0 > 0.0 && awake > awake0 && total > total0, "{awake0} {total0} {awake} {total}");
-        let slept = (total - total0) - (awake - awake0);
+        let slept = slept((awake0, total0), (awake, total));
         assert!(slept.abs() < 0.1, "{slept}");
     }
 
