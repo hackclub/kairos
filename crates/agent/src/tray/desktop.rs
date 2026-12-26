@@ -147,13 +147,23 @@ pub fn run(ctrl: Arc<Controller>) -> Result<()> {
     use anyhow::anyhow;
     use block2::RcBlock;
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use objc2_foundation::NSTimer;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationWillTerminateNotification};
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSTimer};
 
     let mtm = MainThreadMarker::new().ok_or_else(|| anyhow!("the tray needs the main thread"))?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     route_events(&ctrl);
+    let quit = RcBlock::new(|_: NonNull<NSNotification>| crate::stop::told_to_quit());
+    // SAFETY: the block captures nothing, and with no queue it runs on the thread that posts, which is this one.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationWillTerminateNotification),
+            None,
+            None,
+            &quit,
+        );
+    }
 
     // The icon is created from inside the running loop (tray-icon asks for that).
     let tray: RefCell<Option<Tray>> = RefCell::new(None);
