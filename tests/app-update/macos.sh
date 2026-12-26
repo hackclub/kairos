@@ -1,0 +1,50 @@
+#!/bin/bash
+# Installs, opens, updates, puts back and removes Kairos on a Mac that has none (a CI runner):
+#   tests/app-update/build.sh OUT && tests/app-update/macos.sh OUT
+# Pictures go to OUT/shots. It says what macOS's App Management made of every change to Kairos.app.
+set -u
+out=$(cd "$1" && pwd); repo=$(cd "$(dirname "$0")/../.." && pwd)
+bin="$HOME/Library/Application Support/Kairos/bin"; bundle="$HOME/Applications/Kairos.app"; app="$bundle/Contents/MacOS/kairos-app"
+log="$HOME/Library/Application Support/Kairos/kairosd.log"; id=dev.obayy.kairos.app
+[ ! -e "$bin/kairosd" ] && [ ! -e "$bundle" ] || { echo "Kairos is installed here"; exit 2; }
+. "$repo/tests/app-update/lib.sh"
+mkdir -p "$out/shots"; shot() { screencapture -x "$out/shots/$1.png"; }
+started=$(date '+%Y-%m-%d %H:%M:%S')
+asked() { log show --style compact --start "$started" --predicate 'process == "tccd" AND eventMessage CONTAINS "SystemPolicyAppBundles"' 2>/dev/null | grep -c SystemPolicyAppBundles; }
+tcc() { echo "     App Management lines in the log after $1: $(asked)"; }
+registered() { /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -c "path:.*$bundle "; }
+
+latest 0.1.66; sh "$repo/packaging/install.sh" --no-login; is "install of a two-file release" "$?/$(all)" 0/0.1.66/
+latest 0.1.67; wait_for 60 0.1.67/0.1.67 all; is "the update brings the app" "$(all)" 0.1.67/0.1.67
+is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; codesign -dv "$bundle" 2>&1 | grep -E 'Identifier|Signature|flags'
+is "no quarantine" "$(xattr -r "$bundle" | grep -c quarantine)" 0; tcc "adding it"
+
+open -b $id; is "found by its name right away" $? 0
+sleep 4; is "one window" "$(windows)" 1; shot window
+echo "     in the Dock as: $(osascript -e 'tell application "System Events" to get name of every process whose background only is false' 2>&1)"
+echo "     Launch Services knows it: $(registered)"; wait_for 30 "$bundle" mdfind "kMDItemCFBundleIdentifier == $id"
+echo "     Spotlight finds: $(mdfind "kMDItemCFBundleIdentifier == $id")"
+
+old=$(pgrep -x kairos-app); latest 0.1.68; wait_for 60 0.1.68/0.1.68 all; is "update with the window open" "$(all)" 0.1.68/0.1.68
+sleep 8; is "the window stays" "$(pgrep -x kairos-app)" "$old"; shot window-after-update; tcc "replacing it while open"
+kill "$old"; sleep 1; open -b $id; sleep 4; new=$(pgrep -x kairos-app); is "the next one is the new file" "$(ps -o comm= -p "${new:-0}")" "$app"
+is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; kill $new
+is "nothing is left over" "$(ls "$bin" | grep -c old)" 0
+
+latest 0.1.69; wait_for 60 0.1.69/0.1.69 all; is "a broken update goes in" "$(all)" 0.1.69/0.1.69
+wait_for 150 0.1.68/0.1.68 all; is "and all three come back" "$(all)" 0.1.68/0.1.68; tcc "putting it back"
+is "the app that came back is whole" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; open -b $id; sleep 4; is "and opens" "$(windows)" 1; pkill -x kairos-app
+
+latest 0.1.68; rm -rf "$bundle"; "$bin/kairos" update; is "kairos update brings a deleted app back" "$(all)" 0.1.68/0.1.68
+"$bin/kairos" doctor | grep -E '^kairos'
+open -b $id; sleep 3; "$bin/kairos" uninstall; sleep 1; is "uninstall removes everything" "$(windows)/$(ls -d "$bundle" "$bin" 2>/dev/null)" 0/; tcc "removing it"
+
+mkdir -p "$bundle/Contents"; echo '<string>com.example.other</string>' > "$bundle/Contents/Info.plist"
+sh "$repo/packaging/install.sh" --no-login > "$out/install.log" 2>&1; is "another Kairos.app is left alone" "$?/$(cat "$bundle/Contents/Info.plist")" "0/<string>com.example.other</string>"
+"$bin/kairos" uninstall > /dev/null; is "also by uninstall" "$(ls "$bundle/Contents")" Info.plist; rm -rf "$bundle"
+sh "$repo/packaging/install.sh" --no-login > "$out/install.log" 2>&1; is "install of a three-file release" "$?/$(all)" 0/0.1.68/0.1.68
+"$bin/kairos" install --no-login > /dev/null 2>&1; is "running kairos install again keeps the app" "$(all)" 0.1.68/0.1.68
+grep -v 'wakatime-cli' "$log" | tail -40 > "$out/kairosd.log"; "$bin/kairos" uninstall > /dev/null; is "and out again" "$(ls -d "$bundle" "$bin" 2>/dev/null)" ""
+log show --style compact --start "$started" --predicate 'process == "tccd" AND eventMessage CONTAINS "SystemPolicyAppBundles"' > "$out/tcc.log" 2>/dev/null
+[ $bad = 0 ] || tail -40 "$out/kairosd.log"
+exit $bad
