@@ -705,3 +705,63 @@ async fn facts_about_a_devices_trouble_are_stored_and_read_back_without_earning_
     assert!(total > 200.0, "{total}");
     app.finish().await;
 }
+
+async fn soon<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    f.await
+}
+
+// A merge in settings, or the person's other device, holds the person and then takes their projects.
+#[tokio::test]
+async fn an_upload_does_not_deadlock_with_what_else_writes_the_persons_projects() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    let laptop = b.pair("laptop").await;
+    let t = kairos_server::util::now();
+    let mut chain = Chain::default();
+    chain.editing("ada/site", t - 7200.0, t - 6600.0);
+    assert_eq!(upload(&app, &laptop, chain.take()).await.status, StatusCode::OK);
+
+    chain.editing("ada/site", t - 3600.0, t - 3000.0);
+    let mut c = app.st.pool.get().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    kairos_server::credit::lock_user(&tx, uid).await.unwrap();
+    let (up, saved) = tokio::join!(
+        upload(&app, &laptop, chain.take()),
+        soon(async {
+            tx.execute("UPDATE projects SET hidden = TRUE WHERE user_id = $1", &[&uid]).await?;
+            tx.commit().await
+        })
+    );
+    assert!(saved.is_ok(), "{saved:?}");
+    assert_eq!(up.status, StatusCode::OK, "{}", up.body);
+    drop(c);
+    app.finish().await;
+}
+
+#[tokio::test]
+async fn deleting_an_account_waits_for_an_upload_to_finish() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    b.sign_in("Ada Lovelace", "ada@example.com").await;
+    let uid = user_id(&app, "ada").await;
+    b.pair("laptop").await;
+    let mut c = app.st.pool.get().await.unwrap();
+    let tx = c.transaction().await.unwrap();
+    // What an upload locks, in its order.
+    tx.execute("SELECT 1 FROM devices WHERE user_id = $1 FOR NO KEY UPDATE", &[&uid]).await.unwrap();
+    let (deleted, uploaded) = tokio::join!(
+        kairos_server::accounts::delete(&app.st.pool, uid),
+        soon(async {
+            kairos_server::credit::lock_user(&tx, uid).await?;
+            Ok::<_, anyhow::Error>(tx.commit().await?)
+        })
+    );
+    assert!(uploaded.is_ok(), "{uploaded:?}");
+    assert!(deleted.is_ok(), "{deleted:?}");
+    assert_eq!(app.count("SELECT count(*) FROM users WHERE id = $1", uid).await, 0);
+    drop(c);
+    app.finish().await;
+}

@@ -260,6 +260,9 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     }
     receipts::store(&tx, st.receipt_key.as_ref(), dev.id, &up.events, &seqs, now()).await?;
 
+    // Taken before the rows a person's devices share (projects, commits, heartbeats): two uploads that each hold some of them
+    // and wait for the other's would deadlock.
+    let tz = credit::lock_user(&tx, dev.user_id).await?;
     let mut seen: HashMap<String, (f64, f64)> = HashMap::new();
     let moved = up.events.iter().zip(&rows).filter(|(_, r)| r.kind == "frame_project").filter_map(|(v, r)| {
         Some((v.get("to")?.as_str().and_then(project_id)?, v.get("at").and_then(Value::as_f64).filter(|a| a.is_finite())?.clamp(r.ts - FRAME_REACH, r.ts)))
@@ -345,7 +348,6 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     // Before credit, which names a turn by these.
     let mut renamed = None;
     if !moves.is_empty() {
-        let tz = credit::lock_user(&tx, dev.user_id).await?;
         aliases::link(&tx, dev.user_id, moves, "device").await?;
         if aliases::refresh(&tx, dev.user_id).await? {
             renamed = Some(tz);
