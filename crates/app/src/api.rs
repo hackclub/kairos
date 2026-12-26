@@ -23,7 +23,7 @@ pub enum Signin {
     #[default]
     Idle,
     Waiting { code: String },
-    Failed {},
+    Failed { reason: String },
 }
 
 impl Status {

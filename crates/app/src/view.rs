@@ -40,7 +40,10 @@ pub fn trouble(status: Option<&Status>, now: f64) -> Option<String> {
     if let Some(until) = s.paused_until.filter(|u| *u > now) {
         return Some(format!("Paused until {}", clock(until)));
     }
-    s.signed_out().then(|| "Not signed in".into())
+    s.signed_out().then(|| match &s.signin {
+        Signin::Failed { reason } => format!("Can't sign in: {reason}"),
+        _ => "Not signed in".into(),
+    })
 }
 
 pub fn tracking(status: Option<&Status>, now: f64) -> bool {
@@ -198,6 +201,17 @@ mod tests {
         let work: ByWork = [(Work::Typing, 400.0), (Work::Reading, 400.0), (Work::Editing, 400.0), (Work::Testing, 600.0)].into();
         assert_eq!(cells(&work, 900.0).len(), 2);
         assert!(cells(&ByWork::new(), 900.0).is_empty());
+    }
+
+    #[test]
+    fn what_keeps_kairos_from_tracking_comes_first() {
+        let read = |json: &str| trouble(Some(&serde_json::from_str(json).unwrap()), 100.0);
+        assert_eq!(trouble(None, 100.0).as_deref(), Some("Kairos isn't running"));
+        assert_eq!(read(r#"{"username":"ada","paused_until":90,"signin":"idle"}"#), None);
+        assert!(read(r#"{"username":"ada","paused_until":160,"signin":"idle"}"#).unwrap().starts_with("Paused until "));
+        assert_eq!(read(r#"{"username":null,"paused_until":null,"signin":{"waiting":{"code":"AB-12"}}}"#).as_deref(), Some("Signing in… enter code AB-12"));
+        assert_eq!(read(r#"{"username":null,"paused_until":null,"signin":{"failed":{"reason":"code expired"}}}"#).as_deref(), Some("Can't sign in: code expired"));
+        assert_eq!(read(r#"{"username":"ada","paused_until":null,"token_rejected":true,"signin":"idle"}"#).as_deref(), Some("Not signed in"));
     }
 
     #[test]

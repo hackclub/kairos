@@ -25,6 +25,9 @@ eval "$(xdotool getwindowgeometry --shell "$(xdotool search --onlyvisible --name
 click $((X + 80)) $bottom; click $((X + 50)) $bottom; shot paused; is "pauses" "$([ "$(status paused_until)" != None ] && echo yes)" yes
 click $((X + 80)) $bottom; is "resumes" "$(status paused_until)" None
 xdotool key Escape; sleep .6; is "Escape closes it" "$(open)" 0
-click $x $y; click $((X + 260)) $bottom; sleep 1.5; shot window; is "opens the window" "$(pgrep -af 'kairos-app$' | wc -l)" 1
+click $x $y; click $((X + 315)) $((Y + 175)); sleep 1; is "Sign in closes it" "$(open)" 0
+# The server in KAIROS_SERVER isn't there.
+is "asks kairosd to sign in" "$(status signin)" "{'failed': {'reason': \"can't reach the server\"}}"
+click $x $y; shot signin; click $((X + 260)) $bottom; sleep 1.5; shot window; is "opens the window" "$(pgrep -af 'kairos-app$' | wc -l)" 1
 bin/kairos-app; is "one window" "$(open)" 1; pkill -x kairos-app; sleep .3
 pkill -x kairosd; exit $failed
