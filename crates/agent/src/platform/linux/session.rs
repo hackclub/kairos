@@ -16,6 +16,7 @@ const WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
 const DISPLAY: &str = "DISPLAY";
 const XDG_RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
 const XDG_CURRENT_DESKTOP: &str = "XDG_CURRENT_DESKTOP";
+const XDG_SESSION_DESKTOP: &str = "XDG_SESSION_DESKTOP";
 const XDG_SESSION_TYPE: &str = "XDG_SESSION_TYPE";
 const DBUS_SESSION_BUS_ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
 const HYPRLAND_INSTANCE_SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
@@ -24,11 +25,12 @@ const I3SOCK: &str = "I3SOCK";
 const NIRI_SOCKET: &str = "NIRI_SOCKET";
 const XAUTHORITY: &str = "XAUTHORITY";
 
-const VARS: [&str; 11] = [
+const VARS: [&str; 12] = [
     WAYLAND_DISPLAY,
     DISPLAY,
     XDG_RUNTIME_DIR,
     XDG_CURRENT_DESKTOP,
+    XDG_SESSION_DESKTOP,
     XDG_SESSION_TYPE,
     DBUS_SESSION_BUS_ADDRESS,
     HYPRLAND_INSTANCE_SIGNATURE,
@@ -124,13 +126,7 @@ impl SessionEnv {
 
     /// The desktop's name and display server, to say which desktop has no focus backend. Nothing else from the session.
     pub fn desktop(&self) -> String {
-        let name: String = self
-            .get(XDG_CURRENT_DESKTOP)
-            .unwrap_or("unknown desktop")
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' '))
-            .take(40)
-            .collect();
+        let name = self.name().unwrap_or_else(|| "unknown desktop".into());
         let on = if self.is_wayland() {
             "Wayland"
         } else if self.x_display().is_some() {
@@ -139,6 +135,12 @@ impl SessionEnv {
             "no display"
         };
         format!("{name}, {on}")
+    }
+
+    /// Some compositors only have the name the login screen gave their session.
+    fn name(&self) -> Option<String> {
+        let clean = |v: &str| v.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' ')).take(40).collect::<String>();
+        [XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP].into_iter().filter_map(|k| self.get(k)).map(clean).find(|n| !n.trim().is_empty())
     }
 
     fn runs(&self, desktop: &str) -> bool {
@@ -250,12 +252,14 @@ fn systemd_env() -> Option<SessionEnv> {
     Some(parse_show_environment(&child::text(&mut cmd, SYSTEMD_LIMIT)?))
 }
 
-fn proc_env(uid: u32) -> Option<SessionEnv> {
+/// The environments of the user's processes that have a display, with when they started.
+fn proc_envs(uid: u32) -> impl Iterator<Item = (u64, SessionEnv)> {
     fs::read_dir("/proc")
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
-        .filter(|e| e.metadata().is_ok_and(|m| m.uid() == uid))
+        .filter(move |e| e.metadata().is_ok_and(|m| m.uid() == uid))
         .filter_map(|e| {
             let env = parse_environ(&fs::read(e.path().join("environ")).ok()?);
             if !env.has_display() {
@@ -264,8 +268,10 @@ fn proc_env(uid: u32) -> Option<SessionEnv> {
             let started = parse_start_time(&fs::read_to_string(e.path().join("stat")).ok()?)?;
             Some((started, env))
         })
-        .max_by_key(|(started, _)| *started)
-        .map(|(_, env)| env)
+}
+
+fn proc_env(uid: u32) -> Option<SessionEnv> {
+    proc_envs(uid).max_by_key(|(started, _)| *started).map(|(_, env)| env)
 }
 
 fn current_uid() -> Option<u32> {
@@ -283,6 +289,23 @@ pub fn discover() -> Option<SessionEnv> {
         return Some(own);
     }
     systemd_env().map(filled).filter(SessionEnv::has_display).or_else(|| proc_env(uid).map(filled))
+}
+
+/// `discover`, with the desktop's name from the session's other programs when kairosd wasn't started with one.
+pub fn discover_named() -> Option<SessionEnv> {
+    let env = discover()?;
+    if env.name().is_some() {
+        return Some(env);
+    }
+    let others = systemd_env().into_iter().chain(current_uid().into_iter().flat_map(proc_envs).map(|(_, e)| e));
+    Some(named_after(env, others))
+}
+
+fn named_after(mut env: SessionEnv, mut others: impl Iterator<Item = SessionEnv>) -> SessionEnv {
+    if let Some(name) = others.find_map(|e| e.name()) {
+        env.set(XDG_CURRENT_DESKTOP, name);
+    }
+    env
 }
 
 #[cfg(test)]
@@ -322,6 +345,11 @@ mod tests {
         let e = SessionEnv::from_pairs(&[(XDG_CURRENT_DESKTOP, "ubuntu:GNOME/$(x)"), (DISPLAY, ":0")]);
         assert_eq!(e.desktop(), "ubuntu:GNOMEx, X11");
         assert_eq!(SessionEnv::default().desktop(), "unknown desktop, no display");
+        let river = SessionEnv::from_pairs(&[(XDG_CURRENT_DESKTOP, ""), (XDG_SESSION_DESKTOP, "river"), (XDG_SESSION_TYPE, "wayland")]);
+        assert_eq!(river.desktop(), "river, Wayland");
+        let bare = || SessionEnv::from_pairs(&[(XDG_SESSION_TYPE, "wayland")]);
+        assert_eq!(named_after(bare(), [bare(), river].into_iter()).desktop(), "river, Wayland", "kairosd was started without it");
+        assert_eq!(named_after(bare(), [bare()].into_iter()).desktop(), "unknown desktop, Wayland");
     }
 
     #[test]
