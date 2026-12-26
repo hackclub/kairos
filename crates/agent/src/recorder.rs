@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -8,11 +8,13 @@ use chrono::{Local, NaiveDate, TimeZone};
 use kairos_core::credit::{is_work, Rule, BRIDGE_MAX_SECS, TURN_MAX_SECS};
 use kairos_core::event::{input_bits, load_events_with, log_files, Class, Event, Kind, INPUT_WINDOW_SECS};
 use kairos_core::paths;
+use kairos_core::project::renames;
 
 use crate::diag::diag;
 use crate::log::Log;
 use crate::platform::Backends;
 use crate::status::{self, Shared};
+use crate::watch::Watch;
 use crate::{now, Msg};
 
 const PRESENT_EVERY: Duration = Duration::from_secs(60);
@@ -51,6 +53,7 @@ pub struct Recorder {
     unwritten: VecDeque<Event>,
     today: Today,
     next_status: Instant,
+    watch: Option<Sender<Watch>>,
 }
 
 /// The seconds of one kind of input. Only kept while the presence backend reports that kind; without it a present
@@ -109,7 +112,9 @@ impl Turns {
         match &e.kind {
             Kind::Prompt { session, .. } | Kind::AgentStart { session } => {
                 self.0.retain(|_, t| e.ts - t.from < TURN_MAX_SECS);
-                self.0.insert(session.clone(), Turn { from: e.ts, project: e.project.clone(), harness: e.harness.clone() });
+                // Before 0.1.68 a project could go by its folder's whole Windows path.
+                let project = e.project.clone().filter(|p| !p.contains('\\'));
+                self.0.insert(session.clone(), Turn { from: e.ts, project, harness: e.harness.clone() });
             }
             Kind::ReplyDone { session, .. } => {
                 self.0.remove(session);
@@ -159,12 +164,13 @@ impl Today {
         let start = midnight(self.date);
         let mut secs = 0.0;
         let mut projects: BTreeMap<String, f64> = BTreeMap::new();
-        for c in Rule::CURRENT.apply(&self.events) {
+        let renames = renames(&self.events);
+        for c in Rule::CURRENT.apply_renamed(&self.events, &[], &renames) {
             if c.end > start {
                 let counted = c.end - c.start.max(start);
                 secs += counted;
                 if let Some(p) = c.project {
-                    *projects.entry(p).or_default() += counted;
+                    *projects.entry(renames.get(&p).cloned().unwrap_or(p)).or_default() += counted;
                 }
             }
         }
@@ -287,7 +293,13 @@ impl Recorder {
             unwritten: VecDeque::new(),
             today,
             next_status: Instant::now(),
+            watch: None,
         })
+    }
+
+    /// Who hears that an alias or a repo address is in the log.
+    pub fn tell(&mut self, watch: Sender<Watch>) {
+        self.watch = Some(watch);
     }
 
     fn write(&mut self, e: Event) {
@@ -316,6 +328,9 @@ impl Recorder {
             let written = self.log.append(e.clone())?;
             self.unwritten.pop_front();
             diag!("kairosd: {}", describe(&written));
+            if let (Some(watch), Kind::ProjectAlias { .. } | Kind::ProjectRepo { .. }) = (&self.watch, &written.kind) {
+                let _ = watch.send(Watch::Written(written.clone()));
+            }
             self.today.push(written);
         }
         Ok(())
@@ -481,8 +496,8 @@ impl Recorder {
             // What the person does on the frames page still counts while paused, and a late prompt is about an earlier time.
             Msg::Event(e) if matches!(e.kind, Kind::FrameDeleted { .. } | Kind::FrameProject { .. } | Kind::LatePrompt { .. }) => self.write(e),
             Msg::Event(e) if self.paused() && matches!(e.kind, Kind::Focus { .. }) => self.held_focus = Some(e),
-            // Sent once, so a pause can't drop it: it goes out with the next event.
-            Msg::Event(e) if self.paused() && matches!(e.kind, Kind::ProjectRepo { .. }) => self.held.push(e),
+            // Sent once, so a pause can't drop them: they go out with the next event.
+            Msg::Event(e) if self.paused() && matches!(e.kind, Kind::ProjectAlias { .. } | Kind::ProjectRepo { .. }) => self.held.push(e),
             Msg::Event(e) | Msg::Hook(e) if self.paused() || self.from_pause(&e) => self.in_pause(e),
             Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
             // A receipt is stamped when it arrives, so held back it would still say when the computer was on.
@@ -711,6 +726,27 @@ mod tests {
         assert_eq!(day.credited_secs(), 120.0, "the terminal in front since before midnight");
         assert_eq!(day.by_project, [("o/r".to_string(), 120.0)]);
         assert_eq!(day.events.len(), 5, "the day before yesterday is let go");
+    }
+
+    #[test]
+    fn a_project_renamed_today_is_listed_once() {
+        let today = Local::now().date_naive();
+        let m = midnight(today);
+        let ev = |ts: f64, project: &str, kind: Kind| Event::new(m + ts, Some(project.into()), kind);
+        let editor = || Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None };
+        let present = |ts: f64| Event::new(m + ts, None, Kind::Present { input: Some(input_bits(m + ts, &[m + ts - 30.0])), keys: None, injected: None });
+        let mut day = Today::from_events(
+            today,
+            vec![
+                ev(0.0, "game", editor()),
+                present(60.0),
+                ev(60.0, "ada/game", Kind::ProjectAlias { from: "game".into() }),
+                ev(60.0, "ada/game", editor()),
+                present(120.0),
+            ],
+        );
+        assert_eq!(day.credited_secs(), 120.0);
+        assert_eq!(day.by_project, [("ada/game".to_string(), 120.0)]);
     }
 
     fn recorder(name: &str) -> (Recorder, TestDir) {
@@ -1042,6 +1078,15 @@ mod tests {
         assert_eq!(rec.today.events.last().map(|e| e.kind.name()), Some("receipt"), "in a session a receipt goes out");
     }
 
+    #[test]
+    fn the_end_of_a_turn_from_before_an_update_has_no_folder_path() {
+        let mut turns = Turns::default();
+        for (project, named) in [(r"\\Users\\Ada L\\game", None), ("ada/game", Some("ada/game"))] {
+            turns.note(&Event::new(10.0, Some(project.into()), Kind::AgentStart { session: "s".into() }));
+            assert_eq!(turns.end("s", 20.0).unwrap().project.as_deref(), named);
+        }
+    }
+
     fn agent(ts: f64, session: &str, kind: &str) -> Event {
         let session = session.to_string();
         let kind = match kind {
@@ -1086,15 +1131,21 @@ mod tests {
     }
 
     #[test]
-    fn a_repo_address_found_in_a_pause_goes_out_after_it() {
+    fn a_new_name_or_repo_address_found_in_a_pause_goes_out_after_it() {
         let (mut rec, dir) = recorder("repo-paused");
+        let (tx, rx) = std::sync::mpsc::channel();
+        rec.tell(tx);
         rec.handle(Msg::Pause(now() + 1000.0));
         let url = "https://gitlab.com/ada/game";
         rec.handle(Msg::Event(Event::new(now(), Some("ada/game".into()), Kind::ProjectRepo { url: url.into() })));
+        rec.handle(Msg::Event(Event::new(now(), Some("ada/game".into()), Kind::ProjectAlias { from: "game".into() })));
+        let renamed = || logged(&dir).iter().any(|e| matches!(&e.kind, Kind::ProjectAlias { from } if from == "game"));
         let sent = || logged(&dir).iter().any(|e| matches!(&e.kind, Kind::ProjectRepo { url: u } if u == url));
-        assert!(!sent(), "nothing from the pause");
+        assert!(!sent() && !renamed(), "nothing from the pause");
+        assert_eq!(rx.try_iter().count(), 0, "not in the log yet");
         rec.handle(Msg::Resume);
-        assert!(sent());
+        assert!(sent() && renamed());
+        assert_eq!(rx.try_iter().count(), 2);
     }
 
     #[test]

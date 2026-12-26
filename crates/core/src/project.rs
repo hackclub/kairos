@@ -1,9 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::credit::Renames;
+use crate::event::{Event, Kind};
 use crate::remote::home_of;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -387,7 +390,7 @@ pub fn origin_url(config: &str) -> Option<String> {
         } else if in_origin {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "url" {
-                    return Some(v.trim().to_string());
+                    return Some(v.trim().trim_matches('"').to_string());
                 }
             }
         }
@@ -419,8 +422,39 @@ pub fn repo_link(remote: &str) -> Option<String> {
     Some(format!("https://{host}/{path}")).filter(|u| is_repo_link(u))
 }
 
+/// Whether git reads `remote` as a folder on this computer or a share, not a host: `host:path` needs its colon before any
+/// slash. A drive letter counts anywhere, as WSL and synced folders bring a Windows config to Linux.
+pub fn local_remote(remote: &str) -> bool {
+    let remote = remote.trim();
+    if let Some((scheme, _)) = remote.split_once("://") {
+        return scheme.eq_ignore_ascii_case("file");
+    }
+    let Some(colon) = remote.find(':') else { return true };
+    let after = remote[colon + 1..].chars().next();
+    let drive = colon == 1 && remote.as_bytes()[0].is_ascii_alphabetic() && (cfg!(windows) || matches!(after, Some('/' | '\\')));
+    drive || remote.find('/').is_some_and(|slash| slash < colon)
+}
+
+/// Whether `id` is what a Kairos before 0.1.68 named a project after its local remote: the end of the folder's path, which
+/// has the account's name in it.
+pub fn named_after_path(id: &str, remote: &str) -> bool {
+    let slashes = |s: &str| s.trim().replace('\\', "/").trim_end_matches('/').to_string();
+    let (id, path) = (slashes(id), slashes(remote));
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    local_remote(remote) && id.contains('/') && path.strip_suffix(id.trim_start_matches('/')).is_some_and(|head| head.is_empty() || head.ends_with('/'))
+}
+
+/// None for a folder: its path says who the person is, so the project goes by its own folder's name.
 pub fn normalize_remote(url: &str) -> Option<String> {
     let url = url.trim();
+    if let Some((helper, address)) = url.split_once("::") {
+        if !helper.is_empty() && helper.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return normalize_remote(address);
+        }
+    }
+    if local_remote(url) {
+        return None;
+    }
     let path = match url.split_once("://") {
         // A token can sit in the query.
         Some((_, rest)) => rest.split_once('/')?.1.split(['?', '#']).next()?,
@@ -429,6 +463,10 @@ pub fn normalize_remote(url: &str) -> Option<String> {
             None => url,
         },
     };
+    // A folder on another Windows computer (`ada@pc:C:\Users\ada\game`).
+    if path.contains('\\') {
+        return None;
+    }
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != "..").collect();
@@ -439,9 +477,47 @@ pub fn normalize_remote(url: &str) -> Option<String> {
     }
 }
 
+/// Each old id in `events` and the one it goes by now, as the server has them.
+pub fn renames(events: &[Event]) -> Renames {
+    let mut moves: Vec<(f64, &str, &str)> = events
+        .iter()
+        .filter_map(|e| match (&e.kind, &e.project) {
+            (Kind::ProjectAlias { from }, Some(to)) if from != to => Some((e.ts, from.as_str(), to.as_str())),
+            _ => None,
+        })
+        .collect();
+    moves.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut parent: HashMap<&str, &str> = HashMap::new();
+    for (_, from, to) in moves {
+        parent.remove(to);
+        parent.insert(from, to);
+    }
+    let end = |id| {
+        let (mut cur, mut seen) = (id, HashSet::from([id]));
+        while let Some(&next) = parent.get(cur).filter(|n| seen.insert(**n)) {
+            cur = next;
+        }
+        cur
+    };
+    parent.keys().map(|&id| (id.to_string(), end(id).to_string())).filter(|(id, to)| id != to).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rename_follows_to_the_newest_name_and_back() {
+        let moved = |moves: &[(&str, &str)]| {
+            let ev: Vec<Event> =
+                moves.iter().enumerate().map(|(i, (from, to))| Event::new(i as f64, Some((*to).into()), Kind::ProjectAlias { from: (*from).into() })).collect();
+            renames(&ev)
+        };
+        let is = |pairs: &[(&str, &str)]| pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Renames>();
+        assert_eq!(moved(&[("a", "b"), ("b", "c")]), is(&[("a", "c"), ("b", "c")]));
+        assert_eq!(moved(&[("a", "b"), ("b", "a")]), is(&[("b", "a")]));
+        assert_eq!(moved(&[("a", "a")]), is(&[]));
+    }
 
     #[test]
     fn tool_installs_are_not_own_folders() {

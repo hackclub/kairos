@@ -3,6 +3,7 @@ use std::fs;
 
 use kairos_core::credit::{agent_runtime, credit_v6_with, credit_v7_with, credit_v8_with, credit_v9_with, credit_v10_with, credit_v11_with, credit_v12_with, credit_v13_with, credit_v14_with, credit_v15_with, credit_v16_with, credit_v17_with, credit_v18_with, credit_v19_with, total_credit_secs, unattributed_ai_secs, CreditClass, Rule, V6Params};
 use kairos_core::event::{load_events, log_files, verify_chain, Event, GENESIS};
+use kairos_core::project::renames;
 use kairos_core::{paths, total_secs};
 use anyhow::{bail, Context, Result};
 use chrono::{Local, NaiveDate};
@@ -122,13 +123,15 @@ struct Summary {
 }
 
 fn summarize(date: String, events: &[Event], rule: Rule) -> Summary {
-    let credits = rule.apply(events);
+    let renames = renames(events);
+    let credits = rule.apply_renamed(events, &[], &renames);
     let mut by_class = ClassSecs::default();
     let mut projects: BTreeMap<String, ClassSecs> = BTreeMap::new();
     for c in &credits {
         let secs = c.end - c.start;
         by_class.add(c.class, secs);
-        projects.entry(c.project.clone().unwrap_or_else(|| "Other".into())).or_default().add(c.class, secs);
+        let project = c.project.as_ref().map_or("Other", |p| renames.get(p).unwrap_or(p));
+        projects.entry(project.into()).or_default().add(c.class, secs);
     }
     let mut by_project: Vec<ProjectSecs> = projects
         .into_iter()
@@ -308,6 +311,22 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_renamed_project_is_listed_once() {
+        use kairos_core::event::{input_bits, Class, Kind};
+        let focus = || Kind::Focus { class: Class::Editor, app: None, testing: None, editor: None };
+        let present = |ts: f64| Event::new(ts, None, Kind::Present { input: Some(input_bits(ts, &[ts - 30.0])), keys: None, injected: None });
+        let ev = [
+            Event::new(0.0, Some("game".into()), focus()),
+            present(60.0),
+            Event::new(60.0, Some("ada/game".into()), Kind::ProjectAlias { from: "game".into() }),
+            Event::new(60.0, Some("ada/game".into()), focus()),
+            present(120.0),
+        ];
+        let s = summarize("2026-12-26".into(), &ev, Rule::CURRENT);
+        assert_eq!(s.by_project.iter().map(|p| (p.project.as_str(), p.active_secs)).collect::<Vec<_>>(), [("ada/game", 120.0)]);
     }
 
     #[test]

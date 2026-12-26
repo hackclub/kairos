@@ -87,6 +87,81 @@ struct Saved {
     // Who the server that took these is, so another account on this computer sends everything again.
     account: String,
     hours: Vec<Row>,
+    /// None in a file from before 0.1.68.
+    #[serde(default)]
+    names: Option<Names>,
+}
+
+/// What each folder's replies were filed under, by the time of the last one under it. A folder that is renamed, deleted or
+/// gets a remote has another name when the logs are read again, and the server would count its old replies under both.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Names(HashMap<PathBuf, Vec<(f64, Option<String>)>>);
+
+impl Names {
+    fn filed(&mut self, cwd: &Path, ts: f64, now: Option<String>) -> Option<String> {
+        let past = self.0.entry(cwd.to_path_buf()).or_default();
+        if let Some((_, name)) = past.iter().find(|(until, _)| ts <= *until) {
+            return name.clone();
+        }
+        match past.last_mut() {
+            Some((until, name)) if *name == now => *until = ts,
+            _ => past.push((ts, now.clone())),
+        }
+        now
+    }
+
+    fn prune(&mut self, before: f64) {
+        for past in self.0.values_mut() {
+            past.retain(|(until, _)| *until >= before);
+        }
+        self.0.retain(|_, past| !past.is_empty());
+    }
+
+    /// For a file without names: an hour the server has, but not under what the folder is called now, was filed under a
+    /// name it has that no folder in that hour goes by.
+    fn from_sent(filed: &[Filed], sent: &HashMap<Key, Counts>) -> Names {
+        let mut by_name: HashMap<Key, Counts> = HashMap::new();
+        let mut by_folder: HashMap<(Key, &Path), Counts> = HashMap::new();
+        // A reply can be in the logs more than once.
+        let once: HashMap<u64, &Filed> = filed.iter().map(|f| (f.id, f)).collect();
+        for f in once.values() {
+            let sum = by_name.entry(f.key.clone()).or_default();
+            *sum = plus(*sum, f.n);
+            if let Some(cwd) = &f.cwd {
+                let sum = by_folder.entry((f.key.clone(), cwd)).or_default();
+                *sum = plus(*sum, f.n);
+            }
+        }
+        let mut hours: HashMap<Key, Vec<(&Key, Counts)>> = HashMap::new();
+        for (k, n) in sent.iter().filter(|(k, _)| !by_name.contains_key(k)) {
+            hours.entry(Key { project: None, ..k.clone() }).or_default().push((k, *n));
+        }
+        let old = |key: &Key, cwd: &Path| {
+            if sent.get(key).is_some_and(|s| !grew(by_name[key], *s)) {
+                return None;
+            }
+            let n = by_folder[&(key.clone(), cwd)];
+            let fits = hours.get(&Key { project: None, ..key.clone() })?.iter().filter(|(_, s)| !grew(n, *s));
+            fits.min_by_key(|(k, s)| (s.input + s.output + s.cache_read + s.cache_write, &k.project)).map(|(k, _)| k.project.clone())
+        };
+        let mut names = Names::default();
+        let mut inorder: Vec<&Filed> = filed.iter().collect();
+        inorder.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+        for f in inorder {
+            if let Some(cwd) = &f.cwd {
+                names.filed(cwd, f.ts, old(&f.key, cwd).unwrap_or_else(|| f.key.project.clone()));
+            }
+        }
+        names
+    }
+}
+
+struct Filed {
+    id: u64,
+    ts: f64,
+    cwd: Option<PathBuf>,
+    key: Key,
+    n: Counts,
 }
 
 fn plus(a: Counts, b: Counts) -> Counts {
@@ -159,6 +234,8 @@ impl Totals {
         let mut rows: Vec<Row> = self
             .sums
             .iter()
+            // Before 0.1.68 a project could go by its folder's whole Windows path.
+            .filter(|(k, _)| !k.project.as_ref().is_some_and(|p| p.contains('\\')))
             .filter(|(k, n)| !n.is_zero() && sent.get(&***k).map_or(true, |s| grew(**n, *s)))
             .map(|(k, n)| Row::new(k, *n))
             .collect();
@@ -189,23 +266,27 @@ struct Tokens {
     sent: HashMap<Key, Counts>,
     sent_for: Option<String>,
     projects: Lookups,
+    names: Option<Names>,
 }
 
 impl Tokens {
     fn new(dir: PathBuf, excluded: Arc<Excluded>, make: Make) -> Tokens {
         let saved: Option<Saved> = fs::read_to_string(dir.join(FILE)).ok().and_then(|t| serde_json::from_str(&t).ok());
-        let (sent_for, sent) = match saved {
-            Some(s) => (Some(s.account), s.hours.iter().map(|r| (r.key(), r.counts())).collect()),
-            None => (None, HashMap::new()),
+        let (sent_for, sent, names) = match saved {
+            Some(s) => (Some(s.account), s.hours.iter().map(|r| (r.key(), r.counts())).collect(), s.names),
+            None => (None, HashMap::new(), None),
         };
-        Tokens { dir, excluded, make, readers: None, totals: Totals::default(), sent, sent_for, projects: Lookups::new() }
+        Tokens { dir, excluded, make, readers: None, totals: Totals::default(), sent, sent_for, projects: Lookups::new(), names }
     }
 
     fn save(&mut self, now: f64) {
         self.sent.retain(|k, _| k.hour as f64 >= now - KEEP);
         let mut hours: Vec<Row> = self.sent.iter().map(|(k, n)| Row::new(k, *n)).collect();
         hours.sort_by(|a, b| (a.hour, &a.harness, &a.model, &a.project).cmp(&(b.hour, &b.harness, &b.model, &b.project)));
-        let saved = Saved { account: self.sent_for.clone().unwrap_or_default(), hours };
+        if let Some(names) = &mut self.names {
+            names.prune(now - KEEP);
+        }
+        let saved = Saved { account: self.sent_for.clone().unwrap_or_default(), hours, names: self.names.clone() };
         let path = self.dir.join(FILE);
         let tmp = path.with_extension("json.tmp");
         let written = serde_json::to_string(&saved).map_err(std::io::Error::from).and_then(|text| fs::write(&tmp, text)).and_then(|_| fs::rename(&tmp, &path));
@@ -220,6 +301,7 @@ impl Tokens {
         self.totals = Totals::default();
         self.sent.clear();
         self.sent_for = None;
+        self.names = None;
         let _ = fs::remove_file(self.dir.join(FILE));
     }
 
@@ -236,6 +318,16 @@ impl Tokens {
         Some(project.map(|p| p.id))
     }
 
+    fn filed(&mut self, ex: &Exclusions, u: &Use) -> Option<Filed> {
+        let key = Key {
+            project: self.project(ex, u.cwd.as_deref())?,
+            hour: (u.ts as i64).div_euclid(3600) * 3600,
+            harness: u.harness.to_string(),
+            model: u.model.chars().take(MODEL_LEN).collect(),
+        };
+        Some(Filed { id: hash(u.harness, &u.key), ts: u.ts, cwd: u.cwd.clone(), key, n: u.n })
+    }
+
     fn collect(&mut self, now: f64) {
         let since = now - WINDOW;
         let mut uses: Vec<Use> = Vec::new();
@@ -244,15 +336,17 @@ impl Tokens {
         }
         // Read after the readers, so a folder excluded while they ran is on the list.
         let ex = self.excluded.current();
-        for u in uses.into_iter().filter(|u| u.ts >= since) {
-            let Some(project) = self.project(&ex, u.cwd.as_deref()) else { continue };
-            let key = Key {
-                hour: (u.ts as i64).div_euclid(3600) * 3600,
-                harness: u.harness.to_string(),
-                model: u.model.chars().take(MODEL_LEN).collect(),
-                project,
-            };
-            self.totals.add(hash(u.harness, &u.key), u.ts, key, u.n);
+        uses.retain(|u| u.ts >= since);
+        if self.names.is_none() {
+            let filed: Vec<Filed> = if self.sent.is_empty() { Vec::new() } else { uses.iter().filter_map(|u| self.filed(&ex, u)).collect() };
+            self.names = Some(Names::from_sent(&filed, &self.sent));
+        }
+        for u in uses {
+            let Some(mut f) = self.filed(&ex, &u) else { continue };
+            if let (Some(cwd), Some(names)) = (&f.cwd, &mut self.names) {
+                f.key.project = names.filed(cwd, f.ts, f.key.project);
+            }
+            self.totals.add(f.id, f.ts, f.key, f.n);
         }
         self.totals.prune(now - KEEP);
     }
@@ -685,6 +779,55 @@ mod tests {
         state(&dir, readers(vec![uses(9, 2)]).0).tick(&other, &client, NOW + 1800.0).unwrap();
         assert_eq!(posted(srv.lock().unwrap().posts.last().unwrap()).len(), 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rows a restart sends for `uses` once `change` was made to the folder, with `old` as an install from before the
+    /// names were kept.
+    fn resent(name: &str, old: bool, change: impl Fn(&Path), later: Vec<Use>) -> Vec<Row> {
+        let dir = tmp(name);
+        let alpha = folder(&dir, "alpha");
+        let uses = vec![
+            reply_at(NOW - 9000.0, "claude-code", "opus", Some(&alpha), "k1", [5, 1, 0, 0]),
+            reply_at(NOW - 10.0, "claude-code", "opus", Some(&alpha.join("src")), "k2", [6, 1, 0, 0]),
+            reply_at(NOW - 10.0, "claude-code", "opus", None, "k3", [900, 1, 0, 0]),
+        ];
+        let srv = Arc::new(Mutex::new(Srv { on: true, ..Srv::default() }));
+        let acct = account(&stub(srv.clone()));
+        let client = Client::new();
+        state(&dir, readers(vec![uses.clone()]).0).tick(&acct, &client, NOW).unwrap();
+        if old {
+            let mut file: Value = serde_json::from_str(&fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
+            file.as_object_mut().unwrap().remove("names");
+            fs::write(dir.join(FILE), file.to_string()).unwrap();
+        }
+        change(&alpha);
+        let later: Vec<Use> = later.into_iter().map(|u| Use { cwd: Some(alpha.clone()), ..u }).collect();
+        state(&dir, readers(vec![[uses.clone(), later.clone()].concat()]).0).tick(&acct, &client, NOW + 60.0).unwrap();
+        state(&dir, readers(vec![[later, uses].concat()]).0).tick(&acct, &client, NOW + 120.0).unwrap();
+        let mut rows: Vec<Row> = srv.lock().unwrap().posts[1..].iter().flat_map(|p| serde_json::from_value::<Vec<Row>>(p["hours"].clone()).unwrap()).collect();
+        rows.sort_by_key(|r| r.hour);
+        let _ = fs::remove_dir_all(&dir);
+        rows
+    }
+
+    #[test]
+    fn a_reply_keeps_the_project_it_was_first_filed_under_when_its_folder_changes() {
+        let remote = |p: &Path| fs::write(p.join(".git/config"), "[remote \"origin\"]\n\turl = git@github.com:ada/alpha.git\n").unwrap();
+        let gone = |p: &Path| fs::remove_dir_all(p).unwrap();
+        for old in [false, true] {
+            assert_eq!(resent("remote", old, remote, vec![]), [], "a remote, old file: {old}");
+            assert_eq!(resent("gone", old, gone, vec![]), [], "deleted, old file: {old}");
+            let new = reply_at(NOW + 4000.0 - 3950.0, "claude-code", "sonnet", None, "k4", [7, 1, 0, 0]);
+            let rows = resent("later", old, remote, vec![new]);
+            assert_eq!(rows.iter().map(|r| (r.model.as_str(), r.project.as_deref(), r.input)).collect::<Vec<_>>(), [("sonnet", Some("ada/alpha"), 7)], "what came after, once");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_a_folder_path_is_not_sent_again() {
+        let mut t = Totals::default();
+        t.add(1, 7300.0, Key { project: Some(r"\\Users\\Ada L\\game".into()), ..key(7200, "m") }, Counts { input: 5, ..Counts::default() });
+        assert!(t.changed(&HashMap::new()).is_empty());
     }
 
     fn srv_url(srv: &Arc<Mutex<Srv>>) -> String {

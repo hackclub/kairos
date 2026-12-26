@@ -186,14 +186,15 @@ fn run(replace: Option<u32>) -> Result<()> {
     wsl_editor::spawn(dir.clone());
     shadow::spawn(shadow.clone(), dir.clone(), bound.clone(), tx.clone());
     let (ftx, frx) = mpsc::channel();
-    focus::spawn(frx, tx.clone(), wtx, browser.clone(), excluded.clone(), godot);
+    focus::spawn(frx, tx.clone(), wtx.clone(), browser.clone(), excluded.clone(), godot);
     let backends = platform::spawn(Sinks { foreground: ftx, events: tx.clone() });
     let upstream_of = dir.clone();
     let waka = api::Wakatime { shadow, sessions, bound, upstream: Box::new(move || kairos_core::wakatime::upstream(&upstream_of)) };
     api::spawn(api::Ctx::new(paths::API_PORT, dir.clone(), status.clone(), browser, excluded, tx.clone(), relay, waka), paths::API_PORT);
     diag!("kairosd: started, log dir {}", dir.display());
 
-    let recorder = Recorder::open(&dir, status.clone(), hooks)?;
+    let mut recorder = Recorder::open(&dir, status.clone(), hooks)?;
+    recorder.tell(wtx);
     thread::Builder::new().name("recorder".into()).spawn(move || {
         let code = match recorder.run(backends, rx) {
             Ok(()) => 0,

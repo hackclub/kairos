@@ -480,8 +480,8 @@ pub fn emptied(path: &Path) -> bool {
 
 pub fn take(data: &Path, path: &Path) -> Result<()> {
     let _lock = lock(data)?;
-    unmark_parked(data)?;
-    take_locked(data, path)
+    take_locked(data, path)?;
+    unmark_parked(data)
 }
 
 fn take_locked(data: &Path, path: &Path) -> Result<()> {
@@ -878,6 +878,11 @@ mod tests {
         park(&dir).unwrap();
         take(&dir, &cfg).unwrap();
         assert!(!parked(&dir), "turning it on again clears it too");
+
+        park(&dir).unwrap();
+        assert!(take(&dir, &dir).is_err(), "a folder can't be a config");
+        assert!(parked(&dir), "or the relay would drop what waits for Hackatime");
+        assert_eq!(unpark(&dir).unwrap(), Some(cfg.clone()));
         let _ = fs::remove_dir_all(&dir);
     }
 

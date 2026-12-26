@@ -70,18 +70,23 @@ fn scan(dir: &Path, from: &State, mut f: impl FnMut(&str, &str, usize) -> bool) 
         };
         let Ok(file) = File::open(&path) else { continue };
         let mut reader = BufReader::new(file);
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         let mut n = 0;
         loop {
             buf.clear();
-            if !matches!(reader.read_line(&mut buf), Ok(c) if c > 0) || !buf.ends_with('\n') {
+            if !matches!(reader.read_until(b'\n', &mut buf), Ok(c) if c > 0) || !buf.ends_with(b"\n") {
                 break;
             }
             n += 1;
-            if n <= skip || buf.trim().is_empty() {
+            if n <= skip {
                 continue;
             }
-            if !f(buf.trim_end(), &name, n) {
+            // A damaged line can be anything.
+            let line = String::from_utf8_lossy(&buf);
+            if line.trim().is_empty() {
+                continue;
+            }
+            if !f(line.trim_end(), &name, n) {
                 return;
             }
         }
@@ -323,10 +328,12 @@ mod tests {
         let ev = chain(3);
         let line = |e: &Event| serde_json::to_string(e).unwrap() + "\n";
         let half = &line(&ev[1])[..30];
-        fs::write(dir.join("events-2026-11-19.jsonl"), format!("{}{}\n\0\0\0\n{}{}", line(&ev[0]), half, line(&ev[1]), line(&ev[2]))).unwrap();
+        let text = [line(&ev[0]).as_bytes(), half.as_bytes(), b"\n\0\0\0\n\xff\xfe\x80\n", line(&ev[1]).as_bytes(), line(&ev[2]).as_bytes()].concat();
+        fs::write(dir.join("events-2026-11-19.jsonl"), text).unwrap();
         let b = next_batch(&dir, &State::default(), 100).unwrap();
         assert_eq!(hashes(&b), [ev[0].hash.clone(), ev[1].hash.clone(), ev[2].hash.clone()]);
         assert!(next_batch(&dir, &b.end, 100).is_none());
+        assert_eq!(crate::event::load_events(&dir.join("events-2026-11-19.jsonl")).unwrap().len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

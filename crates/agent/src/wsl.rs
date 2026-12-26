@@ -274,14 +274,16 @@ if [ -n "$WT" ]; then
     tr '\0' '\n' < "$e" 2>/dev/null | grep -qxF -- "WT_SESSION=$WT" && W="$W $p"
   done
   if [ -n "$W" ]; then
+    # A pane has the session of the tab its tmux server was started in, whichever tab shows it.
     R=$(printf '%s\n' "$T" | awk -F'\t' -v w=" $W " '
-      { p[$1] = $2; tty[$1] = $3 }
+      { p[$1] = $2; tty[$1] = $3; c[$1] = $4 }
       END {
         n = split(w, a, " ")
         for (i = 1; i <= n; i++) if (tty[a[i]] + 0 > 0) keep = keep " " a[i] " "
         if (keep == "") exit
         n = split(keep, a, " ")
-        for (i = 1; i <= n; i++) if (index(keep, " " p[a[i]] " ") == 0 && !seen[a[i]]++) o = o (o ? " " : "") a[i]
+        for (i = 1; i <= n; i++) if (c[a[i]] ~ /^tmux/) shown = 1
+        for (i = 1; i <= n; i++) if (index(keep, " " p[a[i]] " ") == 0 && (shown || c[p[a[i]]] !~ /^tmux/) && !seen[a[i]]++) o = o (o ? " " : "") a[i]
         print o
       }
     ')
@@ -918,6 +920,36 @@ mod tests {
         assert_eq!(s.cwd(510), Some(PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\ada\proj")));
         assert_eq!(s.cwd(511), Some(PathBuf::from(r"C:\Users\ada\work")));
         assert!(Shown::parse("Ubuntu-24.04", "").is_none());
+    }
+
+    /// Each tab's own programs as the probe finds them, with one tmux started in tab a and shown in tab b, and one started
+    /// and shown in tab c on a socket the probe doesn't know.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs tmux and script"]
+    fn a_tmux_pane_belongs_to_the_tab_that_shows_it() {
+        use std::process::{Command, Stdio};
+        let id = std::process::id();
+        let (one, other) = (format!("kairos-{id}"), format!("kairos-other-{id}"));
+        // Out of this process's own tree, which the probe leaves out. Everything ends by itself.
+        let tab = |tab: &str, run: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", "setsid script -qfc \"$1\" /dev/null &", "_", run]).env("WT_SESSION", format!("{tab}-{id}")).env("TERM", "xterm").env_remove("TMUX");
+            c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        };
+        tab("a", &format!("tmux new-session -d -s {one} 'sleep 6.1'"));
+        std::thread::sleep(Duration::from_millis(700));
+        tab("a", "sh -c 'sleep 6.2; :'");
+        tab("b", &format!("sh -c 'tmux attach -t {one}; :'"));
+        tab("c", &format!("sh -c 'tmux -L {other} new-session \"sleep 6.3\"; :'"));
+        std::thread::sleep(Duration::from_millis(1500));
+        let sleeps = |tab: &str| {
+            let out = Command::new("sh").args(["-c", PROBE, "_", &format!("{tab}-{id}"), "0"]).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.lines().filter_map(|l| l.split('\t').nth(5)?.strip_prefix("sleep\u{1f}")).map(|l| l.trim_end_matches('\u{1f}').to_string()).collect::<Vec<_>>()
+        };
+        let got = ["a", "b", "c"].map(sleeps);
+        assert_eq!(got, [["6.2"], ["6.1"], ["6.3"]]);
     }
 
     #[test]

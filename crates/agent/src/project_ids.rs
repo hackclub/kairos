@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use kairos_core::event::{Event, Kind};
 use kairos_core::exclude::Exclusions;
+use kairos_core::project::named_after_path;
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "project-ids.json";
@@ -14,11 +16,19 @@ struct Seen {
     at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     link: Option<String>,
+    /// The ids it had before that the log doesn't say yet are this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    was: Vec<String>,
+    /// `link` isn't in the log yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsent: bool,
 }
 
 pub struct ProjectIds {
     path: PathBuf,
     roots: HashMap<String, Seen>,
+    /// The roots and what was reported of each since kairosd started, so what isn't in the log yet is reported once a run.
+    told: HashSet<(String, String)>,
 }
 
 fn is_repo(id: &str) -> bool {
@@ -28,43 +38,76 @@ fn is_repo(id: &str) -> bool {
 impl ProjectIds {
     pub fn load(dir: &Path) -> ProjectIds {
         let path = dir.join(FILE);
-        let roots = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        ProjectIds { path, roots }
+        let mut roots: HashMap<String, Seen> = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // Before 0.1.68 a remote that was a Windows folder made its whole path the id, and an alias would send it again.
+        roots.retain(|_, s| !s.id.contains('\\'));
+        ProjectIds { path, roots, told: HashSet::new() }
+    }
+
+    /// `root`'s remote is the folder `remote`. An id made from that path is dropped without a word.
+    pub fn drop_path(&mut self, root: &Path, remote: &str) {
+        let key = root.to_string_lossy();
+        if self.roots.get(&*key).is_some_and(|s| named_after_path(&s.id, remote)) {
+            self.roots.remove(&*key);
+        }
     }
 
     /// A repo id never gives way to a bare folder name: that only happens when the remote can't be read for a moment, or was removed.
-    pub fn observe(&mut self, root: &Path, id: &str, now: f64) -> Option<String> {
+    /// The old ids to report, again after a restart until `written` has them.
+    pub fn observe(&mut self, root: &Path, id: &str, now: f64) -> Vec<String> {
         let key = root.to_string_lossy().into_owned();
+        let first = self.told.insert((key.clone(), id.to_string()));
         let old = match self.roots.get_mut(&key) {
             Some(seen) if seen.id == id => {
                 seen.at = now;
-                return None;
+                return if first { seen.was.clone() } else { Vec::new() };
             }
             Some(seen) if is_repo(&seen.id) && !is_repo(id) => {
                 seen.at = now;
-                return None;
+                return Vec::new();
             }
-            Some(seen) => Some(std::mem::replace(&mut seen.id, id.to_string())),
+            Some(seen) => {
+                let from = std::mem::replace(&mut seen.id, id.to_string());
+                seen.was.retain(|w| *w != from && w != id);
+                seen.was.push(from);
+                seen.was.clone()
+            }
             None => {
-                self.roots.insert(key, Seen { id: id.to_string(), at: now, link: None });
+                self.roots.insert(key, Seen { id: id.to_string(), at: now, link: None, was: Vec::new(), unsent: false });
                 self.evict();
-                None
+                Vec::new()
             }
         };
         self.save();
         old
     }
 
-    /// True when no root has had `url` yet, so it's sent once, not once per look, restart or clone.
+    /// True when no root has had `url` yet, so it's sent once, not once per look, restart or clone. Again after a restart
+    /// until `written` has it.
     pub fn link(&mut self, root: &Path, url: &str) -> bool {
         let sent = self.roots.values().any(|s| s.link.as_deref() == Some(url));
-        let Some(seen) = self.roots.get_mut(root.to_string_lossy().as_ref()) else { return false };
+        let key = root.to_string_lossy().into_owned();
+        let Some(seen) = self.roots.get_mut(&key) else { return false };
+        let first = self.told.insert((key, url.to_string()));
         if seen.link.as_deref() == Some(url) {
-            return false;
+            return first && seen.unsent;
         }
         seen.link = Some(url.to_string());
+        seen.unsent = !sent;
         self.save();
         !sent
+    }
+
+    /// `e` is in the log, so it needn't be reported again.
+    pub fn written(&mut self, e: &Event) {
+        for seen in self.roots.values_mut() {
+            match &e.kind {
+                Kind::ProjectAlias { from } if e.project.as_ref() == Some(&seen.id) => seen.was.retain(|w| w != from),
+                Kind::ProjectRepo { url } if seen.link.as_ref() == Some(url) => seen.unsent = false,
+                _ => {}
+            }
+        }
+        self.save();
     }
 
     pub fn forget(&mut self, ex: &Exclusions) {
@@ -110,11 +153,39 @@ mod tests {
         let dir = tmp("rename");
         let root = Path::new("/home/ada/Projects/game");
         let mut ids = ProjectIds::load(&dir);
-        assert_eq!(ids.observe(root, "game", 1.0), None);
-        assert_eq!(ids.observe(root, "game", 2.0), None);
-        assert_eq!(ids.observe(root, "ada/game", 3.0).as_deref(), Some("game"));
-        assert_eq!(ids.observe(root, "ada/game", 4.0), None);
-        assert_eq!(ids.observe(root, "ada/space-game", 5.0).as_deref(), Some("ada/game"));
+        assert!(ids.observe(root, "game", 1.0).is_empty());
+        assert!(ids.observe(root, "game", 2.0).is_empty());
+        assert_eq!(ids.observe(root, "ada/game", 3.0), ["game"]);
+        assert!(ids.observe(root, "ada/game", 4.0).is_empty());
+        ids.written(&alias("game", "ada/game"));
+        assert_eq!(ids.observe(root, "ada/space-game", 5.0), ["ada/game"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn alias(from: &str, to: &str) -> Event {
+        Event::new(1.0, Some(to.into()), Kind::ProjectAlias { from: from.into() })
+    }
+
+    #[test]
+    fn what_did_not_reach_the_log_is_reported_again_after_a_restart() {
+        let dir = tmp("owed");
+        let (root, url) = (Path::new("/p/game"), "https://gitlab.com/ada/game");
+        let mut ids = ProjectIds::load(&dir);
+        ids.observe(root, "game", 1.0);
+        assert_eq!(ids.observe(root, "ada/game", 2.0), ["game"]);
+        assert!(ids.link(root, url));
+
+        let mut ids = ProjectIds::load(&dir);
+        assert_eq!(ids.observe(root, "ada/game", 3.0), ["game"]);
+        assert!(ids.link(root, url));
+        assert!(ids.observe(root, "ada/game", 4.0).is_empty() && !ids.link(root, url), "once a run");
+        ids.written(&alias("game", "ada/game"));
+        ids.written(&Event::new(1.0, Some("ada/game".into()), Kind::ProjectRepo { url: url.into() }));
+
+        let mut ids = ProjectIds::load(&dir);
+        assert!(ids.observe(root, "ada/game", 5.0).is_empty() && !ids.link(root, url));
+        assert_eq!(ids.observe(root, "ada/other", 6.0), ["ada/game"]);
+        assert_eq!(ids.observe(root, "ada/game", 7.0), ["ada/other"], "back to the name it had");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -124,8 +195,8 @@ mod tests {
         let root = Path::new("/home/ada/Projects/game");
         let mut ids = ProjectIds::load(&dir);
         ids.observe(root, "ada/game", 1.0);
-        assert_eq!(ids.observe(root, "game", 2.0), None);
-        assert_eq!(ids.observe(root, "ada/game", 3.0), None);
+        assert!(ids.observe(root, "game", 2.0).is_empty());
+        assert!(ids.observe(root, "ada/game", 3.0).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -137,8 +208,8 @@ mod tests {
         ids.observe(a, "a", 1.0);
         ids.observe(b, "b", 1.0);
         let mut ids = ProjectIds::load(&dir);
-        assert_eq!(ids.observe(a, "ada/a", 2.0).as_deref(), Some("a"));
-        assert_eq!(ids.observe(b, "b", 2.0), None);
+        assert_eq!(ids.observe(a, "ada/a", 2.0), ["a"]);
+        assert!(ids.observe(b, "b", 2.0).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -152,6 +223,7 @@ mod tests {
         ids.observe(a, "ada/game", 1.0);
         assert!(ids.link(a, gitlab));
         assert!(!ids.link(a, gitlab));
+        ids.written(&Event::new(1.0, Some("ada/game".into()), Kind::ProjectRepo { url: gitlab.into() }));
         let mut ids = ProjectIds::load(&dir);
         assert!(!ids.link(a, gitlab), "not again after a restart");
         ids.observe(b, "ada/game", 2.0);

@@ -4,7 +4,7 @@ use kairos_core::credit::{
     V6Params, FILL_SECS, HERE_CARRY_SECS, PAUSE_MAX_SECS, REVISION, TURN_MAX_SECS,
 };
 use kairos_core::event::{input_bits, verify_chain, App, Ask, Class, Event, Guarded, Kind, SentFrom, GENESIS};
-use kairos_core::project::{normalize_remote, origin_url};
+use kairos_core::project::{local_remote, named_after_path, normalize_remote, origin_url};
 use kairos_core::shape::{Marked, Shape};
 use kairos_core::{human_credits, last_turn, prompt_stats, total_secs, Turn};
 use serde_json::json;
@@ -227,6 +227,47 @@ fn remote_urls_normalize_to_owner_repo() {
         assert_eq!(normalize_remote(url).as_deref(), Some("hackclub/hackatime"), "{url}");
     }
     assert_eq!(normalize_remote("git@gitlab.com:group/sub/repo.git").as_deref(), Some("sub/repo"));
+    assert_eq!(normalize_remote("gcrypt::git@github.com:ada/game.git").as_deref(), Some("ada/game"));
+    assert_eq!(normalize_remote("g:ada/game.git").as_deref(), (!cfg!(windows)).then_some("ada/game"), "a one letter host");
+}
+
+#[test]
+fn a_remote_that_is_a_folder_names_no_project() {
+    for url in [
+        r"C:\Users\Ada L\repo.git",
+        r"C:\\Users\\Ada L\\repo.git",
+        "C:/Users/ada/repo",
+        "/home/ada/repo",
+        "/home/ada/a:b/repo",
+        "file:///C:/Users/ada/repo",
+        "FILE:///home/ada/repo",
+        r"\\server\share\repo",
+        "//server/share/repo",
+        r"\\wsl.localhost\Ubuntu\home\ada\repo",
+        r"..\ada\repo",
+        "../ada/repo",
+        "./a:b/repo",
+        "~/repo",
+        "repo",
+        "gcrypt::/home/ada/repo",
+    ] {
+        assert_eq!(normalize_remote(url), None, "{url}");
+        assert!(local_remote(url) || url.contains("::"), "{url}");
+    }
+    assert_eq!(normalize_remote(r"ada@pc:C:\Users\ada\repo"), None);
+    let cfg = "[remote \"origin\"]\n\turl = \"C:/Users/ada/a;b\"\n";
+    assert_eq!(origin_url(cfg).as_deref().and_then(normalize_remote), None);
+}
+
+#[test]
+fn an_id_made_from_a_folder_remote_is_told_apart() {
+    assert!(named_after_path("ada/repo", "/home/ada/repo.git"));
+    assert!(named_after_path("ada/repo", "file:///C:/Users/ada/repo"));
+    assert!(named_after_path(r"\\Users\\Ada L\\repo", r"C:\\Users\\Ada L\\repo.git"));
+    assert!(!named_after_path("repo", "/home/ada/repo"), "the folder's own name");
+    assert!(!named_after_path("hackclub/repo", "/home/ada/repo"));
+    assert!(!named_after_path("a/repo", "/home/ada/repo"));
+    assert!(!named_after_path("ada/repo", "git@github.com:ada/repo.git"));
 }
 
 #[test]

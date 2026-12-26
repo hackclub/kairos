@@ -46,6 +46,9 @@ pub struct Entry {
     pub user_agent: Option<String>,
     pub machine_name: Option<String>,
     pub timezone: Option<String>,
+    /// The host it was meant for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     #[serde(skip)]
     pub body: Vec<u8>,
 }
@@ -237,6 +240,8 @@ struct Worker {
     to: fn(&Path) -> Option<Upstream>,
     gone: &'static str,
     spool: Arc<Spool>,
+    /// The second tracker's lane, for the first one's.
+    second: Option<(Arc<Spool>, SyncSender<()>)>,
     client: Fresh,
     timing: Timing,
     failures: u32,
@@ -254,6 +259,12 @@ impl Worker {
         let doubled = t.first_backoff.saturating_mul(2u32.saturating_pow(self.failures.min(16)));
         self.failures = self.failures.saturating_add(1);
         after.unwrap_or(doubled).clamp(t.first_backoff, t.max_backoff)
+    }
+
+    /// Someone who connects Hackatime keeps their own tracker as the second one, and what waits for it goes there.
+    fn moved(&self, to: &Upstream, entry: &Entry) -> Option<&(Arc<Spool>, SyncSender<()>)> {
+        let meant = entry.to.as_deref().filter(|m| *m != to.host())?;
+        self.second.as_ref().filter(|_| wakatime::second_upstream(&self.data).is_some_and(|t| t.host() == meant))
     }
 
     fn drain(&mut self) -> Next {
@@ -275,6 +286,14 @@ impl Worker {
             let Some((seq, entry)) = self.spool.front() else {
                 return Next::Idle;
             };
+            if let Some((spool, wake)) = self.moved(&to, &entry) {
+                if spool.push(&entry).is_err() {
+                    return Next::After(self.backoff(None));
+                }
+                let _ = wake.try_send(());
+                self.spool.done(seq);
+                continue;
+            }
             match send(self.client.get(), &to, &entry) {
                 Outcome::Sent => {
                     if self.told.failing || self.told.refused.is_some() {
@@ -338,9 +357,10 @@ struct Lane {
 }
 
 impl Lane {
-    fn start(data: PathBuf, dir: PathBuf, to: fn(&Path) -> Option<Upstream>, gone: &'static str, timing: Timing, max_requests: usize, max_bytes: u64) -> Lane {
+    fn start(data: PathBuf, dir: PathBuf, to: fn(&Path) -> Option<Upstream>, gone: &'static str, second: Option<&Lane>, timing: Timing, max_requests: usize, max_bytes: u64) -> Lane {
         let spool = Arc::new(Spool::open(dir, max_requests, max_bytes));
         let (wake, woken) = mpsc::sync_channel(1);
+        let second = second.map(|l| (l.spool.clone(), l.wake.clone()));
         let client = Fresh::new(move || {
             Client::builder()
                 .timeout(timing.timeout)
@@ -351,7 +371,7 @@ impl Lane {
         });
         match client {
             Ok(client) => {
-                let worker = Worker { data, to, gone, spool: spool.clone(), client, timing, failures: 0, told: Told::default() };
+                let worker = Worker { data, to, gone, spool: spool.clone(), second, client, timing, failures: 0, told: Told::default() };
                 thread::Builder::new().name("relay".into()).spawn(move || worker.run(woken)).map_or_else(|e| diag!("kairosd: not passing editor heartbeats on: {e}"), drop);
             }
             Err(e) => diag!("kairosd: not passing editor heartbeats on: {e}"),
@@ -387,19 +407,22 @@ pub fn spawn(data: PathBuf) -> Relay {
 }
 
 fn start(data: PathBuf, timing: Timing, max_requests: usize, max_bytes: u64) -> Relay {
-    let lane = |dir, to, gone| Lane::start(data.clone(), dir, to, gone, timing, max_requests, max_bytes);
-    let first = lane(wakatime::relay_dir(&data), wakatime::upstream, "editor heartbeats have nowhere to go on to any more, dropping the ones waiting");
+    let lane = |dir, to, gone, second| Lane::start(data.clone(), dir, to, gone, second, timing, max_requests, max_bytes);
     let second = lane(
         wakatime::second_relay_dir(&data),
         wakatime::second_upstream,
         "dropping editor heartbeats that waited for a tracker Kairos no longer passes them on to",
+        None,
     );
+    let first = lane(wakatime::relay_dir(&data), wakatime::upstream, "editor heartbeats have nowhere to go on to any more, dropping the ones waiting", Some(&second));
     Relay { data, first, second }
 }
 
 impl Relay {
-    pub fn push(&self, entry: Entry) {
-        if wakatime::upstream(&self.data).is_some() || wakatime::parked(&self.data) {
+    pub fn push(&self, mut entry: Entry) {
+        let first = wakatime::upstream(&self.data);
+        entry.to = first.as_ref().map(|u| u.host().to_string());
+        if first.is_some() || wakatime::parked(&self.data) {
             self.first.push(&entry);
         }
         if wakatime::second_upstream(&self.data).is_some() || (wakatime::parked(&self.data) && wakatime::has_second(&self.data)) {
@@ -499,6 +522,7 @@ mod tests {
             user_agent: Some("wakatime/v1.102.1 (linux) go1.22.5 vim/9.1 vim-wakatime/11.2.0".into()),
             machine_name: Some("laptop".into()),
             timezone: Some("Europe/Berlin".into()),
+            to: None,
             body: format!(r#"[{{"entity":"/p/a{n}.rs","time":{n}.5}}]"#).into_bytes(),
         }
     }
@@ -614,6 +638,27 @@ mod tests {
         assert_eq!(within(&seen).body, beat(1).body);
         assert_eq!(within(&seen).body, beat(2).body, "in the order they came in");
         until("the spool empties", || waiting(&dir) == 0);
+    }
+
+    #[test]
+    fn what_waits_for_someones_own_tracker_still_goes_there_once_they_connect_hackatime() {
+        let dir = Dir::new("connects");
+        let (own, at_own) = fake(vec![(503, None)]);
+        dir.upstream(Some(&own), Some(SECOND_KEY));
+        let slow = Timing { first_backoff: Duration::from_millis(500), max_backoff: Duration::from_millis(500), ..quick() };
+        let relay = start(dir.0.clone(), slow, 100, 1 << 20);
+        relay.push(beat(1));
+        within(&at_own);
+
+        let (hackatime, at_hackatime) = fake(vec![]);
+        dir.upstream(Some(&hackatime), Some(KEY));
+        set_second(&dir, Some(&own));
+        let got = within(&at_own);
+        assert_eq!((got.authorization, got.body), (auth(SECOND_KEY), beat(1).body));
+        relay.push(beat(2));
+        assert_eq!(within(&at_hackatime).body, beat(2).body, "only what came after");
+        assert_eq!(within(&at_own).body, beat(2).body);
+        until("both queues empty", || waiting(&dir) == 0 && second_waiting(&dir) == 0);
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub enum Watch {
     /// folder isn't watched.
     Seen(PathBuf, String),
     Fs(notify::Event),
+    /// An alias or a repo address that is in the log.
+    Written(Event),
 }
 
 fn ignored(path: &Path) -> bool {
@@ -152,19 +154,22 @@ impl State {
 }
 
 fn observe(root: &Path, id: &str, ids: &mut ProjectIds, out: &Sender<Msg>) {
-    if let Some(from) = ids.observe(root, id, now()) {
+    let remote = git_config(root).and_then(|c| origin_url(&std::fs::read_to_string(c).ok()?));
+    if let Some(remote) = &remote {
+        ids.drop_path(root, remote);
+    }
+    for from in ids.observe(root, id, now()) {
         diag!("kairosd: project {from} is now {id}");
         let _ = out.send(Msg::Event(Event::new(now(), Some(id.to_string()), Kind::ProjectAlias { from })));
     }
-    if let Some(url) = link_of(root, id).filter(|url| ids.link(root, url)) {
+    if let Some(url) = remote.and_then(|r| link_of(&r, id)).filter(|url| ids.link(root, url)) {
         let _ = out.send(Msg::Event(Event::new(now(), Some(id.to_string()), Kind::ProjectRepo { url })));
     }
 }
 
 // None when the config now names another repo than the one `id` came from.
-fn link_of(root: &Path, id: &str) -> Option<String> {
-    let remote = origin_url(&std::fs::read_to_string(git_config(root)?).ok()?)?;
-    repo_link(&remote).filter(|_| normalize_remote(&remote).as_deref() == Some(id))
+fn link_of(remote: &str, id: &str) -> Option<String> {
+    repo_link(remote).filter(|_| normalize_remote(remote).as_deref() == Some(id))
 }
 
 // A repo cloned inside a watched folder is its own project, as it is for agent edits.
@@ -498,8 +503,50 @@ mod tests {
         };
         assert_eq!((e.project.as_deref(), e.kind), (Some("ada/game"), Kind::ProjectRepo { url: "https://gitlab.com/ada/game".into() }));
         assert!(orx.recv_timeout(Duration::from_secs(1)).is_err());
-        let (_keep2, again) = watch(&base);
+        let (keep, again) = watch(&base);
+        let Msg::Event(e) = again.recv_timeout(Duration::from_secs(3)).expect("again, as the log never got it") else {
+            panic!("expected an event");
+        };
+        keep.send(Watch::Written(e)).unwrap();
+        assert!(again.recv_timeout(Duration::from_secs(1)).is_err());
+        let (_keep3, again) = watch(&base);
         assert!(again.recv_timeout(Duration::from_secs(1)).is_err(), "nor after a restart");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_id_made_from_a_folder_path_is_never_reported_as_an_old_name() {
+        let base = std::env::temp_dir().join(format!("kairos-watch-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("data")).unwrap();
+        #[cfg(not(windows))]
+        let base = base.canonicalize().unwrap();
+        let (mut saved, dirs) = (serde_json::Map::new(), ["game", "site"]);
+        for (dir, url, old) in [("game", r"C:\\Users\\Ada L\\game.git", r"\\Users\\Ada L\\game"), ("site", "/home/ada/site", "ada/site"), ("app", "https://github.com/bri/app", r"\\Users\\Ada L\\app")] {
+            fs::create_dir_all(base.join(dir).join(".git")).unwrap();
+            fs::write(base.join(dir).join(".git/config"), format!("[remote \"origin\"]\n\turl = {url}\n")).unwrap();
+            saved.insert(base.join(dir).to_string_lossy().into(), serde_json::json!({ "id": old, "at": 1.0 }));
+        }
+        fs::write(base.join("data/project-ids.json"), serde_json::Value::from(saved).to_string()).unwrap();
+        let (wtx, wrx) = mpsc::channel();
+        let (otx, orx) = mpsc::channel();
+        spawn(wrx, wtx.clone(), otx, base.join("data"), mpsc::channel().0, Arc::new(Excluded::new(base.join("data"))));
+        let look = |dir: &str| {
+            let p = project_of(&base.join(dir)).unwrap();
+            wtx.send(Watch::Seen(p.root, p.id.clone())).unwrap();
+            p.id
+        };
+        assert_eq!(dirs.map(look), dirs);
+        assert_eq!(look("app"), "bri/app", "it got its remote before the update");
+        // Then they get a remote of their own.
+        std::thread::sleep(Duration::from_millis(300));
+        for dir in dirs {
+            fs::write(base.join(dir).join(".git/config"), format!("[remote \"origin\"]\n\turl = https://github.com/bri/{dir}\n")).unwrap();
+            look(dir);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let told: Vec<Kind> = orx.try_iter().filter_map(|m| if let Msg::Event(e) = m { Some(e.kind) } else { None }).collect();
+        assert_eq!(told, dirs.map(|d| Kind::ProjectAlias { from: d.into() }));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -596,6 +643,7 @@ pub fn spawn(
                         st.seen(root, id, &ex, &mut ids, &out, &git);
                     }
                 }
+                Ok(Watch::Written(e)) => ids.written(&e),
                 Ok(Watch::Fs(ev)) => {
                     let counts = matches!(
                         ev.kind,
