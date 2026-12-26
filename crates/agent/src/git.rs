@@ -1150,7 +1150,7 @@ fn plain(p: PathBuf) -> PathBuf {
 
 pub fn spawn(rx: Receiver<Cmd>, tx_self: Sender<Cmd>, out: Sender<Msg>, dir: PathBuf, excluded: Arc<Excluded>) {
     let _ = thread::Builder::new().name("git".into()).spawn(move || {
-        crate::stuck::worker("git reader");
+        let _worker = crate::stuck::worker("git reader");
         let mut engine = Engine::new(Git::default(), dir.join(STATE_FILE), excluded);
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {

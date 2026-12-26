@@ -46,7 +46,7 @@ pub fn spawn(dir: PathBuf, status: Shared) {
         return;
     };
     let _ = thread::Builder::new().name("updater".into()).spawn(move || {
-        crate::stuck::worker("updater");
+        let _worker = crate::stuck::worker("updater");
         alive::rest(|| thread::sleep(FIRST));
         // This kairosd has stayed up, so the version before it is no longer needed.
         if let Ok(Some(_lock)) = update::lock(&dir) {

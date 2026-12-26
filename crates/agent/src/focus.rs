@@ -93,7 +93,7 @@ pub fn spawn(reports: Receiver<Option<Foreground>>, events: Sender<Msg>, watch: 
 }
 
 fn run(reports: &Receiver<Option<Foreground>>, events: &Sender<Msg>, watch: &Sender<Watch>, browser: &BrowserState, excluded: &Excluded, godot: godot::Handle) {
-    crate::stuck::worker("focus reader");
+    let _worker = crate::stuck::worker("focus reader");
     let mut current: Option<Foreground> = None;
     let mut last: Option<Seen> = None;
     let mut recheck = RECHECK;
