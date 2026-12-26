@@ -105,6 +105,7 @@ fn add_app(dir: &Path, install_dir: &Path, target: &str, client: &update::Client
     match client.add_app(release, target, install_dir, env!("CARGO_PKG_VERSION")) {
         Ok(update::App::Added) => {
             diag!("kairosd: added kairos-app {}", release.version);
+            menu_entry(install_dir, target);
             Ok(true)
         }
         Ok(update::App::Current) => Ok(true),
@@ -115,6 +116,11 @@ fn add_app(dir: &Path, install_dir: &Path, target: &str, client: &update::Client
         }
         Err(e) => Err(e),
     }
+}
+
+/// Puts Kairos in the Start menu or app menu, or takes it out when the app is gone.
+fn menu_entry(install_dir: &Path, target: &str) {
+    let _ = quiet(Command::new(install_dir.join(&update::binaries(target)[0])).arg("menu-entry")).status();
 }
 
 /// Called by a starting kairosd once it holds the instance lock. If the update that installed it keeps starting without
@@ -148,6 +154,9 @@ pub fn watch() {
         drop(instance);
         diag!("kairosd: the updated kairosd is not running, put the previous version back");
         let names = update::binaries(target);
+        if !install_dir.join(update::app_binary(target)).exists() {
+            menu_entry(&install_dir, target);
+        }
         if cfg!(windows) {
             let _ = quiet(Command::new(install_dir.join(&names[0])).arg("uninstall-entry")).status();
         }
@@ -182,6 +191,9 @@ pub fn start_again(dir: &Path, why: &str) {
 
 fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     let names = update::binaries(target);
+    if !install_dir.join(update::app_binary(target)).exists() {
+        menu_entry(install_dir, target);
+    }
     if cfg!(windows) {
         let _ = quiet(Command::new(install_dir.join(&names[0])).arg("uninstall-entry")).status();
     }

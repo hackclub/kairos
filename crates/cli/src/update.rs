@@ -30,7 +30,12 @@ pub fn update(args: &[String]) -> Result<()> {
         if !check_only && install::here().desktop {
             if let Some(_lock) = release::lock(&data)? {
                 match client.add_app(&latest, target, &dir, &installed) {
-                    Ok(release::App::Added) => println!("Added the Kairos app."),
+                    Ok(release::App::Added) => {
+                        println!("Added the Kairos app.");
+                        if let Err(e) = crate::menu::sync() {
+                            println!("Note: {e:#}");
+                        }
+                    }
                     Ok(_) => {}
                     Err(e) => println!("Note: {e:#}"),
                 }

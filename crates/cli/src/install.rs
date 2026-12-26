@@ -185,6 +185,8 @@ fn replace(daemon: &Path, pid: u32) -> Result<&'static str> {
     Ok("started the new version")
 }
 
+pub use gen::desktop_exec;
+
 #[allow(dead_code)]
 mod gen {
     use std::path::{Path, PathBuf};
@@ -206,18 +208,23 @@ mod gen {
         )
     }
 
-    pub fn desktop_entry(daemon: &Path) -> String {
+    /// The value of `Exec` in a desktop entry.
+    pub fn desktop_exec(program: &Path) -> String {
         let mut quoted = String::new();
-        for c in daemon.display().to_string().chars() {
+        for c in program.display().to_string().chars() {
             if matches!(c, '"' | '`' | '$' | '\\') {
                 quoted.push('\\');
             }
             quoted.push(c);
         }
-        let exec = quoted.replace('\\', "\\\\").replace('%', "%%");
+        format!("\"{}\"", quoted.replace('\\', "\\\\").replace('%', "%%"))
+    }
+
+    pub fn desktop_entry(daemon: &Path) -> String {
+        let exec = desktop_exec(daemon);
         format!(
             "[Desktop Entry]\nType=Application\nName=Kairos\nComment=Kairos focus time tracker\n\
-             Exec=\"{exec}\"\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
+             Exec={exec}\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
         )
     }
 
@@ -1208,6 +1215,9 @@ pub fn install(args: &[String]) -> Result<()> {
     let daemon = dir.join(exe("kairosd"));
     place(&daemon_src, &daemon)?;
     place_app(&me.with_file_name(exe("kairos-app")), &dir.join(exe("kairos-app")), env.desktop);
+    if let Err(e) = crate::menu::sync() {
+        println!("Note: {e:#}");
+    }
     let started = os::enable(&daemon, env.desktop)?;
     desktop_integration();
     println!("{}", started_line(started, env.desktop, user_for_hint().as_deref()));
@@ -1331,6 +1341,9 @@ pub fn uninstall(args: &[String]) -> Result<()> {
     close_app();
     os::stop();
     os::disable()?;
+    if let Err(e) = crate::menu::remove() {
+        println!("Note: {e:#}");
+    }
     remove_desktop_integration();
     if let Err(e) = onpath::remove(&dir) {
         println!("Could not take Kairos off your PATH ({e:#}).");

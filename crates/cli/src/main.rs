@@ -8,6 +8,7 @@ mod hackatime;
 mod hook;
 mod install;
 mod labels;
+mod menu;
 mod pwsh;
 mod remote;
 mod report;
@@ -223,6 +224,10 @@ fn run() -> Result<ExitCode> {
         }
         Some("uninstall-entry") => {
             install::refresh_entry(env!("CARGO_PKG_VERSION"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("menu-entry") => {
+            menu::sync()?;
             return Ok(ExitCode::SUCCESS);
         }
         Some("verify") => {
