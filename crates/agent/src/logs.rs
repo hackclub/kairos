@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kairos_core::event::{Event, Kind, MAX_PATH_LEN};
+use kairos_core::event::{load_events_with, log_files, Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{editor_folders_version, loose_project, project_of, save_editor_folders, Project};
 use kairos_core::sources::t3code::{self, FromApp};
 use kairos_core::sources::{self, Found, Health};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::diag::diag;
 use crate::exclusions::Excluded;
@@ -30,21 +30,44 @@ const SLOW_PASS_SECS: u64 = 5;
 // A folder's project id changes when a remote is added or the repo renamed, so lookups expire.
 const PROJECT_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHED: usize = 8192;
+// The recorder has written what it was sent long before this.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(120);
+const OUTBOX: &str = "outbox";
+// The WSL reader's is kept like its readers' states.
+const FROM_APP: [&str; 2] = ["from_app", "from_app@wsl:"];
 
 // With the editor folders' version, as a folder just noted can name a project a lookup missed.
 pub(crate) type Lookups = HashMap<PathBuf, (Instant, u64, Option<Project>)>;
 
+#[derive(Default)]
 struct Checkpoints {
     state: Map<String, Value>,
     text: String,
+    // What was found up to the saved state and may not be in the event log yet. Saved with it, so stopping at any moment
+    // loses none of it and a start sends what the log lacks.
+    outbox: Vec<(Instant, Event)>,
 }
 
 impl Checkpoints {
+    fn hand_over(&mut self, path: &Path, updates: Map<String, Value>, events: &[Event]) -> bool {
+        self.outbox.extend(events.iter().cloned().map(|mut e| {
+            crate::labels::take(&mut e);
+            (Instant::now(), e)
+        }));
+        self.save(path, updates)
+    }
+
     fn save(&mut self, path: &Path, updates: Map<String, Value>) -> bool {
         if updates.is_empty() {
             return true;
         }
         self.state.extend(updates);
+        self.outbox.retain(|(at, _)| at.elapsed() < WRITTEN_WITHIN);
+        if self.outbox.is_empty() {
+            self.state.remove(OUTBOX);
+        } else {
+            self.state.insert(OUTBOX.into(), self.outbox.iter().map(|(_, e)| json!(e)).collect());
+        }
         let text = serde_json::to_string(&self.state).unwrap();
         if self.text == text {
             return true;
@@ -57,6 +80,23 @@ impl Checkpoints {
             false
         }
     }
+}
+
+// What of a saved outbox the event log in `dir` doesn't have.
+fn unwritten(outbox: Value, dir: &Path) -> Vec<Event> {
+    let mut left: Vec<Event> = serde_json::from_value(outbox).unwrap_or_default();
+    // Two days, for one that ended in between.
+    for file in log_files(dir).iter().rev().take(2) {
+        if left.is_empty() {
+            break;
+        }
+        let _ = load_events_with(file, |w| {
+            if let Some(i) = left.iter().position(|e| (e.ts, &e.project, &e.harness, &e.kind) == (w.ts, &w.project, &w.harness, &w.kind)) {
+                left.remove(i);
+            }
+        });
+    }
+    left
 }
 
 pub(crate) fn cached_project(cache: &mut Lookups, cwd: &PathBuf) -> Option<Project> {
@@ -247,6 +287,7 @@ impl Logs {
             // Read after the poll: anything it found was written before this, so a folder
             // excluded in the meantime is already on the list.
             let ex = self.excluded.current();
+            let (mut events, mut ended) = (Vec::new(), Vec::new());
             for mut f in found {
                 let thread = f.kind.session().and_then(|id| s.t3_thread(id));
                 t3.note(f.ts, &mut f.kind, thread.as_deref());
@@ -256,11 +297,23 @@ impl Logs {
                 let harness = s.harness_of(&f);
                 let turn_ended = matches!(f.kind, Kind::ReplyDone { .. }).then(|| claude_dir(harness, &f.kind));
                 if let Some(e) = event_of(f, harness, &ex, projects, &self.watch) {
-                    let _ = self.tx.send(Msg::Event(e));
+                    events.push(e);
                 }
-                if let Some(claude) = turn_ended {
-                    self.shadow.nudge(claude);
+                ended.extend(turn_ended);
+            }
+            // Before the next reader, which can hang on a share.
+            if count > 0 {
+                let from_app = t3.state().map(|v| (FROM_APP[usize::from(wsl_reader)].to_string(), v));
+                let updates = [(s.name().to_string(), s.state())].into_iter().chain(from_app).collect();
+                if !self.checkpoints.lock().unwrap_or_else(|e| e.into_inner()).hand_over(&self.state_path, updates, &events) {
+                    *saved_at = None;
                 }
+            }
+            for e in events {
+                let _ = self.tx.send(Msg::Event(e));
+            }
+            for claude in ended {
+                self.shadow.nudge(claude);
             }
             slow::note_n(if wsl_reader { "wsl_resolve" } else { "source_resolve" }, label, resolving, count);
             let h = s.health();
@@ -284,7 +337,7 @@ impl Logs {
         slow::note_n("source_pass", if wsl_reader { "wsl" } else { "native" }, pass, pass_found);
         self.longest_pass.fetch_max(pass.elapsed().as_secs(), Ordering::Relaxed);
         // A failed save must retry on the next poll, even if nothing more arrived.
-        if pass_found > 0 || saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
+        if saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
             let saving = Instant::now();
             let updates = srcs.iter().chain(wsl.iter().flat_map(|w| w.all())).map(|s| (s.name().to_string(), s.state())).collect();
             let saved = self.checkpoints.lock().unwrap_or_else(|e| e.into_inner()).save(&self.state_path, updates);
@@ -306,6 +359,7 @@ impl Logs {
 
     fn run(&self, mut srcs: Vec<Box<dyn sources::Source>>, mut wsl: Option<crate::wsl::Readers>, saved: Value) {
         let mut t3 = FromApp::new(t3code::default_dbs());
+        FROM_APP.iter().filter_map(|k| saved.get(*k)).for_each(|v| t3.restore(v));
         let mut projects = Lookups::new();
         let mut saved_at = None;
         let mut sessions_saved = Instant::now();
@@ -375,12 +429,18 @@ pub fn spawn(
                 s.restore(v);
             }
         }
+        let sent = state.remove(OUTBOX).map(|o| unwritten(o, state_path.parent().unwrap_or(Path::new("."))));
+        let outbox: Vec<(Instant, Event)> = sent.into_iter().flatten().map(|e| (Instant::now(), e)).collect();
+        for (_, e) in &outbox {
+            let _ = tx.send(Msg::Event(e.clone()));
+        }
+        let from_app = json!({ FROM_APP[0]: state.get(FROM_APP[0]) });
         // Either worker can save first. Keep the other's offsets, even for distros that haven't started yet.
-        state.retain(|k, _| k.contains("@wsl:") || srcs.iter().any(|s| s.name() == k));
+        state.retain(|k, _| k.contains("@wsl:") || k == FROM_APP[0] || srcs.iter().any(|s| s.name() == k));
         let saved = Value::Object(state.iter().filter(|(k, _)| k.contains("@wsl:")).map(|(k, v)| (k.clone(), v.clone())).collect());
         let logs = Arc::new(Logs {
             tx, watch, state_path, excluded, sessions, shadow, status,
-            checkpoints: Mutex::new(Checkpoints { state, text: String::new() }),
+            checkpoints: Mutex::new(Checkpoints { state, outbox, ..Checkpoints::default() }),
             health: Mutex::default(),
             longest_pass: AtomicU64::new(0),
         });
@@ -391,18 +451,18 @@ pub fn spawn(
                 logs.run(Vec::new(), Some(crate::wsl::Readers::new(logs.state_path.with_file_name("wsl"))), saved);
             });
         }
-        logs.run(srcs, None, Value::Null);
+        logs.run(srcs, None, from_app);
     });
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{channel, Receiver};
+
     use super::*;
 
     #[test]
     fn a_reader_report_carries_skipped_kinds_and_a_slow_pass() {
-        use std::sync::mpsc::channel;
-
         struct Slow(Duration);
         impl sources::Source for Slow {
             fn name(&self) -> &'static str { "codex" }
@@ -424,7 +484,7 @@ mod tests {
         let logs = Logs {
             tx, watch, state_path: base.join("sources.json"), excluded: Arc::new(Excluded::new(base.clone())),
             sessions: Arc::new(Sessions::in_memory()), shadow: Arc::new(Shadow::with_key(String::new())), status: status::shared(),
-            checkpoints: Mutex::new(Checkpoints { state: Map::new(), text: String::new() }), health: Mutex::default(),
+            checkpoints: Mutex::default(), health: Mutex::default(),
             longest_pass: AtomicU64::new(0),
         };
         let poll = |wait: Duration| {
@@ -525,11 +585,10 @@ mod tests {
 
     #[test]
     fn interleaved_saves_keep_both_readers_and_stopped_distros() {
-        use serde_json::json;
         let (base, _, _) = repos("checkpoints");
         let path = base.join("sources.json");
         let updates = |name: &str, offset| Map::from_iter([(name.to_string(), json!(offset))]);
-        let mut saved = Checkpoints { state: updates("codex@wsl:stopped", 5), text: String::new() };
+        let mut saved = Checkpoints { state: updates("codex@wsl:stopped", 5), ..Checkpoints::default() };
         assert!(saved.save(&path, updates("codex", 1)));
         assert!(saved.save(&path, updates("codex@wsl:running", 2)));
         fs::create_dir(path.with_extension("json.tmp")).unwrap();
@@ -541,43 +600,100 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    struct One {
+        name: &'static str,
+        cwd: Option<PathBuf>,
+        block: Option<(Sender<()>, Receiver<()>)>,
+        health: Health,
+    }
+    impl sources::Source for One {
+        fn name(&self) -> &'static str { self.name }
+        fn harness(&self) -> &'static str { "codex" }
+        fn poll(&mut self) -> Vec<Found> {
+            if let Some((started, release)) = self.block.take() {
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let Some(cwd) = self.cwd.take() else { return Vec::new() };
+            self.health.read += 1;
+            vec![Found { ts: now(), cwd: Some(cwd), kind: Kind::AgentStart { session: self.name.into() } }]
+        }
+        fn health(&mut self) -> Health { std::mem::take(&mut self.health) }
+        fn state(&self) -> Value { json!(self.cwd.is_none()) }
+        fn restore(&mut self, _: &Value) {}
+    }
+
+    fn logs(base: &Path) -> (Arc<Logs>, Receiver<Msg>) {
+        let (tx, rx) = channel();
+        let logs = Logs {
+            tx, watch: channel().0, state_path: base.join("sources.json"), excluded: Arc::new(Excluded::new(base.to_path_buf())),
+            sessions: Arc::new(Sessions::in_memory()), shadow: Arc::new(Shadow::with_key(String::new())), status: status::shared(),
+            checkpoints: Mutex::default(), health: Mutex::default(), longest_pass: AtomicU64::new(0),
+        };
+        (Arc::new(logs), rx)
+    }
+
+    #[test]
+    fn stopping_at_any_moment_loses_and_doubles_nothing() {
+        let (base, a, ab) = repos("outbox");
+        let (logs, rx) = logs(&base);
+        // As in one share after another: the second hangs, and kairosd is stopped there.
+        let (started, ready) = channel();
+        let (unblock, release) = channel();
+        let other = logs.clone();
+        let reading = thread::spawn(move || {
+            let mut srcs: [Box<dyn sources::Source>; 2] = [
+                Box::new(One { name: "codex", cwd: Some(a), block: None, health: Health::default() }),
+                Box::new(One { name: "pi", cwd: Some(ab), block: Some((started, release)), health: Health::default() }),
+            ];
+            other.poll(&mut srcs, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut None);
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut saved: Map<String, Value> = serde_json::from_slice(&fs::read(&logs.state_path).unwrap()).unwrap();
+        assert_eq!(saved["codex"], json!(true), "the first reader starts after what it found");
+        let outbox = saved.remove(OUTBOX).unwrap();
+        let Ok(Msg::Event(sent)) = rx.try_recv() else { panic!("nothing sent") };
+
+        // Stopped before the recorder wrote it: a start sends it. Stopped after: it doesn't.
+        assert_eq!(unwritten(outbox.clone(), &base), [sent.clone()]);
+        let mut log = crate::log::Log::open(&base).unwrap();
+        log.append(sent).unwrap();
+        assert!(unwritten(outbox.clone(), &base).is_empty());
+        let twice = json!([outbox[0], outbox[0]]);
+        assert_eq!(unwritten(twice, &base).len(), 1, "two that are alike are two");
+
+        unblock.send(()).unwrap();
+        reading.join().unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn what_waits_to_be_written_has_no_words_of_the_person() {
+        let (base, _, _) = repos("outbox-words");
+        let path = base.join("sources.json");
+        let labels = Some(kairos_core::labels::Labels { preview: "xyzzy".into(), ..Default::default() });
+        let kind = Kind::Prompt {
+            words: 1, pasted: false, model: None, session: "s1".into(), shape: Some(kairos_core::shape::Shape { labels, ..Default::default() }),
+            version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None,
+        };
+        let e = Event::new(now(), None, kind);
+        let mut saved = Checkpoints::default();
+        assert!(saved.hand_over(&path, Map::from_iter([("codex".into(), json!(1))]), std::slice::from_ref(&e)));
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("xyzzy"), "{disk}");
+        crate::log::Log::open(&base).unwrap().append(e).unwrap();
+        let outbox = serde_json::from_str::<Value>(&disk).unwrap()[OUTBOX].take();
+        assert!(unwritten(outbox, &base).is_empty());
+        saved.outbox[0].0 = Instant::now().checked_sub(WRITTEN_WITHIN).unwrap();
+        assert!(saved.save(&path, Map::from_iter([("codex".into(), json!(2))])));
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), json!({"codex":2}));
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn native_logs_report_and_retry_a_failed_save_while_a_share_is_stuck() {
-        use serde_json::json;
-        use std::sync::mpsc::{channel, Receiver};
-
-        struct One {
-            name: &'static str,
-            cwd: Option<PathBuf>,
-            block: Option<(Sender<()>, Receiver<()>)>,
-            health: Health,
-        }
-        impl sources::Source for One {
-            fn name(&self) -> &'static str { self.name }
-            fn harness(&self) -> &'static str { "codex" }
-            fn poll(&mut self) -> Vec<Found> {
-                if let Some((started, release)) = self.block.take() {
-                    started.send(()).unwrap();
-                    release.recv_timeout(Duration::from_secs(5)).unwrap();
-                }
-                let Some(cwd) = self.cwd.take() else { return Vec::new() };
-                self.health.read += 1;
-                vec![Found { ts: now(), cwd: Some(cwd), kind: Kind::AgentStart { session: self.name.into() } }]
-            }
-            fn health(&mut self) -> Health { std::mem::take(&mut self.health) }
-            fn state(&self) -> Value { json!(self.cwd.is_none()) }
-            fn restore(&mut self, _: &Value) {}
-        }
-
         let (base, a, ab) = repos("blocked-reader");
-        let (tx, rx) = channel();
-        let (watch, _roots) = channel();
-        let logs = Arc::new(Logs {
-            tx, watch, state_path: base.join("sources.json"), excluded: Arc::new(Excluded::new(base.clone())),
-            sessions: Arc::new(Sessions::in_memory()), shadow: Arc::new(Shadow::with_key(String::new())), status: status::shared(),
-            checkpoints: Mutex::new(Checkpoints { state: Map::new(), text: String::new() }), health: Mutex::default(),
-            longest_pass: AtomicU64::new(0),
-        });
+        let (logs, rx) = logs(&base);
         let (started, ready) = channel();
         let (unblock, release) = channel();
         let other = logs.clone();
@@ -600,7 +716,11 @@ mod tests {
         assert_eq!(logs.status.read().unwrap().readers["codex"].read, 1);
         fs::remove_dir(tmp).unwrap();
         logs.poll(&mut native, None, &mut FromApp::new(Vec::new()), &mut Lookups::new(), &mut saved);
-        let disk = || serde_json::from_slice::<Value>(&fs::read(&logs.state_path).unwrap()).unwrap();
+        let disk = || {
+            let mut saved: Map<String, Value> = serde_json::from_slice(&fs::read(&logs.state_path).unwrap()).unwrap();
+            saved.remove(OUTBOX);
+            Value::Object(saved)
+        };
         assert_eq!(disk(), json!({"codex":true}));
         unblock.send(()).unwrap();
         wsl.join().unwrap();

@@ -15,6 +15,8 @@ pub mod opencode;
 pub mod pi;
 pub mod qwen;
 pub mod t3code;
+#[cfg(test)]
+mod restart;
 mod snapshot;
 mod tail;
 mod work;

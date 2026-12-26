@@ -8,8 +8,8 @@ use walkdir::WalkDir;
 
 use super::claude_history::appended;
 use super::t3code::{woke_thread, Accounts, T3Code};
-use super::tail::now;
-use super::{string_words, uri_path, work, words, Found, Source, Tail, Written};
+use super::tail::{now, Cuts};
+use super::{string_words, tail, uri_path, work, words, Found, Source, Tail, Written};
 use crate::event::{App, Ask, Kind, SKIPPED_KINDS};
 use crate::parse::timestamp;
 use crate::secret::{digest, prompt_hash};
@@ -68,8 +68,11 @@ struct Turn {
     asks: HashMap<String, (f64, usize)>,
     // Files a call's patch text added, taken back when its result names the files itself (the two can spell a path differently).
     texts: HashMap<String, Vec<PathBuf>>,
-    // `exec` scripts' shell commands that may commit, until their output arrives.
-    execs: HashMap<String, (String, Option<String>)>,
+    // `exec` scripts' shell commands that may commit, until their output arrives, and where in the rollout the script is.
+    // What a command says is never saved, only where to read it again.
+    execs: HashMap<String, (String, Option<String>, u64)>,
+    // Where the line being read starts.
+    at: u64,
     // A forked subagent's rollout starts with its own session_meta, then copies the parent's history, the parent's
     // session_meta too. The first one says whose rollout it is.
     meta_id: Option<String>,
@@ -85,6 +88,8 @@ struct Turn {
 // Patches and shell commands whose results the rollout logged, once each even if two event
 // generations report the same call.
 const DONE_KEPT: usize = 256;
+// Between turns only the last few can still come up again.
+const DONE_AFTER: usize = 8;
 
 const HISTORY_KEPT: usize = 2000;
 // history.jsonl is stamped in whole seconds, and as close to its rollout line as this unless the prompt waited.
@@ -130,12 +135,27 @@ impl History {
 const LOCK_GONE: f64 = 180.0;
 
 impl Turn {
+    fn kept(&self) -> bool {
+        self.open || self.left || self.task || self.copied || !self.execs.is_empty() || !self.done.is_empty()
+    }
+
     fn save(&self) -> Value {
+        let done = &self.done.as_slices();
+        let done: Vec<&String> = done.0.iter().chain(done.1).collect();
+        let execs: BTreeMap<&String, u64> = self.execs.iter().map(|(id, run)| (id, run.2)).collect();
+        if !self.open {
+            return json!({
+                "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "last_ts": self.last_ts,
+                "done": done[done.len().saturating_sub(DONE_AFTER)..], "task": self.task, "prompted": self.prompted, "asked": self.asked,
+                "open": false, "locked": self.locked, "left": self.left, "composer": self.composer, "copied": self.copied, "execs": execs,
+            });
+        }
         json!({
             "items": self.items, "cwd": self.cwd.as_ref().map(|c| c.to_string_lossy()), "model": self.model, "armed": self.armed,
             "last_ts": self.last_ts, "reply_words": self.reply_words, "written": self.written, "tools": self.tools,
-            "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": self.done, "texts": self.texts,
+            "files": self.files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "done": done, "texts": self.texts,
             "task": self.task, "prompted": self.prompted, "asked": self.asked, "open": self.open, "locked": self.locked, "left": self.left,
+            "composer": self.composer, "copied": self.copied, "asks": self.asks, "execs": execs,
         })
     }
 
@@ -164,7 +184,24 @@ impl Turn {
         t.task = v.get("task").and_then(Value::as_bool).unwrap_or(false);
         t.prompted = v.get("prompted").and_then(Value::as_bool).unwrap_or(false);
         t.asked = v.get("asked").and_then(Value::as_f64).unwrap_or(t.last_ts);
+        t.composer = v.get("composer").and_then(Value::as_bool).unwrap_or(false);
+        t.copied = v.get("copied").and_then(Value::as_bool).unwrap_or(false);
+        t.asks = v.get("asks").and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default();
+        for (id, at) in v.get("execs").and_then(Value::as_object).into_iter().flatten() {
+            let Some((at, e)) = at.as_u64().and_then(|at| Some((at, tail::line_at(path, at)?))) else { continue };
+            if let Some(p) = e.get("payload").filter(|p| p.get("call_id").and_then(Value::as_str) == Some(id)) {
+                t.at = at;
+                t.exec(p);
+            }
+        }
         t
+    }
+
+    fn exec(&mut self, p: &Value) {
+        let script = p.get("input").and_then(Value::as_str).and_then(exec_commands);
+        if let (Some(id), Some((cmd, dir))) = (p.get("call_id").and_then(Value::as_str), script.filter(|(c, _)| c.contains("commit"))) {
+            work::remember(&mut self.execs, id.to_string(), (cmd, dir, self.at));
+        }
     }
 
     fn fresh(&mut self, id: Option<&str>) -> bool {
@@ -661,10 +698,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
             let call = p.get("call_id").and_then(Value::as_str);
             // exec wraps patches in escaped JS strings; its patch_apply_end names the files
             if p.get("name").and_then(Value::as_str) == Some("exec") {
-                let script = p.get("input").and_then(Value::as_str).and_then(exec_commands);
-                if let (Some(id), Some(run)) = (call, script.filter(|(c, _)| c.contains("commit"))) {
-                    work::remember(&mut t.execs, id.to_string(), run);
-                }
+                t.exec(p);
             } else {
                 let args: Option<Value> =
                     p.get("arguments").and_then(Value::as_str).and_then(|a| serde_json::from_str(a).ok());
@@ -679,7 +713,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
             }
         }
         ("response_item", "custom_tool_call_output") => {
-            let Some((command, dir)) = p.get("call_id").and_then(Value::as_str).and_then(|id| t.execs.remove(id)) else { return };
+            let Some((command, dir, _)) = p.get("call_id").and_then(Value::as_str).and_then(|id| t.execs.remove(id)) else { return };
             let Some(output) = exec_output(p.get("output")) else { return };
             let cwd = dir.as_deref().and_then(folder).or_else(|| t.cwd.clone());
             agent_commits(t, ts, cwd.as_deref(), &command, &output, out);
@@ -702,6 +736,7 @@ pub struct Codex {
     // The newest line read from each thread. Codex writes a thread's lines out again (unarchiving moves the rollout back
     // with a new time, migrating an old one rewrites it, a compressed one is put back), and those must not be reported twice.
     read: HashMap<String, f64>,
+    cuts: Cuts,
     // A thread that isn't in `read` was there before the first listing or aged out of it, so its lines up to here were
     // never this reader's to report.
     floor: f64,
@@ -730,12 +765,12 @@ impl Codex {
         Codex::with_t3(roots, T3Code::new(Vec::new()))
     }
 
-    fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Codex {
+    pub(super) fn with_t3(roots: Vec<PathBuf>, t3: T3Code) -> Codex {
         let archived = roots.iter().filter_map(|r| Some(r.parent()?.join("archived_sessions"))).collect();
-        let tail = Tail::new(roots.clone(), "jsonl", |_| false);
+        let tail = Tail::new(roots.clone(), "jsonl", |_| false).telling();
         let mut history = History::default();
         roots.iter().for_each(|r| history.add(r));
-        Codex { history, tail, turns: HashMap::new(), read: HashMap::new(), floor: 0.0, listed: false, roots, archived, accounts: Accounts::none(), t3, t3_prompts: HashMap::new(), counted: HashSet::new(), skipped: BTreeMap::new() }
+        Codex { history, tail, turns: HashMap::new(), read: HashMap::new(), cuts: Cuts::default(), floor: 0.0, listed: false, roots, archived, accounts: Accounts::none(), t3, t3_prompts: HashMap::new(), counted: HashSet::new(), skipped: BTreeMap::new() }
     }
 
     fn rollouts(&self) -> Vec<PathBuf> {
@@ -799,20 +834,18 @@ impl Source for Codex {
         let (turns, read, t3, t3_prompts) = (&mut self.turns, &mut self.read, &mut self.t3, &mut self.t3_prompts);
         let (counted, skipped) = (&mut self.counted, &mut self.skipped);
         // A rollout read from its start still sets up its turn from the lines already read, but reports only what's newer.
-        let mut cuts: HashMap<PathBuf, Option<f64>> = HashMap::new();
-        self.tail.poll_lines(|path, line, from_start| {
+        let cuts = &mut self.cuts;
+        self.tail.poll_lines_at(|path, line, at, part| {
             let Ok(e) = serde_json::from_str::<Value>(line) else { return };
             let Some(ts) = timestamp(&e) else { return };
             let t = turns.entry(path.to_path_buf()).or_default();
             if !t.known {
                 t.head(path);
             }
-            let cut = if from_start {
-                *cuts.entry(path.to_path_buf()).or_insert_with(|| Some(read.get(&t.session).copied().unwrap_or(floor)))
-            } else {
-                None
-            };
-            let replaying = cut.is_some_and(|c| ts <= c);
+            if cuts.begins(path, part) {
+                cuts.set(path, read.get(&t.session).copied().unwrap_or(floor));
+            }
+            let replaying = cuts.old(path, ts);
             if !replaying && t.t3_prompt.is_none() && !t.session.is_empty() {
                 if let Some(&at) = t3_prompts.get(&t.session) {
                     t.t3 = true;
@@ -820,6 +853,7 @@ impl Source for Codex {
                 }
             }
             let before = out.len();
+            t.at = at;
             feed(t, &e, t3, history, &mut out);
             if replaying {
                 out.truncate(before);
@@ -840,6 +874,7 @@ impl Source for Codex {
                 *r = r.max(ts);
             }
         });
+        self.cuts.polled();
         for (path, t) in turns.iter_mut().filter(|(_, t)| t.open) {
             if let Some(home) = self.roots.iter().find(|r| path.starts_with(r)).and_then(|r| r.parent()) {
                 t.check_lock(&home.join("thread-writer-locks"), now(), &mut out);
@@ -863,7 +898,7 @@ impl Source for Codex {
         state["floor"] = json!(self.floor);
         state["t3_prompts"] = json!(self.t3_prompts);
         let open: Map<String, Value> =
-            self.turns.iter().filter(|(_, t)| t.open || t.left).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
+            self.turns.iter().filter(|(_, t)| t.kept()).map(|(p, t)| (p.to_string_lossy().into_owned(), t.save())).collect();
         state["turns"] = Value::Object(open);
         state
     }
