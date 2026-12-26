@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -14,6 +14,7 @@ use crate::diag::diag;
 use crate::log::Log;
 use crate::platform::Backends;
 use crate::status::{self, Shared};
+use crate::watch::Watch;
 use crate::{now, Msg};
 
 const PRESENT_EVERY: Duration = Duration::from_secs(60);
@@ -52,6 +53,7 @@ pub struct Recorder {
     unwritten: VecDeque<Event>,
     today: Today,
     next_status: Instant,
+    watch: Option<Sender<Watch>>,
 }
 
 /// The seconds of one kind of input. Only kept while the presence backend reports that kind; without it a present
@@ -289,7 +291,13 @@ impl Recorder {
             unwritten: VecDeque::new(),
             today,
             next_status: Instant::now(),
+            watch: None,
         })
+    }
+
+    /// Who hears that an alias or a repo address is in the log.
+    pub fn tell(&mut self, watch: Sender<Watch>) {
+        self.watch = Some(watch);
     }
 
     fn write(&mut self, e: Event) {
@@ -318,6 +326,9 @@ impl Recorder {
             let written = self.log.append(e.clone())?;
             self.unwritten.pop_front();
             diag!("kairosd: {}", describe(&written));
+            if let (Some(watch), Kind::ProjectAlias { .. } | Kind::ProjectRepo { .. }) = (&self.watch, &written.kind) {
+                let _ = watch.send(Watch::Written(written.clone()));
+            }
             self.today.push(written);
         }
         Ok(())
@@ -483,8 +494,8 @@ impl Recorder {
             // What the person does on the frames page still counts while paused, and a late prompt is about an earlier time.
             Msg::Event(e) if matches!(e.kind, Kind::FrameDeleted { .. } | Kind::FrameProject { .. } | Kind::LatePrompt { .. }) => self.write(e),
             Msg::Event(e) if self.paused() && matches!(e.kind, Kind::Focus { .. }) => self.held_focus = Some(e),
-            // Sent once, so a pause can't drop it: it goes out with the next event.
-            Msg::Event(e) if self.paused() && matches!(e.kind, Kind::ProjectRepo { .. }) => self.held.push(e),
+            // Sent once, so a pause can't drop them: they go out with the next event.
+            Msg::Event(e) if self.paused() && matches!(e.kind, Kind::ProjectAlias { .. } | Kind::ProjectRepo { .. }) => self.held.push(e),
             Msg::Event(e) | Msg::Hook(e) if self.paused() || self.from_pause(&e) => self.in_pause(e),
             Msg::Event(e) if matches!(e.kind, Kind::Focus { .. }) => self.focus(e),
             // A receipt is stamped when it arrives, so held back it would still say when the computer was on.
@@ -1109,15 +1120,21 @@ mod tests {
     }
 
     #[test]
-    fn a_repo_address_found_in_a_pause_goes_out_after_it() {
+    fn a_new_name_or_repo_address_found_in_a_pause_goes_out_after_it() {
         let (mut rec, dir) = recorder("repo-paused");
+        let (tx, rx) = std::sync::mpsc::channel();
+        rec.tell(tx);
         rec.handle(Msg::Pause(now() + 1000.0));
         let url = "https://gitlab.com/ada/game";
         rec.handle(Msg::Event(Event::new(now(), Some("ada/game".into()), Kind::ProjectRepo { url: url.into() })));
+        rec.handle(Msg::Event(Event::new(now(), Some("ada/game".into()), Kind::ProjectAlias { from: "game".into() })));
+        let renamed = || logged(&dir).iter().any(|e| matches!(&e.kind, Kind::ProjectAlias { from } if from == "game"));
         let sent = || logged(&dir).iter().any(|e| matches!(&e.kind, Kind::ProjectRepo { url: u } if u == url));
-        assert!(!sent(), "nothing from the pause");
+        assert!(!sent() && !renamed(), "nothing from the pause");
+        assert_eq!(rx.try_iter().count(), 0, "not in the log yet");
         rec.handle(Msg::Resume);
-        assert!(sent());
+        assert!(sent() && renamed());
+        assert_eq!(rx.try_iter().count(), 2);
     }
 
     #[test]

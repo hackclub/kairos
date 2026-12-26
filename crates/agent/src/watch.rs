@@ -35,6 +35,8 @@ pub enum Watch {
     /// folder isn't watched.
     Seen(PathBuf, String),
     Fs(notify::Event),
+    /// An alias or a repo address that is in the log.
+    Written(Event),
 }
 
 fn ignored(path: &Path) -> bool {
@@ -152,7 +154,7 @@ impl State {
 }
 
 fn observe(root: &Path, id: &str, ids: &mut ProjectIds, out: &Sender<Msg>) {
-    if let Some(from) = ids.observe(root, id, now()) {
+    for from in ids.observe(root, id, now()) {
         diag!("kairosd: project {from} is now {id}");
         let _ = out.send(Msg::Event(Event::new(now(), Some(id.to_string()), Kind::ProjectAlias { from })));
     }
@@ -498,7 +500,13 @@ mod tests {
         };
         assert_eq!((e.project.as_deref(), e.kind), (Some("ada/game"), Kind::ProjectRepo { url: "https://gitlab.com/ada/game".into() }));
         assert!(orx.recv_timeout(Duration::from_secs(1)).is_err());
-        let (_keep2, again) = watch(&base);
+        let (keep, again) = watch(&base);
+        let Msg::Event(e) = again.recv_timeout(Duration::from_secs(3)).expect("again, as the log never got it") else {
+            panic!("expected an event");
+        };
+        keep.send(Watch::Written(e)).unwrap();
+        assert!(again.recv_timeout(Duration::from_secs(1)).is_err());
+        let (_keep3, again) = watch(&base);
         assert!(again.recv_timeout(Duration::from_secs(1)).is_err(), "nor after a restart");
         let _ = fs::remove_dir_all(&base);
     }
@@ -596,6 +604,7 @@ pub fn spawn(
                         st.seen(root, id, &ex, &mut ids, &out, &git);
                     }
                 }
+                Ok(Watch::Written(e)) => ids.written(&e),
                 Ok(Watch::Fs(ev)) => {
                     let counts = matches!(
                         ev.kind,
