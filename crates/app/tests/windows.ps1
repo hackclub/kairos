@@ -57,11 +57,13 @@ if ($open -ne 1 -or $left -ne 0 -or $twice -ne 1 -or $again -ne 0) { throw 'the 
 # Settings
 function Is($what, $got, $want) { "${what}: $got"; if ("$got" -ne "$want") { "  expected $want"; $script:bad = $true } }
 function Press([string]$name, $wait = 1.5) {
-  $c = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+  $named = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name
+  $text = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Text)
+  $c = New-Object System.Windows.Automation.AndCondition $named, (New-Object System.Windows.Automation.NotCondition $text)
   $w = [System.Windows.Automation.AutomationElement]::FromHandle((Get-Process -Id $p.Id).MainWindowHandle)
   $e = $w.FindFirst('Descendants', $c)
   if (-not $e) { Shot 'missing'; throw "$name is not on the screen" }
-  $x, $y = Middle $e; Click $x $y; Start-Sleep $wait
+  $x, $y = Middle $e; "clicks $name ($($e.Current.ControlType.ProgrammaticName)) at $x $y"; Click $x $y; Start-Sleep $wait
 }
 function Folders { (Get-Content "$env:KAIROS_DIR\exclusions.json" | ConvertFrom-Json).roots -join ' ' }
 $env:KAIROS_SERVER = 'http://127.0.0.1:8999'
