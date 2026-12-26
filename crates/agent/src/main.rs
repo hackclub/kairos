@@ -162,7 +162,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     stop::init(tx.clone());
     #[cfg(unix)]
     {
-        ingest::listen(paths::socket_path(), tx.clone())?;
+        ingest::listen(paths::socket_path(), replace.is_some(), tx.clone())?;
         ingest::drain_spool(&paths::spool_path(), &tx);
     }
     let hooks = std::env::var_os("KAIROS_HOOKS").is_some();
