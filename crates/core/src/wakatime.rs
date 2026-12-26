@@ -15,6 +15,9 @@ const BACKUP: &str = "wakatime.cfg.before-kairos";
 const ASIDE: &str = "wakatime-also.json";
 const OFF: &str = "wakatime-off.json";
 const SECTION: &str = "settings";
+/// wakatime-cli sends the files a pattern in here matches to `url|key` as well as to `api_url`. Older ones ignore it.
+const API_URLS: &str = "api_urls";
+const EVERY_FILE: &str = "^";
 
 pub fn api_url() -> String {
     format!("http://127.0.0.1:{API_PORT}/wakatime/v1")
@@ -341,6 +344,10 @@ fn aside(data: &Path) -> Option<Aside> {
     read_aside(data, ASIDE)
 }
 
+fn aside_of(data: &Path, config: &Path) -> Option<Tracker> {
+    aside(data).filter(|a| a.config == config).map(|a| a.also)
+}
+
 fn read_aside(data: &Path, name: &str) -> Option<Aside> {
     serde_json::from_str(&fs::read_to_string(data.join(name)).ok()?).ok()
 }
@@ -510,7 +517,7 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
             },
             config: path.to_path_buf(),
             existed: text.is_some(),
-            also: aside(data).filter(|a| a.config == path && url.as_deref().is_some_and(is_hackatime)).map(|a| a.also),
+            also: aside_of(data, path).filter(|_| url.as_deref().is_some_and(is_hackatime)),
             api_url: url,
             api_key: key,
             repointed: None,
@@ -522,11 +529,17 @@ fn take_locked(data: &Path, path: &Path) -> Result<()> {
     keep_original(data, current)?;
     save_state(data, &s)?;
     remove(data, OFF)?;
-    if aside(data).is_some_and(|a| a.config == path) {
+    let also = aside_of(data, path);
+    write(path, &held(&without_also(current, also.as_ref()), &s))?;
+    if also.is_some() {
         drop_aside(data)?;
     }
-    let text = set(&set(current, "api_url", Some(&api_url())), "api_key", Some(&s.key));
-    write(path, &text)
+    Ok(())
+}
+
+/// The config while Kairos holds it. The relay is what reaches the second tracker then.
+fn held(text: &str, s: &State) -> String {
+    set(&set(&without_also(text, s.also.as_ref()), "api_url", Some(&api_url())), "api_key", Some(&s.key))
 }
 
 /// Puts Kairos back in a config it holds that something else changed: Hackatime's setup and its editor sign-in write
@@ -555,7 +568,7 @@ pub fn repoint(data: &Path, now: f64) -> Result<Option<State>> {
     }
     s.repointed = Some(now);
     save_state(data, &s)?;
-    write(&s.config, &set(&set(&text, "api_url", Some(&api_url())), "api_key", Some(&s.key)))?;
+    write(&s.config, &held(&text, &s))?;
     Ok(Some(s))
 }
 
@@ -598,11 +611,15 @@ fn release_aside(data: &Path) -> Result<Released> {
     let Some(a) = aside(data) else {
         return Ok(Released::NotTaken);
     };
-    let text = read(&a.config)?.unwrap_or_default();
+    let given = read(&a.config)?.unwrap_or_default();
+    let text = without_also(&given, Some(&a.also));
     let released = if get(&text, "api_url").as_deref().is_some_and(is_hackatime) {
         write(&a.config, &set(&set(&text, "api_url", a.also.url.as_deref()), "api_key", Some(&a.also.key)))?;
         Released::Restored(a.config)
     } else {
+        if text != given {
+            write(&a.config, &text)?;
+        }
         Released::NotTaken
     };
     drop_aside(data)?;
@@ -679,7 +696,8 @@ pub fn unpark(data: &Path) -> Result<Option<PathBuf>> {
     Ok(parked.map(|p| p.config))
 }
 
-/// `for_good` gives back what the person had before Kairos. Otherwise (for a while) heartbeats go on to Hackatime.
+/// `for_good` gives back what the person had before Kairos. Otherwise (for a while) heartbeats go on to Hackatime, and to
+/// the second tracker next to it.
 fn release_locked(data: &Path, for_good: bool) -> Result<Released> {
     let Some(s) = state(data) else {
         return Ok(Released::NotTaken);
@@ -696,7 +714,7 @@ fn release_locked(data: &Path, for_good: bool) -> Result<Released> {
         if !s.existed && is_empty(&back) {
             fs::remove_file(&s.config).with_context(|| format!("removing {}", s.config.display()))?;
         } else {
-            write(&s.config, &back)?;
+            write(&s.config, &with_also(&back, s.also.as_ref().filter(|_| !for_good)))?;
         }
         Released::Restored(s.config.clone())
     };
@@ -718,10 +736,14 @@ fn key_of(line: &str) -> Option<&str> {
 
 /// The value of `key` in the `[settings]` section, as go-ini reads it.
 fn get(text: &str, key: &str) -> Option<String> {
+    get_in(text, SECTION, key)
+}
+
+fn get_in(text: &str, in_section: &str, key: &str) -> Option<String> {
     let mut inside = false;
     for line in text.lines() {
         if let Some(name) = section(line) {
-            inside = name.eq_ignore_ascii_case(SECTION);
+            inside = name.eq_ignore_ascii_case(in_section);
         } else if inside && key_of(line) == Some(key) {
             let value = line.split_once(['=', ':'])?.1.trim();
             return (!value.is_empty()).then(|| value.to_string());
@@ -787,6 +809,47 @@ fn set(text: &str, key: &str, value: Option<&str>) -> String {
         out.push_str(nl);
     }
     out
+}
+
+/// Has wakatime-cli itself send to `also` as well, for as long as Kairos isn't there to do it.
+fn with_also(text: &str, also: Option<&Tracker>) -> String {
+    let Some(value) = also.and_then(also_value).filter(|_| get_in(text, API_URLS, EVERY_FILE).is_none()) else {
+        return text.to_string();
+    };
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let entry = format!("{EVERY_FILE} = {value}");
+    let mut lines: Vec<&str> = text.lines().collect();
+    match lines.iter().position(|l| section(l).is_some_and(|s| s.eq_ignore_ascii_case(API_URLS))) {
+        Some(at) => lines.insert(at + 1, &entry),
+        None => lines.extend(["[api_urls]", &entry]),
+    }
+    lines.join(nl) + nl
+}
+
+fn without_also(text: &str, also: Option<&Tracker>) -> String {
+    let Some(value) = also.and_then(also_value).filter(|v| get_in(text, API_URLS, EVERY_FILE).as_ref() == Some(v)) else {
+        return text.to_string();
+    };
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<&str> = text.lines().collect();
+    let ours = |l: &&str| key_of(l) == Some(EVERY_FILE) && l.ends_with(&value);
+    if let Some(at) = lines.iter().position(ours) {
+        lines.remove(at);
+        // The section goes too when nothing else is in it.
+        if lines.get(at).is_none_or(|l| section(l).is_some()) && lines[..at].last().is_some_and(|l| section(l).is_some()) {
+            lines.remove(at - 1);
+        }
+    }
+    lines.join(nl) + nl
+}
+
+/// None for a key wakatime-cli wouldn't take, as it then sends nothing anywhere.
+fn also_value(t: &Tracker) -> Option<String> {
+    let url = normalize(t.url.as_deref().unwrap_or(DEFAULT_API_URL));
+    let parts: Vec<&str> = t.key.strip_prefix("waka_").unwrap_or(&t.key).split('-').collect();
+    let hex = parts.iter().all(|p| p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let uuid = hex && parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts[2].starts_with('4') && parts[3].starts_with(['8', '9', 'a', 'b']);
+    (uuid && !url.contains(|c: char| c == '|' || c.is_whitespace())).then(|| format!("{url}|{}", t.key))
 }
 
 fn drop_section(text: &str, name: &str) -> String {
@@ -1318,6 +1381,55 @@ mod tests {
         assert_eq!(release(&data).unwrap(), Released::Restored(cfg.clone()), "uninstalling stops kairosd first");
         assert_eq!(settings(&cfg), pair_of(Some(SPLITTER), THEIR_KEY));
         assert!(!has_second(&data) && !parked(&data));
+    }
+
+    #[test]
+    fn while_kairos_is_quit_wakatime_cli_sends_to_the_second_tracker_too() {
+        const THEIR_OWN: &str = "\n[projectmap]\n^/w/a = alpha\n\n[api_urls]\n^/w/c = https://c.example/api|33333333-3333-4333-8333-333333333333\n";
+        for (tag, url, rest, line) in [
+            ("splitter", Some(SPLITTER), "", format!("{SPLITTER}|{THEIR_KEY}")),
+            ("wakatime-com", None, "", format!("{DEFAULT_API_URL}|{THEIR_KEY}")),
+            ("their-own-urls", Some(SPLITTER), THEIR_OWN, format!("{SPLITTER}|{THEIR_KEY}")),
+            ("blank-end", Some(SPLITTER), "\n[git]\nx = 1\n\n\n", format!("{SPLITTER}|{THEIR_KEY}")),
+        ] {
+            let (_home, data, cfg) = home(&format!("quit-second-{tag}"));
+            let before = config(url, THEIR_KEY) + rest;
+            let text = || fs::read_to_string(&cfg).unwrap();
+            fs::write(&cfg, &before).unwrap();
+            take(&data, &cfg).unwrap();
+            connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+            let taken = text();
+
+            drop(park_to_quit(&data).unwrap());
+            assert_eq!(settings(&cfg), pair_of(Some(HACKATIME_API_URL), HACKATIME_KEY), "{tag}");
+            assert_eq!(get_in(&text(), API_URLS, EVERY_FILE).as_deref(), Some(line.as_str()), "{tag}");
+            unpark(&data).unwrap().unwrap();
+            let key = state(&data).unwrap().key;
+            assert_eq!(text(), set(&taken, "api_key", Some(&key)), "{tag}: only the relay sends there now");
+
+            drop(park_to_quit(&data).unwrap());
+            let parked = text();
+            release(&data).unwrap();
+            assert_eq!(text(), before, "{tag}: as it was before Kairos");
+            fs::write(&cfg, &before).unwrap();
+            take(&data, &cfg).unwrap();
+            connect_hackatime(&data, &cfg, HACKATIME_KEY).unwrap();
+            fs::write(&cfg, parked).unwrap();
+            repoint(&data, 1.0).unwrap().unwrap();
+            assert_eq!(get_in(&text(), API_URLS, EVERY_FILE), None, "{tag}: an old copy put back never sends twice");
+        }
+    }
+
+    #[test]
+    fn a_line_wakatime_cli_would_choke_on_is_never_written() {
+        let t = |url: &str, key: &str| Some(Tracker { url: Some(url.into()), key: key.into() });
+        for bad in [t(SPLITTER, "a-shared-secret"), t(SPLITTER, "99999999-8888-1777-8666-555555555555"), t("https://a.example/x|y", THEIR_KEY)] {
+            assert_eq!(with_also("[settings]\na = b\n", bad.as_ref()), "[settings]\na = b\n");
+        }
+        assert!(with_also("", t(SPLITTER, &format!("waka_{THEIR_KEY}")).as_ref()).contains("waka_"));
+        let theirs = format!("[api_urls]\n^ = https://c.example/api|{NEWER_KEY}\n");
+        assert_eq!(with_also(&theirs, t(SPLITTER, THEIR_KEY).as_ref()), theirs, "the person's own stays");
+        assert_eq!(without_also(&theirs, t(SPLITTER, THEIR_KEY).as_ref()), theirs);
     }
 
     #[test]

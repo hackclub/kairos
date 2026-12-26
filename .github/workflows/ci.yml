@@ -55,6 +55,9 @@ jobs:
       - name: wakatime-cli reads an agent's log
         shell: bash
         run: cargo test --locked -p kairos-agent -- --ignored --exact api::tests::the_real_wakatime_cli_sends_what_it_makes_of_a_claude_log --nocapture
+      - name: wakatime-cli sends to both trackers while Kairos is quit
+        shell: bash
+        run: cargo test --locked -p kairos-agent -- --ignored --exact api::tests::the_real_wakatime_cli_sends_to_both_trackers_while_kairos_is_quit --nocapture
       - name: the official wakatime-cli replaces an older one Kairos got
         shell: bash
         run: cargo test --locked -p kairos-core --features client -- --ignored --exact wakatime_cli::tests::the_official_wakatime_cli_replaces_an_older_one_kairos_got --nocapture
