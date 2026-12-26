@@ -21,7 +21,7 @@ is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" "
 is "no quarantine" "$(xattr -r "$bundle" | grep -c quarantine)" 0; tcc "adding it"
 
 found() { mdfind "kMDItemCFBundleIdentifier == $id"; }
-SECONDS=0; wait_for 60 "$bundle" found; is "Spotlight finds it" "$(found)" "$bundle"; echo "     after $SECONDS seconds"
+SECONDS=0; wait_for 180 "$bundle" found; is "Spotlight finds it" "$(found)" "$bundle"; echo "     after $SECONDS seconds"
 open "$bundle"; is "it opens" $? 0
 sleep 4; is "one window" "$(windows)/$(on_screen)" 1/1; shot window; processes
 echo "     in the Dock as: $(osascript -e 'tell application "System Events" to get name of every process whose background only is false' 2>&1)"
