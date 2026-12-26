@@ -241,8 +241,18 @@ fn day(dir: &Path, day: &str) -> serde_json::Value {
             projects.push(p);
         }
     }
+    let mut before = None;
     for l in &index {
         let Kind::Frame { app, change, picture, front, .. } = &l.kind else { continue };
+        // A frame that kept no picture goes where the picture before it was put, if it's of the same app and project.
+        let assigned = match picture.as_deref() {
+            Some(h) => {
+                let to = put.get(h).copied();
+                before = Some((app, &l.project, to));
+                to
+            }
+            None => before.filter(|(a, p, _)| *a == app && *p == &l.project).and_then(|(_, _, to)| to),
+        };
         if picture.as_deref().is_some_and(|h| deleted.contains(h)) {
             continue;
         }
@@ -250,7 +260,6 @@ fn day(dir: &Path, day: &str) -> serde_json::Value {
         if picture.as_ref().is_some_and(|h| !folder.join(format!("{h}.jpg")).exists()) {
             continue;
         }
-        let assigned = picture.as_deref().and_then(|h| put.get(h).copied());
         let project = assigned.map(str::to_string).or_else(|| l.project.clone());
         if let Some(p) = &project {
             if listed.insert(p.clone()) {
@@ -536,6 +545,57 @@ mod tests {
         let shown = json_of(&get(&p, &format!("day/{day}")));
         assert_eq!(shown["frames"].as_array().unwrap().len(), 2, "the deleted one is gone");
         assert_eq!(get(&p, &format!("pic/{day}/{b}.jpg")).status, 404);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frames_without_a_picture_move_with_the_one_before_them() {
+        let _g = crate::frames::tests::SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("kairos-page-still-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (p, rx) = page(&dir);
+        let ts = 1_800_000_000.0;
+        let a = keep(&dir, ts, &Image { w: 8, h: 8, rgb: vec![10; 192] }).unwrap();
+        let b = keep(&dir, ts, &Image { w: 8, h: 8, rgb: vec![200; 192] }).unwrap();
+        let taken = [
+            ("krita", None, Some("ada/ship")),
+            ("krita", Some(&a), Some("ada/ship")),
+            ("krita", None, Some("ada/ship")),
+            ("krita", None, None),
+            ("blender", None, Some("ada/ship")),
+            ("krita", None, Some("ada/ship")),
+            ("krita", Some(&b), Some("ada/ship")),
+            ("krita", None, Some("ada/ship")),
+        ];
+        for (i, (app, picture, project)) in taken.into_iter().enumerate() {
+            let kind = Kind::Frame { app: app.into(), change: Some(0.0), picture: picture.cloned(), front: Some(30.0), pointer: None };
+            note(&dir, ts, &Line { ts: ts + 30.0 * i as f64, project: project.map(Into::into), kind }).unwrap();
+        }
+        crate::frames::set(&dir, Some(crate::frames::Settings { apps: Vec::new(), share: vec!["ada/art".into()] }));
+        let day = day_dir(&dir, ts).file_name().unwrap().to_string_lossy().into_owned();
+        let shown = || -> Vec<(Option<String>, bool)> {
+            let day = json_of(&get(&p, &format!("day/{day}")));
+            day["frames"].as_array().unwrap().iter().map(|f| (f["project"].as_str().map(Into::into), f["shared"].as_bool().unwrap())).collect()
+        };
+        let put = |to: &str| {
+            assert_eq!(post(&p, "project", &json!({ "day": day, "pictures": [a], "project": to }).to_string()).status, 200);
+            match rx.try_recv().unwrap() {
+                Msg::Event(Event { kind: Kind::FrameProject { pictures, .. }, .. }) => assert_eq!(pictures, vec![a.clone()]),
+                _ => panic!("not a frame_project"),
+            }
+        };
+        let (ship, art) = ((Some("ada/ship".to_string()), false), (Some("ada/art".to_string()), true));
+        let was = shown();
+        let moved = vec![ship.clone(), art.clone(), art.clone(), (None, false), ship.clone(), art.clone(), ship.clone(), ship.clone()];
+        put("ada/art");
+        assert_eq!(shown(), moved);
+        put("ada/ship");
+        assert_eq!(shown(), was, "back where they were");
+        put("ada/art");
+        assert_eq!(post(&p, "delete", &json!({ "day": day, "picture": a }).to_string()).status, 200);
+        assert_eq!(shown(), [&moved[..1], &moved[2..]].concat(), "only the picture is deleted");
+        crate::frames::set(&dir, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 
