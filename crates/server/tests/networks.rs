@@ -112,7 +112,7 @@ async fn the_dashboard_says_when_a_devices_clock_stays_wrong_and_stops_once_its_
     assert!(!b.get("/me").await.body.contains(hint), "two hours aren't enough");
     hours_before(&app, "laptop", &[14_399.8, 14_401.5]).await;
     let page = b.get("/me").await.body;
-    assert!(page.contains("The clock on laptop is 4 hours behind. Set it right and your time lands at the right hour."), "{page}");
+    assert!(page.contains("The clock on laptop is 4 hours behind. Check its time and time zone, so your time lands at the right hour."), "{page}");
     assert!(!b.get("/@ada").await.body.contains(hint));
     let mut visitor = app.browser();
     visitor.sign_in("Bea Arthur", "bea@example.com").await;
