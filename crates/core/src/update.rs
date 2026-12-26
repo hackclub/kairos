@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::{account, paths};
 
 mod app;
-pub use app::{add_app, app_exe, app_file, forget_refusal, install_bundle, remove_app, App, Blocked};
+pub use app::{add_app, app_exe, app_file, app_placed, forget_app_note, install_bundle, remove_app, App, Blocked};
 
 /// Release signing keys, newest first. Add the next key here one release before signing with it.
 pub const TRUSTED_KEYS: &[&str] = &["L0WyV4HaTE6v2Ey0dGMbi2J/yBB0vH2HE4/tb5CZhhg="];
@@ -375,8 +375,8 @@ pub fn install(release: &Release, target: &str, install_dir: &Path, fetch: &mut 
     let result = stage(&staging, release, target, fetch)
         .and_then(|()| smoke_test(&staging.join(&names[1]), &release.version))
         .and_then(|()| {
-            let app = app::is_installed(install_dir, target).then(|| app::stage(&staging, release, target, fetch).ok()).flatten();
-            swap(&staging, install_dir, target, app.as_deref(), &release.version.to_string())
+            let app = app::is_installed(install_dir, target).then(|| app::stage(&staging, release, target, fetch));
+            swap(&staging, install_dir, target, app, &release.version.to_string())
         });
     let _ = fs::remove_dir_all(&staging);
     result
@@ -412,6 +412,18 @@ fn stage_file(staging: &Path, release: &Release, target: &str, name: &str, fetch
     download(body, &staging.join(name), want).with_context(|| format!("downloading {name}"))
 }
 
+/// The whole answer came, but it isn't the file.
+#[derive(Debug)]
+struct Damaged(String);
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Damaged {}
+
 /// Writes `body` to a new file, checking size and SHA-256 as it streams. The file is never reopened,
 /// so what was checked is what gets run and swapped in.
 fn download(mut body: impl Read, path: &Path, want: &FileInfo) -> Result<()> {
@@ -428,15 +440,17 @@ fn download(mut body: impl Read, path: &Path, want: &FileInfo) -> Result<()> {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // What gzip makes of a body that was changed on the way.
+            Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData) => return Err(Damaged(e.to_string()).into()),
             Err(e) => return Err(e.into()),
         };
         size += n as u64;
-        ensure!(size <= want.size, "the download is larger than the release says ({} bytes)", want.size);
+        ensure!(size <= want.size, Damaged(format!("the download is larger than the release says ({} bytes)", want.size)));
         hash.update(&buf[..n]);
         file.write_all(&buf[..n])?;
     }
-    ensure!(size == want.size, "the download stopped early ({size} of {} bytes)", want.size);
-    ensure!(hex(&hash.finalize()) == want.sha256, "the download does not match the release checksum");
+    ensure!(size == want.size, Damaged(format!("the download stopped early ({size} of {} bytes)", want.size)));
+    ensure!(hex(&hash.finalize()) == want.sha256, Damaged("the download does not match the release checksum".into()));
     file.sync_all()?;
     Ok(())
 }
@@ -490,7 +504,7 @@ fn smoke_test(daemon: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
-fn swap(staging: &Path, install_dir: &Path, target: &str, app: Option<&Path>, version: &str) -> Result<()> {
+fn swap(staging: &Path, install_dir: &Path, target: &str, app: Option<Result<PathBuf>>, version: &str) -> Result<()> {
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for name in &binaries(target) {
         let dest = install_dir.join(name);
@@ -513,7 +527,7 @@ fn swap(staging: &Path, install_dir: &Path, target: &str, app: Option<&Path>, ve
     }
     let file = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
     let mut backups: Vec<_> = done.iter().filter_map(|(dest, backup)| Some((file(dest)?, file(backup.as_deref()?)?))).collect();
-    backups.extend(app::swap(app, install_dir, target, version));
+    backups.extend(app.and_then(|app| app::swap(app, install_dir, target, version)));
     let trial = Trial { version: version.to_string(), starts: 0, backups };
     let _ = fs::write(trial_path(install_dir), serde_json::to_string(&trial).unwrap_or_default());
     Ok(())
@@ -947,7 +961,7 @@ mod tests {
         assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(files)).unwrap(), App::Added);
         assert_eq!(versions(&bin), ["2.0.0"; 3]);
         assert!(!staging_dir(&bin).exists());
-        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current, "nothing is fetched again");
+        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Settled, "nothing is fetched again");
         let _ = fs::remove_dir_all(bin.parent().unwrap());
     }
 
@@ -1015,14 +1029,75 @@ mod tests {
 
         install(&r, LINUX, &bin, &mut serve(files.clone())).unwrap();
         cleanup(&bin);
-        for body in [serve(files), serve(vec![])] {
-            let mut body = body;
-            let e = add_app(&r, LINUX, &bin, "2.0.0", &mut body).unwrap_err();
-            assert!(!e.is::<Blocked>() && format!("{e:#}").contains("downloading kairos-app"), "{e:#}");
-        }
+        forget_app_note(&bin);
+        let e = add_app(&r, LINUX, &bin, "2.0.0", &mut serve(vec![])).unwrap_err();
+        assert!(!e.is::<Blocked>() && format!("{e:#}").contains("downloading kairos-app"), "{e:#}");
         assert!(!staging_dir(&bin).exists());
         assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(three("2.0.0").1)).unwrap(), App::Added);
         assert_eq!(versions(&bin), ["2.0.0"; 3]);
+        let _ = fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_app_is_downloaded_once_a_day() {
+        let (bin, _) = installed("damaged", "2.0.0", false);
+        let (r, mut files) = three("2.0.0");
+        let good = files.clone();
+        files[2].1 = app("2.0.1");
+        let e = add_app(&r, LINUX, &bin, "2.0.0", &mut serve(files.clone())).unwrap_err();
+        assert!(format!("{e:#}").contains("checksum"), "{e:#}");
+        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::NotNow, "nothing is fetched");
+        let note = File::options().write(true).open(bin.join(".kairos-app")).unwrap();
+        note.set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+        assert!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(files.clone())).is_err(), "a day later it tries");
+        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::NotNow, "and waits another day");
+        forget_app_note(&bin);
+        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(good)).unwrap(), App::Added, "kairos update doesn't wait");
+
+        // One damaged during an update counts, and the version after it doesn't wait.
+        let (next, mut files) = three("3.0.0");
+        files[2].1 = app("2.0.1");
+        install(&next, LINUX, &bin, &mut serve(files)).unwrap();
+        cleanup(&bin);
+        assert_eq!(versions(&bin), ["3.0.0", "3.0.0", ""]);
+        assert_eq!(add_app(&next, LINUX, &bin, "3.0.0", &mut serve(vec![])).unwrap(), App::NotNow);
+        let (last, files) = three("4.0.0");
+        install(&last, LINUX, &bin, &mut serve(files.clone())).unwrap();
+        cleanup(&bin);
+        assert_eq!(add_app(&last, LINUX, &bin, "4.0.0", &mut serve(files)).unwrap(), App::Added);
+        let _ = fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_the_person_deleted_stays_deleted() {
+        let (bin, data) = installed("deleted", "1.0.0", false);
+        let (r, files) = three("1.0.0");
+        assert_eq!(add_app(&r, LINUX, &bin, "1.0.0", &mut serve(files.clone())).unwrap(), App::Added);
+        fs::remove_file(bin.join("kairos-app")).unwrap();
+        assert_eq!(add_app(&r, LINUX, &bin, "1.0.0", &mut serve(vec![])).unwrap(), App::Settled);
+        // Over an update, and one that is put back.
+        for v in ["2.0.0", "3.0.0"] {
+            let (r, files) = three(v);
+            install(&r, LINUX, &bin, &mut serve(files.clone())).unwrap();
+            if v == "3.0.0" {
+                fail_trial(&bin, &data, v);
+            }
+            cleanup(&bin);
+            assert_eq!(add_app(&r, LINUX, &bin, v, &mut serve(files)).unwrap(), App::Settled);
+        }
+        assert_eq!(versions(&bin), ["2.0.0", "2.0.0", ""]);
+        let (r, files) = three("2.0.0");
+        forget_app_note(&bin);
+        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(files)).unwrap(), App::Added, "kairos update brings it back");
+
+        // Deleted while its update is on trial, it doesn't come back with the version before.
+        let (r, files) = three("4.0.0");
+        install(&r, LINUX, &bin, &mut serve(files)).unwrap();
+        fs::remove_file(bin.join("kairos-app")).unwrap();
+        fail_trial(&bin, &data, "4.0.0");
+        assert_eq!(versions(&bin), ["2.0.0", "2.0.0", ""]);
         let _ = fs::remove_dir_all(bin.parent().unwrap());
     }
 
@@ -1037,7 +1112,7 @@ mod tests {
         fs::write(bin.join("kairos-app"), b"#!/bin/sh\necho kairos-app 1.0.0\n").unwrap();
         assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(files.clone())).unwrap(), App::Added);
         assert_eq!(fs::read(bin.join("kairos-app")).unwrap(), broken);
-        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current);
+        assert_eq!(add_app(&r, LINUX, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Settled);
         // It also doesn't keep the other two from being updated.
         let (next, served) = three("3.0.0");
         install(&next, LINUX, &bin, &mut serve(served)).unwrap();
@@ -1112,7 +1187,7 @@ mod tests {
         install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
         cleanup(&bin);
         assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(files)).unwrap(), App::Added);
-        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Settled);
         assert!(remove_app(&bin, MAC));
         let mut left: Vec<_> = fs::read_dir(&bin).unwrap().map(|e| e.unwrap().file_name()).collect();
         left.sort();
@@ -1128,6 +1203,7 @@ mod tests {
         let (home, bin, r, files) = mac("half");
         install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
         cleanup(&bin);
+        forget_app_note(&bin);
         fs::rename(home.join("Applications/Kairos.app"), bin.join("kairos-app.old")).unwrap();
         fs::create_dir_all(staging_dir(&bin).join("Kairos.app/Contents")).unwrap();
         assert!(!begin(&bin, &home, "2.0.0"));
@@ -1172,12 +1248,12 @@ mod tests {
         install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
         assert_eq!(mac_versions(&bin), ["2.0.0", "1.0.0"], "the other two are not held up");
         cleanup(&bin);
-        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current);
-        forget_refusal(&bin);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Settled);
+        forget_app_note(&bin);
         assert!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(files.clone())).unwrap_err().is::<Blocked>());
-        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Settled);
         lock(0o755);
-        forget_refusal(&bin);
+        forget_app_note(&bin);
         assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(files)).unwrap(), App::Added);
         assert_eq!(mac_versions(&bin), ["2.0.0"; 2]);
         let _ = fs::remove_dir_all(home);

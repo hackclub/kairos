@@ -5,16 +5,25 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::{binary_version, clear, set_aside, sha256_hex, stage_file, staging_dir, trial_path, Fetch, FileInfo, Release};
+use super::{binary_version, clear, set_aside, sha256_hex, stage_file, staging_dir, trial_path, Damaged, Fetch, FileInfo, Release};
 
 /// On macOS the app is a bundle, which Spotlight and Launchpad find, and its release file an archive of it.
 pub const BUNDLE: &str = "Kairos.app";
 const BUNDLE_ID: &str = "dev.obayy.kairos.app";
-/// Holds the version macOS did not let Kairos replace the app with. It tells the person each time, so once has to do.
-const REFUSED: &str = "kairos-app.refused";
+/// What became of the app Kairos last put here or tried to, in the install folder: one of the words below, and the version.
+const NOTE: &str = ".kairos-app";
+/// It was put here. When it is gone the person removed it, and it stays away.
+const PLACED: &str = "placed";
+/// macOS did not let Kairos replace it. It tells the person each time, so once a version has to do.
+const REFUSED: &str = "refused";
+/// It came whole but wrong, which the next download most likely does too.
+const DAMAGED: &str = "damaged";
+/// Someone may pay for every megabyte, and it is about 8.
+const AFTER_DAMAGED: Duration = Duration::from_secs(24 * 3600);
 
 fn is_bundle(target: &str) -> bool {
     target.starts_with("macos-")
@@ -49,7 +58,7 @@ pub fn app_exe(install_dir: &Path, target: &str) -> PathBuf {
 
 /// A missing one is fine too: there is nothing of anyone else's to replace.
 fn ours(bundle: &Path) -> bool {
-    fs::symlink_metadata(bundle).is_err() || info_has(bundle, BUNDLE_ID)
+    is_gone(bundle) || info_has(bundle, BUNDLE_ID)
 }
 
 fn info_has(bundle: &Path, value: &str) -> bool {
@@ -120,7 +129,7 @@ fn aside(install_dir: &Path, target: &str) -> io::Result<Option<PathBuf>> {
     if !is_bundle(target) {
         return set_aside(&app);
     }
-    if fs::symlink_metadata(&app).is_err() {
+    if is_gone(&app) {
         return Ok(None);
     }
     if !ours(&app) {
@@ -146,7 +155,7 @@ fn put(staged: &Path, app: &Path) -> io::Result<()> {
 /// removes what is left.
 fn discard(install_dir: &Path, target: &str) -> bool {
     let app = place(install_dir, target);
-    if fs::symlink_metadata(&app).is_err() {
+    if is_gone(&app) {
         return true;
     }
     if is_bundle(target) && !ours(&app) || !is_bundle(target) && fs::remove_file(&app).is_ok() {
@@ -168,11 +177,21 @@ pub(super) fn remove(path: &Path) {
 
 /// Puts `staged` in place of the installed app and returns the names for the way back, app first. Without a new one the old
 /// one still goes: it doesn't belong beside the new kairosd, which gets its own with `add_app`.
-pub(super) fn swap(staged: Option<&Path>, install_dir: &Path, target: &str, version: &str) -> Option<(String, String)> {
+pub(super) fn swap(staged: Result<PathBuf>, install_dir: &Path, target: &str, version: &str) -> Option<(String, String)> {
     let app = place(install_dir, target);
+    if is_gone(&app) {
+        return None;
+    }
+    // From here until the new one is there, a missing app is Kairos's doing.
+    forget_app_note(install_dir);
     let old = aside(install_dir, target).inspect_err(|e| note_refusal(install_dir, target, version, e)).ok()??;
-    if !staged.is_some_and(|s| put(s, &app).is_ok()) {
+    if staged.as_ref().is_ok_and(|s| put(s, &app).is_ok()) {
+        note(install_dir, PLACED, version);
+    } else {
         let _ = fs::remove_file(&app);
+    }
+    if let Err(e) = staged {
+        note_damage(install_dir, version, &e);
     }
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
     Some((name(&app)?, name(&old)?))
@@ -184,29 +203,77 @@ pub(super) fn is_app(name: &str, target: &str) -> bool {
 
 /// An app with no version to go back to goes away: it must not be newer than kairosd.
 pub(super) fn roll_back(old: Option<&Path>, install_dir: &Path, target: &str) {
+    let app = place(install_dir, target);
+    match noted(install_dir) {
+        Some((PLACED, _)) if is_gone(&app) => return,
+        // Still the one from before.
+        Some((REFUSED, _)) if old.is_none() => return,
+        _ => {}
+    }
     if discard(install_dir, target) {
-        if let Some(old) = old {
-            let _ = put(old, &place(install_dir, target));
+        forget_app_note(install_dir);
+        if old.is_some_and(|old| put(old, &app).is_ok()) {
+            note(install_dir, PLACED, "");
         }
     }
 }
 
+fn is_gone(app: &Path) -> bool {
+    fs::symlink_metadata(app).is_err()
+}
+
+fn note(install_dir: &Path, what: &str, version: &str) {
+    let _ = fs::write(install_dir.join(NOTE), format!("{what} {version}"));
+}
+
+fn noted(install_dir: &Path) -> Option<(&'static str, String)> {
+    let text = fs::read_to_string(install_dir.join(NOTE)).ok()?;
+    let (what, version) = text.split_once(' ')?;
+    Some(([PLACED, REFUSED, DAMAGED].into_iter().find(|w| *w == what)?, version.into()))
+}
+
 fn note_refusal(install_dir: &Path, target: &str, version: &str, e: &io::Error) {
     if is_bundle(target) && e.kind() == io::ErrorKind::PermissionDenied {
-        let _ = fs::write(install_dir.join(REFUSED), version);
+        note(install_dir, REFUSED, version);
     }
 }
 
-/// Tries again where macOS said no, for a person who asks.
-pub fn forget_refusal(install_dir: &Path) {
-    let _ = fs::remove_file(install_dir.join(REFUSED));
+fn note_damage(install_dir: &Path, version: &str, e: &anyhow::Error) {
+    if e.is::<Damaged>() {
+        note(install_dir, DAMAGED, version);
+    }
+}
+
+/// For a person who asks for the app: it is put here again whatever happened to it.
+pub fn forget_app_note(install_dir: &Path) {
+    let _ = fs::remove_file(install_dir.join(NOTE));
+}
+
+/// `kairos install` put it in place.
+pub fn app_placed(install_dir: &Path, version: &str) {
+    note(install_dir, PLACED, version);
+}
+
+/// Whether an app that is missing or another version is left at that.
+fn left_alone(install_dir: &Path, target: &str, version: &str) -> Option<App> {
+    let (what, of) = noted(install_dir)?;
+    let settled = match what {
+        DAMAGED => {
+            let since = fs::metadata(install_dir.join(NOTE)).ok()?.modified().ok()?.elapsed().ok()?;
+            return (of == version && since < AFTER_DAMAGED).then_some(App::NotNow);
+        }
+        REFUSED if of == version => true,
+        _ => is_gone(&place(install_dir, target)),
+    };
+    settled.then_some(App::Settled)
 }
 
 #[derive(Debug, PartialEq)]
 pub enum App {
     Added,
-    Current,
-    /// This release has none for the kairosd that runs, or that kairosd is still on trial.
+    /// It is the right one, or stays as it is.
+    Settled,
+    /// This release has none for the kairosd that runs, that kairosd is still on trial, or the download was damaged.
     NotNow,
 }
 
@@ -221,26 +288,32 @@ impl fmt::Display for Blocked {
 }
 
 /// Gets the app that belongs to the installed kairosd, `running`, when it is missing or another version: an updater from
-/// before the app leaves it out, and so does `install` when it can't be fetched. The caller holds the update lock.
+/// before the app leaves it out, and so does `install` when it can't be fetched. One the person removed stays away. The caller holds the update lock.
 pub fn add_app(release: &Release, target: &str, install_dir: &Path, running: &str, fetch: &mut Fetch) -> Result<App> {
     let listed = release.manifest.targets.get(target).and_then(|t| t.files.get(&app_file(target)));
     let Some(want) = listed.filter(|_| release.manifest.version == running && !trial_path(install_dir).exists()) else {
         return Ok(App::NotNow);
     };
-    let refused = fs::read_to_string(install_dir.join(REFUSED)).is_ok_and(|v| v == running);
-    if refused || is_current(install_dir, target, running, want) {
-        return Ok(App::Current);
+    if is_current(install_dir, target, running, want) {
+        if noted(install_dir).is_none_or(|n| n.0 != PLACED) {
+            note(install_dir, PLACED, running);
+        }
+        return Ok(App::Settled);
+    }
+    if let Some(so) = left_alone(install_dir, target, running) {
+        return Ok(so);
     }
     let staging = staging_dir(install_dir);
     let result = clear(&staging)
         .and_then(|()| stage(&staging, release, target, fetch))
         .and_then(|staged| replace(&staged, install_dir, target, running));
     let _ = fs::remove_dir_all(&staging);
-    result.map(|()| App::Added)
+    result.inspect_err(|e| note_damage(install_dir, running, e)).map(|()| App::Added)
 }
 
 fn replace(staged: &Path, install_dir: &Path, target: &str, version: &str) -> Result<()> {
     let app = place(install_dir, target);
+    forget_app_note(install_dir);
     let old = aside(install_dir, target).inspect_err(|e| note_refusal(install_dir, target, version, e)).context(Blocked)?;
     if let Err(e) = put(staged, &app) {
         if let Some(old) = old {
@@ -251,7 +324,7 @@ fn replace(staged: &Path, install_dir: &Path, target: &str, version: &str) -> Re
     if let Some(old) = old {
         remove(&old);
     }
-    forget_refusal(install_dir);
+    note(install_dir, PLACED, version);
     Ok(())
 }
 
@@ -267,5 +340,6 @@ pub fn install_bundle(archive: &Path, install_dir: &Path, target: &str, version:
 
 /// False when a running one is still in use. Another app of the same name stays.
 pub fn remove_app(install_dir: &Path, target: &str) -> bool {
+    forget_app_note(install_dir);
     discard(install_dir, target)
 }

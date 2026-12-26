@@ -108,7 +108,7 @@ fn add_app(dir: &Path, install_dir: &Path, target: &str, client: &update::Client
             menu_entry(install_dir, target);
             Ok(true)
         }
-        Ok(update::App::Current) => Ok(true),
+        Ok(update::App::Settled) => Ok(true),
         Ok(update::App::NotNow) => Ok(false),
         Err(e) if e.is::<update::Blocked>() => {
             diag!("kairosd: update failed: {e:#}");

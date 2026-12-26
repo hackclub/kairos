@@ -68,7 +68,9 @@ fn place(from: &Path, to: &Path) -> Result<()> {
 /// Without one to place, an app from an earlier install goes away, so it never runs beside a newer kairosd. Kairosd gets
 /// an app that is missing here by itself, so nothing that goes wrong with it holds up the install.
 fn place_app(me: &Path, dir: &Path, target: &str, desktop: bool) {
-    // The installed kairos has no app to bring: a Mac's is not next to it.
+    // Whoever installs Kairos again gets back an app they removed.
+    update::forget_app_note(dir);
+    // The installed kairos has none to bring: a Mac's is not next to it.
     if same_file(me, &dir.join(exe("kairos"))) {
         return;
     }
@@ -80,6 +82,9 @@ fn place_app(me: &Path, dir: &Path, target: &str, desktop: bool) {
         } else {
             place(&from, &to).is_ok()
         };
+    if placed {
+        update::app_placed(dir, env!("CARGO_PKG_VERSION"));
+    }
     // Where macOS wouldn't let the old one go, it would only refuse again, and say so again.
     if !placed && !(cfg!(target_os = "macos") && from.is_file()) {
         update::remove_app(dir, target);
@@ -1387,7 +1392,7 @@ pub fn uninstall(args: &[String]) -> Result<()> {
             busy.push(path);
         }
     }
-    update::forget_refusal(&dir);
+    update::forget_app_note(&dir);
     if cfg!(target_os = "macos") && !update::current_target().is_none_or(|t| update::remove_app(&dir, t)) {
         println!("Could not remove Kairos from your Applications folder.");
     }
