@@ -44,7 +44,6 @@ impl ProjectIds {
         ProjectIds { path, roots, told: HashSet::new() }
     }
 
-    /// A repo id never gives way to a bare folder name: that only happens when the remote can't be read for a moment, or was removed.
     /// `root`'s remote is the folder `remote`. An id made from that path is dropped without a word.
     pub fn drop_path(&mut self, root: &Path, remote: &str) {
         let key = root.to_string_lossy();
@@ -53,6 +52,7 @@ impl ProjectIds {
         }
     }
 
+    /// A repo id never gives way to a bare folder name: that only happens when the remote can't be read for a moment, or was removed.
     /// The old ids to report, again after a restart until `written` has them.
     pub fn observe(&mut self, root: &Path, id: &str, now: f64) -> Vec<String> {
         let key = root.to_string_lossy().into_owned();
