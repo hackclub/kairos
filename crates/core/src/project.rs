@@ -435,7 +435,7 @@ pub fn local_remote(remote: &str) -> bool {
     drive || remote.find('/').is_some_and(|slash| slash < colon)
 }
 
-/// Whether `id` is what a Kairos before 0.1.68 named a project after its local remote: the end of the folder's path, which
+/// Whether `id` is what a Kairos before 0.1.67 named a project after its local remote: the end of the folder's path, which
 /// has the account's name in it.
 pub fn named_after_path(id: &str, remote: &str) -> bool {
     let slashes = |s: &str| s.trim().replace('\\', "/").trim_end_matches('/').to_string();

@@ -122,7 +122,7 @@ impl Turns {
         match &e.kind {
             Kind::Prompt { session, .. } | Kind::AgentStart { session } => {
                 self.0.retain(|_, t| e.ts - t.from < TURN_MAX_SECS);
-                // Before 0.1.68 a project could go by its folder's whole Windows path.
+                // Before 0.1.67 a project could go by its folder's whole Windows path.
                 let project = e.project.clone().filter(|p| !p.contains('\\'));
                 self.0.insert(session.clone(), Turn { from: e.ts, project, harness: e.harness.clone() });
             }

@@ -39,7 +39,7 @@ impl ProjectIds {
     pub fn load(dir: &Path) -> ProjectIds {
         let path = dir.join(FILE);
         let mut roots: HashMap<String, Seen> = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        // Before 0.1.68 a remote that was a Windows folder made its whole path the id, and an alias would send it again.
+        // Before 0.1.67 a remote that was a Windows folder made its whole path the id, and an alias would send it again.
         roots.retain(|_, s| !s.id.contains('\\'));
         ProjectIds { path, roots, told: HashSet::new() }
     }

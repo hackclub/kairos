@@ -966,6 +966,7 @@ fn v19_a_reply_can_be_read_after_the_next_prompt() {
     assert_eq!(read(agent, 300, 1900.0, credit_v18), 10.0);
     assert_eq!(read(agent, 300, 1900.0, credit_v19), 120.0, "its words and no time to think");
     assert_eq!(read(agent, 40, 1900.0, credit_v19), 50.0, "only seconds with input");
+    assert_eq!(read(Class::Editor, 300, 1900.0, credit_v19), 120.0, "an agent can be in the editor");
     assert_eq!(read(Class::Other, 300, 1900.0, credit_v19), 12.0, "not somewhere else");
 }
 
