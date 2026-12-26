@@ -1,5 +1,8 @@
 "use strict";
 
+// kairosd reads up to 64 KB of a request, about 970 pictures.
+const MOVE_AT_ONCE = 500;
+
 const $ = (id) => document.getElementById(id);
 const picked = new Set();
 let shown = null;
@@ -234,7 +237,10 @@ $("put").addEventListener("click", async () => {
     return box.reportValidity();
   }
   try {
-    await call("project", { day: shown.day, pictures: [...picked], project });
+    const pictures = [...picked];
+    for (let i = 0; i < pictures.length; i += MOVE_AT_ONCE) {
+      await call("project", { day: shown.day, pictures: pictures.slice(i, i + MOVE_AT_ONCE), project });
+    }
     $("project").value = "";
     $("other").value = "";
     await showDay(shown.day);
