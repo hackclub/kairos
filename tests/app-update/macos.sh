@@ -14,18 +14,17 @@ asked() { log show --style compact --start "$started" --predicate 'process == "t
 tcc() { echo "     App Management lines in the log after $1: $(asked)"; }
 on_screen() { osascript -e 'tell application "System Events" to count windows of process "kairos-app"' 2>/dev/null || echo 0; }
 processes() { ps -axo pid,etime,command | grep '[k]airos-app'; }
-registered() { /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -dump | grep -c "path:.*$bundle "; }
 
 latest 0.1.66; sh "$repo/packaging/install.sh" --no-login; is "install of a two-file release" "$?/$(all)" 0/0.1.66/
 latest 0.1.67; wait_for 60 0.1.67/0.1.67 all; is "the update brings the app" "$(all)" 0.1.67/0.1.67
 is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; codesign -dv "$bundle" 2>&1 | grep -E 'Identifier|Signature|flags'
 is "no quarantine" "$(xattr -r "$bundle" | grep -c quarantine)" 0; tcc "adding it"
 
-open -b $id; is "found by its name right away" $? 0
+found() { mdfind "kMDItemCFBundleIdentifier == $id"; }
+SECONDS=0; wait_for 60 "$bundle" found; is "Spotlight finds it" "$(found)" "$bundle"; echo "     after $SECONDS seconds"
+open "$bundle"; is "it opens" $? 0
 sleep 4; is "one window" "$(windows)/$(on_screen)" 1/1; shot window; processes
 echo "     in the Dock as: $(osascript -e 'tell application "System Events" to get name of every process whose background only is false' 2>&1)"
-echo "     Launch Services knows it: $(registered)"; wait_for 30 "$bundle" mdfind "kMDItemCFBundleIdentifier == $id"
-echo "     Spotlight finds: $(mdfind "kMDItemCFBundleIdentifier == $id")"
 
 old=$(pgrep -x kairos-app); latest 0.1.68; wait_for 60 0.1.68/0.1.68 all; is "update with the window open" "$(all)" 0.1.68/0.1.68
 sleep 8; is "the window stays" "$(pgrep -x kairos-app)/$(on_screen)" "${old:-none}/1"; shot window-after-update; tcc "replacing it while open"

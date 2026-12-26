@@ -30,7 +30,7 @@ release() {
         [ ! -f "$src/$f" ] || swap "s/^version = \"[0-9.]+\"/version = \"$v\"/" "$src/$f"
     done
     if [ "${3:-}" = broken ]; then
-        swap 's/^    update::begin\(&dir\);$/$&\n    if true { std::process::exit(1); }/' "$src/crates/agent/src/main.rs"
+        swap 's/^    update::begin\(&dir\);/$&\n    if true { std::process::exit(1); }/' "$src/crates/agent/src/main.rs"
         grep -q 'if true { std::process::exit(1); }' "$src/crates/agent/src/main.rs"
     fi
     (cd "$src" && cargo build -p kairos-cli -p kairos-agent)
