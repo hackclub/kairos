@@ -41,6 +41,7 @@ fn fixtures(slack: &str) -> Vec<(&'static str, f64, f64)> {
             ("game", 3600.0, 5400.0),  // the laptop while the agent worked and Sam watched
             ("game", 7200.0, 9000.0),  // a school PC with no Kairos
             ("old", 10800.0, 11400.0), // an old project, school PC
+            ("opened", 12000.0, 12000.0), // one heartbeat there, no time
             ("game", 20000.0, 21000.0), // the laptop while Kairos was paused
             ("kairos - sam/game", 120.0, 3600.0), // Kairos's own copy of the laptop's hour
         ],
@@ -282,7 +283,7 @@ async fn people_without_kairos_get_hackatimes_answer() {
 
 #[tokio::test]
 async fn programs_get_hackatime_time_from_where_kairos_was_not() {
-    let (app, _fake, key) = setup().await;
+    let (app, fake, key) = setup().await;
     let uid = sam(&app).await;
 
     // The school PC (30m) and the old project (10m) are added. The laptop's hour is Kairos's, and the agent
@@ -307,9 +308,11 @@ async fn programs_get_hackatime_time_from_where_kairos_was_not() {
     let rows: HashMap<String, i64> =
         data["projects"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), p["total_seconds"].as_i64().unwrap())).collect();
     assert_eq!(rows, HashMap::from([("sam/game".to_string(), 3600), ("game".to_string(), 1800), ("old".to_string(), 600)]));
+    let asked_for_opened = || fake.queries.lock().unwrap().iter().any(|q| q.contains("filter_by_project=opened"));
+    assert!(!asked_for_opened(), "a project with no time has no spans to read");
 
     let r = read(&app, &format!("/api/v1/users/{SAM}/projects?since=2026-06-01&until=2026-06-03"), Some(&key), None).await;
-    assert_eq!(r.json(), json!({ "projects": ["game", "old", "sam/game"], "kairos": { "hackatime": "ok" } }));
+    assert_eq!(r.json(), json!({ "projects": ["game", "old", "opened", "sam/game"], "kairos": { "hackatime": "ok" } }));
 
     let r = read(&app, &format!("/api/v1/users/{SAM}/projects/details?{WINDOW}"), Some(&key), None).await;
     let body = r.json();
@@ -319,7 +322,8 @@ async fn programs_get_hackatime_time_from_where_kairos_was_not() {
         .iter()
         .map(|p| (p["name"].as_str().unwrap().to_string(), p["total_seconds"].as_i64().unwrap(), p["hackatime_seconds"].as_i64().unwrap()))
         .collect();
-    assert_eq!(rows, vec![("sam/game".into(), 3600, 0), ("game".into(), 1800, 1800), ("old".into(), 600, 600)]);
+    assert_eq!(rows, vec![("sam/game".into(), 3600, 0), ("game".into(), 1800, 1800), ("old".into(), 600, 600), ("opened".into(), 0, 0)]);
+    assert!(!asked_for_opened());
     assert_eq!(body["kairos"]["hackatime"], "ok");
 
     let r = read(&app, &format!("/api/v1/users/{SAM}/project/old?{WINDOW}"), Some(&key), None).await;
