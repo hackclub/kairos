@@ -60,4 +60,28 @@ pid=$(pgrep -x kairosd); kill -9 "$pid"; sleep 14; now=$(pgrep -x kairosd); is "
 press -114 450 20; shot copied; is "copies the report" "$(pbpaste | head -1 | cut -c1-13)" "Kairos doctor"
 press -101 537 2; shot signed-out; is "signs out" "$(ls "$KAIROS_DIR/account.json" 2> /dev/null)" ""
 press 72 408 12; shot signed-in; is "signs in" "$(grep -o grace "$KAIROS_DIR/account.json")" grace
-launchctl bootout "gui/$(id -u)/dev.obayy.kairos"; kill $app $site; exit $failed
+launchctl bootout "gui/$(id -u)/dev.obayy.kairos"; kill $app $site; sleep 1
+
+# Frames
+export KAIROS_SERVER=http://127.0.0.1:9 KAIROS_DIR="$RUNNER_TEMP/demo-frames"
+kept() { python3 crates/app/tests/kept.py "$KAIROS_DIR" "$@"; }
+python3 crates/app/tests/demo.py "$KAIROS_DIR" > /dev/null; python3 crates/app/tests/frames.py "$KAIROS_DIR"
+echo '{"server":"http://127.0.0.1:9","token":"kd_test","username":"ada"}' > "$KAIROS_DIR/account.json"
+# In a folder that is no project, so kairosd takes no frames of the app itself.
+bin="$RUNNER_TEMP/frames-bin"; mkdir -p "$bin"; cp bin/* "$bin/"
+"$bin/kairosd" 2> shots/kairosd-frames.log & d=$!; sleep 3; "$bin/kairos-app" & app=$!; sleep 5
+IFS=', ' read -r wx wy ww wh <<< "$(says 'tell process "kairos-app" to get {position, size} of window 1')"; echo "window: $wx $wy $ww $wh"
+top=$((wy + 28)); bar=$((wh - 28 - 32))
+first=$(kept nth 0) second=$(kept nth 1) third=$(kept nth 2) fourth=$(kept nth 3) fifth=$(kept nth 4) all=$(kept pictures)
+press 570 34 2; shot frames
+press 526 240; press 128 200; shot frames-sure; press 211 200 2
+is "deletes the picture" "$(kept pictures)" $((all - 1)); is "tells the server" "$(kept wrote frame_deleted picture)" "$first"
+press 526 240; press 192 265; shot frames-projects; press 100 $((306 + 36 * $(kept row ada/portfolio))); press 88 316 2; shot frames-moved
+is "moves the next one" "$(kept wrote frame_project pictures to)" "$second ada/portfolio"; is "kairosd has it there" "$(kept project "$second")" ada/portfolio
+# The moved one has a card of its own now, and the others start under it.
+swift "$RUNNER_TEMP/click.swift" $((wx + 703)) $((top + 468)) 2; sleep 2; shot frames-double-click; press -86 $bar; shot frames-viewer-sure; press -59 $bar 2
+is "a double click opens that one" "$(kept wrote frame_deleted picture)" "$fourth"; press -58 28
+press 526 468; press 62 200 2; shot frames-view; press 170 $bar; press -86 $bar; press -59 $bar 2
+is "View opens the picked one, and it steps to the next" "$(kept wrote frame_deleted picture)" "$fifth"; is "it is gone" "$(kept project "$fifth")" gone
+press -58 28; shot frames-closed; is "the picked one is still there" "$(kept project "$third")" none
+kill $app $d; exit $failed
