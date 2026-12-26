@@ -56,11 +56,12 @@ is "nothing left for the next login" "$(ls "$plist" 2> /dev/null)" ""
 bin/kairos autostart on; launchctl bootstrap "gui/$(id -u)" "$plist"
 for i in $(seq 20); do pgrep -x kairosd > /dev/null && break; sleep .5; done; sleep 1; bin/kairos autostart off
 is "off leaves a running one alone" "$(launchctl print "gui/$(id -u)/dev.obayy.kairos" | grep -q 'state = running' && echo yes)" yes
-pid=$(pgrep -x kairosd); kill -9 "$pid"; sleep 7; shot starting-again; sleep 7; now=$(pgrep -x kairosd); is "and launchd still starts it again" "$([ -n "$now" ] && [ "$now" != "$pid" ] && echo yes)" yes
+# The window has to have seen it first, and looks every 5 seconds.
+sleep 6; shot running; pid=$(pgrep -x kairosd); kill -9 "$pid"; sleep 7; shot starting-again; sleep 7; now=$(pgrep -x kairosd); is "and launchd still starts it again" "$([ -n "$now" ] && [ "$now" != "$pid" ] && echo yes)" yes
 press -114 450 20; shot copied; is "copies the report" "$(pbpaste | head -1 | cut -c1-13)" "Kairos doctor"
 press -101 537 2; shot signed-out; is "signs out" "$(ls "$KAIROS_DIR/account.json" 2> /dev/null)" ""
 press 72 408 4; for i in $(seq 60); do grep -qs grace "$KAIROS_DIR/account.json" && break; sleep 1; done; shot signed-in; is "signs in" "$(grep -o grace "$KAIROS_DIR/account.json")" grace
-launchctl bootout "gui/$(id -u)/dev.obayy.kairos"; sleep 14; shot stopped-14; sleep 14; shot stopped-28; kill $app $site; sleep 1
+launchctl bootout "gui/$(id -u)/dev.obayy.kairos"; bin/kairos-app; press 688 34 12; shot stopped-14; sleep 14; shot stopped-28; kill $app $site; sleep 1
 
 # Frames
 export KAIROS_SERVER=http://127.0.0.1:9 KAIROS_DIR="$RUNNER_TEMP/demo-frames"
