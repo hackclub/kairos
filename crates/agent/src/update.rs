@@ -109,10 +109,12 @@ pub fn begin(dir: &Path) {
 }
 
 const WATCH: [Duration; 2] = [Duration::from_secs(45), Duration::from_secs(55)];
+/// launchd waits up to ten seconds before it starts kairosd again, systemd five.
+const AGAIN: Duration = Duration::from_secs(15);
 
-/// `kairosd --watch-update`, run from the kairosd an update set aside where nothing restarts a kairosd that dies
-/// (Windows, a plain autostart entry): if the new one is gone soon after it started, the old one is put back.
-pub fn watch() {
+/// `kairosd --watch-update`, run from the kairosd an update set aside: if the new one is gone soon after it started, the
+/// old one is put back. systemd and launchd (the `supervisor`) would start one that dies in its first lines forever.
+pub fn watch(supervisor: Option<&str>) {
     let dir = paths::data_dir();
     crate::diag::init(&dir);
     let Some(install_dir) = paths::install_dir() else { return };
@@ -121,6 +123,15 @@ pub fn watch() {
         thread::sleep(wait);
         if dir.join(paths::QUIT_MARKER).exists() {
             return;
+        }
+        if supervisor.is_some() {
+            if crate::instance::running(&dir).unwrap_or(true) {
+                continue;
+            }
+            thread::sleep(AGAIN);
+            if dir.join(paths::QUIT_MARKER).exists() {
+                return;
+            }
         }
         let Ok(Some(instance)) = crate::instance::acquire(&dir) else { continue };
         let Ok(Some(_lock)) = update::lock(&dir) else { return };
@@ -133,10 +144,61 @@ pub fn watch() {
         if cfg!(windows) {
             uninstall_entry(&install_dir.join(&names[0]));
         }
-        if let Err(e) = start(&dir, &install_dir.join(&names[1]), &[]) {
+        let started = match supervisor {
+            Some(name) => restart_by(name),
+            None => start(&dir, &install_dir.join(&names[1]), &[]),
+        };
+        if let Err(e) = started {
             diag!("kairosd: could not start it ({e}), it runs from the next start");
         }
         return;
+    }
+}
+
+/// Has the supervisor start kairosd. A restart, as the one that doesn't work can be running at this very moment.
+fn restart_by(supervisor: &str) -> std::io::Result<()> {
+    let mut cmd;
+    if supervisor == "systemd" {
+        cmd = Command::new("systemctl");
+        cmd.args(["--user", "restart", paths::SYSTEMD_UNIT]);
+    } else {
+        #[cfg(unix)]
+        // SAFETY: only reads this process's own user id.
+        let uid = unsafe { libc::getuid() };
+        #[cfg(not(unix))]
+        let uid = 0;
+        cmd = Command::new("launchctl");
+        cmd.args(["kickstart", "-k", &format!("gui/{uid}/{}", paths::LAUNCHD_LABEL)]);
+    }
+    done(&mut cmd)
+}
+
+fn done(cmd: &mut Command) -> std::io::Result<()> {
+    match child::finish(quiet(cmd).spawn()?, ENTRY_LIMIT)? {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(std::io::Error::other(status.to_string())),
+        None => Err(std::io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// systemd ends everything in kairosd's unit along with it, so there the watcher gets a unit of its own.
+fn own_unit(dir: &Path, previous: &Path, args: &[String]) -> Command {
+    let mut data = std::ffi::OsString::from("--setenv=KAIROS_DIR=");
+    data.push(dir);
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(["--user", "--collect", "--quiet"]).arg(data).arg(previous).args(args);
+    cmd
+}
+
+fn start_watcher(dir: &Path, install_dir: &Path, target: &str, supervisor: Option<&str>) {
+    let Some(previous) = update::previous_daemon(install_dir, target) else { return };
+    let args: Vec<String> = ["--watch-update"].into_iter().chain(supervisor).map(String::from).collect();
+    let started = match supervisor {
+        Some("systemd") => done(&mut own_unit(dir, &previous, &args)),
+        _ => start(dir, &previous, &args),
+    };
+    if let Err(e) = started {
+        diag!("kairosd: could not start the one that watches the update: {e}");
     }
 }
 
@@ -179,12 +241,11 @@ fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     );
     if let Some(name) = supervisor {
         diag!("kairosd: {why}, exiting so {name} starts it");
+        start_watcher(dir, install_dir, target, Some(name));
         crate::stop::flush();
         std::process::exit(RESTART);
     }
-    if let Some(previous) = update::previous_daemon(install_dir, target) {
-        let _ = start(dir, &previous, &["--watch-update".to_string()]);
-    }
+    start_watcher(dir, install_dir, target, None);
     match start(dir, &install_dir.join(&names[1]), &["--replace".to_string(), std::process::id().to_string()]) {
         Ok(()) => {
             diag!("kairosd: {why}, handing over to that kairosd");
@@ -247,6 +308,14 @@ mod tests {
         assert_eq!(supervisor(None, None, Some("dev.obayy.kairos")), Some("launchd"));
         assert_eq!(supervisor(None, None, Some("0")), None);
         assert_eq!(supervisor(None, None, Some("application.com.apple.Terminal.1")), None);
+    }
+
+    #[test]
+    fn under_systemd_the_watcher_runs_in_a_unit_of_its_own() {
+        let cmd = own_unit(Path::new("/d"), Path::new("/b/kairosd.old"), &["--watch-update".into(), "systemd".into()]);
+        assert_eq!(cmd.get_program(), "systemd-run");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["--user", "--collect", "--quiet", "--setenv=KAIROS_DIR=/d", "/b/kairosd.old", "--watch-update", "systemd"]);
     }
 
     #[test]

@@ -47,7 +47,14 @@ pub fn update(args: &[String]) -> Result<()> {
     }
     println!("Installed Kairos {version}.");
     match install::daemon_pid() {
-        Some(pid) => println!("Restarted the background app ({}).", install::restart(&daemon, pid)?),
+        Some(pid) => {
+            let supervisor = install::restart(&daemon, pid)?;
+            let how = supervisor.map_or("started the new version".to_string(), |s| format!("{s} restarted it"));
+            println!("Restarted the background app ({how}).");
+            if let Some(previous) = release::previous_daemon(&dir, target) {
+                let _ = install::watch_update(&previous, supervisor);
+            }
+        }
         None if install::daemon_running() => println!("Log out and back in to start the new version."),
         None => println!("The background app is not running. It starts with the new version next time you log in."),
     }

@@ -162,10 +162,16 @@ fn start(daemon: &Path, args: &[&str]) -> Result<()> {
 }
 
 /// The new one waits for the old one's lock before it starts tracking.
-fn replace(daemon: &Path, pid: u32) -> Result<&'static str> {
+fn replace(daemon: &Path, pid: u32) -> Result<Option<&'static str>> {
     start(daemon, &["--replace", &pid.to_string()])?;
     terminate(pid);
-    Ok("started the new version")
+    Ok(None)
+}
+
+/// The kairosd the update set aside puts itself back when the new one doesn't stay up.
+pub fn watch_update(previous: &Path, supervisor: Option<&str>) -> Result<()> {
+    let args: Vec<&str> = ["--watch-update"].into_iter().chain(supervisor).collect();
+    start(previous, &args)
 }
 
 #[allow(dead_code)]
@@ -558,7 +564,7 @@ mod os {
         format!("{run}, {entry}")
     }
 
-    pub fn restart(daemon: &Path, pid: u32) -> Result<&'static str> {
+    pub fn restart(daemon: &Path, pid: u32) -> Result<Option<&'static str>> {
         replace(daemon, pid)
     }
 
@@ -664,9 +670,9 @@ mod os {
         start(daemon, &[])
     }
 
-    pub fn restart(daemon: &Path, pid: u32) -> Result<&'static str> {
+    pub fn restart(daemon: &Path, pid: u32) -> Result<Option<&'static str>> {
         if run("launchctl", &["print", &service()]) && run("launchctl", &["kickstart", "-k", &service()]) {
-            return Ok("launchd restarted it");
+            return Ok(Some("launchd"));
         }
         replace(daemon, pid)
     }
@@ -795,9 +801,9 @@ mod os {
         start(daemon, &[])
     }
 
-    pub fn restart(daemon: &Path, pid: u32) -> Result<&'static str> {
+    pub fn restart(daemon: &Path, pid: u32) -> Result<Option<&'static str>> {
         if run("systemctl", &["--user", "is-active", "--quiet", UNIT]) && run("systemctl", &["--user", "restart", UNIT]) {
-            return Ok("systemd restarted it");
+            return Ok(Some("systemd"));
         }
         replace(daemon, pid)
     }
