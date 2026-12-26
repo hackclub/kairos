@@ -197,6 +197,8 @@ pub async fn editor_key_user(st: &St, key: &str) -> Res<Option<i64>> {
 pub async fn delete(pool: &Pool, user_id: i64) -> Result<()> {
     let mut c = pool.get().await?;
     let tx = c.transaction().await?;
+    // An upload locks its device and then the person, so this does too.
+    tx.execute("SELECT 1 FROM devices WHERE user_id = $1 ORDER BY id FOR NO KEY UPDATE", &[&user_id]).await?;
     audit::log(&tx, None, "account.delete", Some(user_id), json!({ "user_id": user_id })).await?;
     tx.execute(
         "INSERT INTO departed (hca_sub, trust, notes)
