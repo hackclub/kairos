@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
-use kairos_core::{child, http, paths, update};
+use kairos_core::{alive, child, http, paths, update};
 
 use crate::diag::diag;
 use crate::status::{self, Shared};
@@ -46,7 +46,8 @@ pub fn spawn(dir: PathBuf, status: Shared) {
         return;
     };
     let _ = thread::Builder::new().name("updater".into()).spawn(move || {
-        thread::sleep(FIRST);
+        crate::stuck::worker("updater");
+        alive::rest(|| thread::sleep(FIRST));
         // This kairosd has stayed up, so the version before it is no longer needed.
         if let Ok(Some(_lock)) = update::lock(&dir) {
             update::cleanup(&install_dir);
@@ -65,7 +66,7 @@ pub fn spawn(dir: PathBuf, status: Shared) {
                     diag!("kairosd: update failed: {e:#}");
                 }
             }
-            thread::sleep(delay(failures, jitter()));
+            alive::rest(|| thread::sleep(delay(failures, jitter())));
         }
     });
 }
@@ -171,13 +172,7 @@ fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     if cfg!(windows) {
         uninstall_entry(&install_dir.join(&names[0]));
     }
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
-    let supervisor = supervisor(
-        std::env::var("INVOCATION_ID").ok().as_deref(),
-        cgroup.as_deref(),
-        std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
-    );
-    if let Some(name) = supervisor {
+    if let Some(name) = supervised() {
         diag!("kairosd: {why}, exiting so {name} starts it");
         crate::stop::flush();
         std::process::exit(RESTART);
@@ -195,6 +190,28 @@ fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     }
 }
 
+/// Starts this kairosd again because a part of it is stuck. It may not end the normal way any more, so nothing here waits
+/// for it without a limit.
+pub fn start_over(dir: &Path, why: &str) {
+    if let Some(name) = supervised() {
+        diag!("kairosd: {why}, exiting so {name} starts it again");
+        crate::stop::flush();
+        crate::stop::at_once(RESTART);
+    }
+    let exe = match (update::running_installed(), update::current_target()) {
+        (Some(install_dir), Some(target)) => Ok(install_dir.join(&update::binaries(target)[1])),
+        _ => std::env::current_exe(),
+    };
+    let started = exe.and_then(|exe| start(dir, &exe, &["--replace".to_string(), std::process::id().to_string()]));
+    if let Err(e) = started {
+        return diag!("kairosd: {why} but could not start again ({e})");
+    }
+    diag!("kairosd: {why}, starting again");
+    crate::stop::flush();
+    crate::instance::let_go();
+    crate::stop::at_once(0);
+}
+
 pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
     #[cfg(windows)]
@@ -206,6 +223,11 @@ pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
         cmd.stderr(Stdio::null()).creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     cmd
+}
+
+fn supervised() -> Option<&'static str> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
+    supervisor(std::env::var("INVOCATION_ID").ok().as_deref(), cgroup.as_deref(), std::env::var("XPC_SERVICE_NAME").ok().as_deref())
 }
 
 /// `INVOCATION_ID` alone is not enough: terminals started by systemd pass it on to shells.

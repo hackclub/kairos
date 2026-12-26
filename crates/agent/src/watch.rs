@@ -614,8 +614,9 @@ pub fn spawn(
         let mut pending: HashMap<PathBuf, (String, Saves)> = HashMap::new();
         let mut first: Option<Instant> = None;
         let mut last = Instant::now();
+        crate::stuck::worker("file watcher");
         loop {
-            let msg = rx.recv_timeout(Duration::from_millis(500));
+            let msg = kairos_core::alive::rest(|| rx.recv_timeout(Duration::from_millis(500)));
             let latest = excluded.current();
             if !Arc::ptr_eq(&latest, &ex) {
                 ex = latest;

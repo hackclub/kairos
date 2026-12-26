@@ -28,6 +28,25 @@ pub fn flush() {
     ask(Msg::Stop);
 }
 
+/// Ends the process without what a normal exit still runs, which can wait for a thread that is stuck.
+pub fn at_once(code: i32) -> ! {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // SAFETY: ends the process, nothing runs after it.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        #[cfg(windows)]
+        // SAFETY: ends this process, whose own handle is always valid.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+        std::process::exit(code)
+    }
+}
+
 fn ask(msg: fn(Sender<()>) -> Msg) {
     let Some(tx) = RECORDER.get() else { return };
     let (ack, done) = mpsc::channel();

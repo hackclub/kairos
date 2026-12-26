@@ -32,6 +32,7 @@ mod shadow;
 mod slow;
 mod status;
 mod stop;
+mod stuck;
 mod tokens;
 mod tray;
 mod update;
@@ -122,10 +123,11 @@ fn run(replace: Option<u32>) -> Result<()> {
         }
         None => Duration::from_secs(2),
     };
-    let Some(_instance) = instance::acquire_within(&dir, wait)? else {
+    let Some(instance) = instance::acquire_within(&dir, wait)? else {
         diag!("kairosd: already running, exiting");
         return Ok(());
     };
+    instance::hold(instance);
     // Started from a terminal, kairosd would keep that terminal's folder (often a project) as its own, and Windows
     // won't delete or rename a folder a running process is in. The updater passes it on, so it lasted until a reboot.
     if dir.is_absolute() {
@@ -191,6 +193,7 @@ fn run(replace: Option<u32>) -> Result<()> {
     let upstream_of = dir.clone();
     let waka = api::Wakatime { shadow, sessions, bound, upstream: Box::new(move || kairos_core::wakatime::upstream(&upstream_of)) };
     api::spawn(api::Ctx::new(paths::API_PORT, dir.clone(), status.clone(), browser, excluded, tx.clone(), relay, waka), paths::API_PORT);
+    stuck::spawn(dir.clone());
     diag!("kairosd: started, log dir {}", dir.display());
 
     let mut recorder = Recorder::open(&dir, status.clone(), hooks)?;

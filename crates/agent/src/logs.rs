@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kairos_core::alive;
 use kairos_core::event::{load_events_with, log_files, Event, Kind, MAX_PATH_LEN};
 use kairos_core::exclude::Exclusions;
 use kairos_core::project::{editor_folders_version, loose_project, project_of, save_editor_folders, Project};
@@ -276,6 +277,7 @@ impl Logs {
         let pass = Instant::now();
         let mut pass_found = 0;
         for s in srcs.iter_mut().chain(wsl.iter_mut().flat_map(|w| w.running())) {
+            alive::moved();
             let polled = Instant::now();
             let label = if wsl_reader { s.harness() } else { s.name() };
             let found = s.poll();
@@ -289,6 +291,7 @@ impl Logs {
             let ex = self.excluded.current();
             let (mut events, mut ended) = (Vec::new(), Vec::new());
             for mut f in found {
+                alive::moved();
                 let thread = f.kind.session().and_then(|id| s.t3_thread(id));
                 t3.note(f.ts, &mut f.kind, thread.as_deref());
                 if let (Some(session), Some(cwd)) = (f.kind.session(), f.cwd.as_deref()) {
@@ -389,7 +392,7 @@ impl Logs {
                 save_editor_folders();
                 slow::note("source_state_save", "editor_folders", saving);
             }
-            thread::sleep(EVERY);
+            alive::rest(|| thread::sleep(EVERY));
         }
     }
 }
@@ -418,6 +421,7 @@ pub fn spawn(
     status: Shared,
 ) {
     reader("logs", move || {
+        crate::stuck::worker("agent reader");
         let mut srcs = sources::all();
         srcs.extend(crate::remote::readers());
         let mut state: Map<String, Value> = fs::read_to_string(&state_path)
@@ -448,6 +452,7 @@ pub fn spawn(
         if cfg!(windows) {
             let logs = logs.clone();
             reader("logs-wsl", move || {
+                crate::stuck::worker("WSL reader");
                 logs.run(Vec::new(), Some(crate::wsl::Readers::new(logs.state_path.with_file_name("wsl"))), saved);
             });
         }
