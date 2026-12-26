@@ -4,8 +4,8 @@
 # Pictures go to OUT/shots. It says what macOS's App Management made of every change to Kairos.app.
 set -u
 out=$(cd "$1" && pwd); repo=$(cd "$(dirname "$0")/../.." && pwd)
-bin="$HOME/Library/Application Support/Kairos/bin"; bundle="$HOME/Applications/Kairos.app"; app="$bundle/Contents/MacOS/kairos-app"
-log="$HOME/Library/Application Support/Kairos/kairosd.log"; id=dev.obayy.kairos.app
+data="$HOME/Library/Application Support/Kairos"; bin="$data/bin"; bundle="$HOME/Applications/Kairos.app"; app="$bundle/Contents/MacOS/kairos-app"
+log="$data/kairosd.log"; id=dev.obayy.kairos.app
 [ ! -e "$bin/kairosd" ] && [ ! -e "$bundle" ] || { echo "Kairos is installed here"; exit 2; }
 . "$repo/tests/app-update/lib.sh"
 mkdir -p "$out/shots"; shot() { screencapture -x "$out/shots/$1.png"; }

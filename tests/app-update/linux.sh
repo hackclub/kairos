@@ -2,7 +2,7 @@
 # The same as macos.sh for a Linux desktop with no Kairos. Needs DISPLAY or WAYLAND_DISPLAY.
 set -u
 out=$(cd "$1" && pwd); repo=$(cd "$(dirname "$0")/../.." && pwd)
-bin="$HOME/.local/bin"; app="$bin/kairos-app"; entry="${XDG_DATA_HOME:-$HOME/.local/share}/applications/kairos.desktop"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/kairos"; bin="$HOME/.local/bin"; app="$bin/kairos-app"; entry="${XDG_DATA_HOME:-$HOME/.local/share}/applications/kairos.desktop"
 [ ! -e "$bin/kairosd" ] || { echo "Kairos is installed here"; exit 2; }
 . "$repo/tests/app-update/lib.sh"
 

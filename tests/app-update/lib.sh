@@ -1,5 +1,7 @@
 # Shared by macos.sh and linux.sh. $out is what build.sh was given.
 export KAIROS_SERVER=http://127.0.0.1:8099
+# systemd and launchd start kairosd without that variable. $data is where Kairos keeps its data.
+mkdir -p "$data"; echo "{\"server\":\"$KAIROS_SERVER\",\"token\":\"kd_test\",\"username\":\"ada\"}" > "$data/account.json"
 bad=0
 is() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; bad=1; fi; }
 latest() { mkdir -p "$out/site/download/latest"; cp "$out/site/download/$1/manifest.json" "$out/site/download/$1/manifest.json.sig" "$out/site/download/latest/"; }

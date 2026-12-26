@@ -62,6 +62,7 @@ function Press([string]$name, $wait = 1.5) {
   $c = New-Object System.Windows.Automation.AndCondition $named, (New-Object System.Windows.Automation.NotCondition $text)
   $w = [System.Windows.Automation.AutomationElement]::FromHandle((Get-Process -Id $p.Id).MainWindowHandle)
   $e = $w.FindFirst('Descendants', $c)
+  for ($i = 0; $i -lt 20 -and -not $e; $i++) { Start-Sleep -Milliseconds 500; $e = $w.FindFirst('Descendants', $c) }
   if (-not $e) { Shot 'missing'; throw "$name is not on the screen" }
   $x, $y = Middle $e; "clicks $name ($($e.Current.ControlType.ProgrammaticName)) at $x $y"; Click $x $y; Start-Sleep $wait
 }
