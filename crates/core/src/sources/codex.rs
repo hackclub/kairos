@@ -356,10 +356,14 @@ fn source_kind(source: &Value) -> &'static str {
     }
 }
 
-// Ids start with the time they were made (UUIDv7), and a copied turn keeps its own.
-fn made_before(turn: &str, session: &str) -> bool {
-    let v7 = |id: &str| plain_uuid(id) && id.as_bytes()[14] == b'7';
-    v7(turn) && v7(session) && turn[..13] < session[..13]
+// Ids start with the time they were made (UUIDv7), and a copied turn keeps its own while its lines (`ts`) have the fork's
+// time. A turn started after the clock went back has an older id too, but its lines are as old.
+fn copied(turn: &str, session: &str, ts: f64) -> bool {
+    let made = |id: &str| {
+        let v7 = plain_uuid(id) && id.as_bytes()[14] == b'7';
+        v7.then(|| u64::from_str_radix(&id[..13].replace('-', ""), 16).ok()).flatten()
+    };
+    made(turn).zip(made(session)).is_some_and(|(turn, session)| turn < session && (ts * 1000.0).round() as u64 >= session)
 }
 
 fn plain_uuid(id: &str) -> bool {
@@ -560,7 +564,7 @@ fn feed(t: &mut Turn, e: &Value, t3: &mut T3Code, history: &History, out: &mut V
         return;
     }
     if (ty, pt) == ("event_msg", "task_started") {
-        t.copied = p.get("turn_id").and_then(Value::as_str).is_some_and(|id| made_before(id, &t.session));
+        t.copied = p.get("turn_id").and_then(Value::as_str).is_some_and(|id| copied(id, &t.session, ts));
     }
     if t.copied {
         return;
@@ -1680,8 +1684,8 @@ mod tests {
         for from in ["user", "tui_side_chat"] {
             let meta = META.replace("\"s1\"", &format!("\"{fork}\"")).replace("\"user\"", &format!("\"{from}\""));
             let theirs = META.replace("\"s1\"", &format!("\"{parent}\""));
-            let start = |id: &str| START.replace("\"t1\"", &format!("\"{id}\""));
-            let (copy, mine) = (start(old), start(own));
+            let start = |id: &str, at: &str| START.replace("\"t1\"", &format!("\"{id}\"")).replace("2026-11-19T10:00:00Z", at);
+            let (copy, mine) = (start(old, "2026-12-25T08:00:59.683Z"), start(own, "2026-12-25T08:01:02.748Z"));
             let copied = run(&[&meta, &theirs, &copy, CTX, USER, &patch, FINAL, DONE]);
             assert!(copied.is_empty(), "{from}: {copied:?}");
             let all = run(&[&meta, &theirs, &copy, CTX, USER, &patch, FINAL, DONE, &mine, CTX, USER, FINAL, DONE]);
@@ -1689,6 +1693,13 @@ mod tests {
             assert_eq!(all[0].kind.session(), Some(fork));
             assert_eq!(names(&run(&[&meta, &mine, CTX, USER, FINAL, DONE])), ["prompt", "reply_done"], "{from}, pointing at the parent");
         }
+    }
+
+    #[test]
+    fn a_turn_started_after_the_clock_went_back_is_not_a_copy() {
+        let meta = META.replace("\"s1\"", "\"01a2ac37-ad05-7ef1-bbe3-73a17fb1b1b9\"");
+        let start = START.replace("\"t1\"", "\"01a2ac37-9528-7780-b17e-5e21a5d8d54e\"").replace("2026-11-19T10:00:00Z", "2026-12-25T08:00:53.546Z");
+        assert_eq!(names(&run(&[&meta, &start, CTX, USER, FINAL, DONE])), ["prompt", "reply_done"]);
     }
 
     const ASK: &str = r#"{"timestamp":"2026-11-19T10:00:10Z","type":"response_item","payload":{"type":"function_call","name":"request_user_input","arguments":"{\"questions\":[{\"header\":\"Scope\",\"id\":\"scope\",\"question\":\"Which parser should I fix first?\",\"options\":[{\"label\":\"Lexer\",\"description\":\"Fix the lexer\"}]}]}","call_id":"c1"}}"#;
