@@ -27,7 +27,7 @@ sleep 4; is "one window" "$(windows)/$(on_screen)" 1/1; shot window; processes
 echo "     in the Dock as: $(osascript -e 'tell application "System Events" to get name of every process whose background only is false' 2>&1)"
 
 old=$(pgrep -x kairos-app); latest 0.1.68; wait_for 60 0.1.68/0.1.68 all; is "update with the window open" "$(all)" 0.1.68/0.1.68
-sleep 15; is "the window stays" "$(pgrep -x kairos-app)/$(on_screen)" "${old:-none}/1"; shot window-after-update; tcc "replacing it while open"
+sleep 7; shot window-while-updating; sleep 8; is "the window stays" "$(pgrep -x kairos-app)/$(on_screen)" "${old:-none}/1"; shot window-after-update; tcc "replacing it while open"
 open -b $id; sleep 4; new=$(pgrep -x kairos-app); is "opening Kairos closes it and opens the new one" "$([ "$new" != "$old" ] && ps -o comm= -p "${new:-0}")" "$app"; shot window-new
 for how in "-b $id" "$bundle"; do open $how; sleep 4; is "once more leaves that one" "$(pgrep -x kairos-app)/$(on_screen)" "$new/1"; done; processes
 is "its signature holds" "$(codesign --verify --strict --deep "$bundle" 2>&1)" ""; pkill -x kairos-app
