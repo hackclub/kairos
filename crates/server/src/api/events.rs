@@ -285,7 +285,14 @@ pub async fn upload(State(st): State<St>, ext: Extensions, h: HeaderMap, Uploade
     for (v, r) in up.events.iter().zip(&rows).filter(|(_, r)| r.kind == "project_repo") {
         let url = v.get("url").and_then(Value::as_str).filter(|u| is_repo_link(u));
         let (Some(project), Some(url)) = (r.project.as_deref(), url) else { continue };
-        tx.execute("UPDATE projects SET repo_url = $3 WHERE user_id = $1 AND id = $2", &[&dev.user_id, &project, &url]).await?;
+        // The newest address wins, whichever device's log gets here last.
+        tx.execute(
+            "UPDATE projects SET repo_url = $3 WHERE user_id = $1 AND id = $2 AND NOT EXISTS (
+                SELECT 1 FROM events e JOIN devices d ON d.id = e.device_id
+                WHERE d.user_id = $1 AND e.kind = 'project_repo' AND e.project = $2 AND e.ts > $4)",
+            &[&dev.user_id, &project, &url, &r.ts],
+        )
+        .await?;
     }
     // First seen wins, except the device that made a commit replaces a sighting pulled onto another device that uploaded first.
     let date_limit = now() + GIT_DATE_SLACK;
