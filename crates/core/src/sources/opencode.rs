@@ -770,8 +770,14 @@ fn tool_work(asked: f64, ts: f64, cwd: Option<&Path>, sid: &str, tool: &str, sta
                 Some(exists) => !exists,
                 None => reply().starts_with("Created file"),
             };
-            if let (Some(path), true) = (path, new) {
-                work::edit(ts, cwd, sid, path, (input["content"].as_str().map_or(0, work::line_count), 0), out);
+            match path {
+                Some(path) if new => work::edit(ts, cwd, sid, path, (input["content"].as_str().map_or(0, work::line_count), 0), out),
+                // What an overwrite replaced is unknown, so no lines, but the save of this file was still the agent's.
+                Some(path) if !path.is_empty() => {
+                    let kind = Kind::AgentEdit { session: sid.to_string(), path: path.to_string(), added: 0, removed: 0 };
+                    out.push(Found { ts, cwd: cwd.map(Path::to_path_buf), kind });
+                }
+                _ => {}
             }
         }
         _ => {
@@ -1889,6 +1895,7 @@ mod tests {
         let expected = [
             "s1 /w/p/a.rs +3 -1",
             "s1 /w/p/new.rs +2 -0",
+            "s1 /w/p/old.rs +0 -0",
             "s1 src/x.rs +2 -1",
             "s1 n.rs +1 -0",
             "s1 commit abc1234 in /w/p/sub",
@@ -1989,10 +1996,10 @@ mod tests {
         db.text("s1", "m8", 0, t + 5527, "Added vec.py with dot and norm, updated the README and committed it all.");
 
         let out = src.poll();
-        assert_eq!(names(&out), ["prompt", "agent_start", "agent_edit", "agent_edit", "agent_commit", "reply_done"]);
-        assert_eq!(work(&out), ["s1 vec.py +6 -0", "s1 vec.py +2 -1", "s1 commit b782208 in /w/p"]);
+        assert_eq!(names(&out), ["prompt", "agent_start", "agent_edit", "agent_edit", "agent_edit", "agent_commit", "reply_done"]);
+        assert_eq!(work(&out), ["s1 vec.py +6 -0", "s1 vec.py +2 -1", "s1 README.md +0 -0", "s1 commit b782208 in /w/p"]);
         assert!(matches!(&out[0].kind, Kind::Prompt { words: 16, pasted: false, .. }));
-        match &out[5].kind {
+        match &out[6].kind {
             Kind::ReplyDone { reply_words, tools, files_changed, model, .. } => {
                 assert_eq!((*reply_words, *tools, *files_changed, model.as_deref()), (19, 4, 2, Some("test-model")));
             }
@@ -2029,7 +2036,7 @@ mod tests {
         db.finish("m4", 2_000_100, 2_006_000, "stop");
 
         let out = src.poll();
-        assert_eq!(work(&out), ["s1 /w/p/vec.py +2 -0", "s1 vec.py +7 -1", "s1 x.rs +2 -1", "s1 n.rs +1 -0", "s1 commit abc1234 in /w/p"]);
+        assert_eq!(work(&out), ["s1 /w/p/vec.py +2 -0", "s1 /w/p/old.txt +0 -0", "s1 vec.py +7 -1", "s1 x.rs +2 -1", "s1 n.rs +1 -0", "s1 commit abc1234 in /w/p"]);
         let files = out.iter().find_map(|f| match f.kind {
             Kind::ReplyDone { files_changed, .. } => Some(files_changed),
             _ => None,
