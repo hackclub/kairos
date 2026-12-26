@@ -97,9 +97,13 @@ impl Pauses {
         }
     }
 
+    fn at(&self, at: f64) -> Option<(f64, f64)> {
+        self.0.iter().find(|p| p.0 <= at && at < p.1).copied()
+    }
+
     /// When the pause that covers `at` began.
     fn covering(&self, at: f64) -> Option<f64> {
-        self.0.iter().find(|p| p.0 <= at && at < p.1).map(|p| p.0)
+        self.at(at).map(|p| p.0)
     }
 }
 
@@ -272,6 +276,11 @@ fn describe(e: &Event) -> String {
         s.push_str(&format!(" harness={h}"));
     }
     s
+}
+
+/// When the pause that covers `at`, a time near the end of the log, was set to end.
+pub fn pause_end(dir: &Path, at: f64) -> Option<f64> {
+    load_startup(dir, Local::now().date_naive()).1.at(at).map(|p| p.1)
 }
 
 impl Recorder {

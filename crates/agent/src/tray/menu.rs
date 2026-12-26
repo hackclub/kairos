@@ -64,7 +64,9 @@ pub fn is_paused(s: &Status, now: f64) -> bool {
 
 fn model_in<Tz: TimeZone>(s: &Status, now: f64, tz: &Tz) -> Vec<Item> {
     let paused = is_paused(s, now);
-    let mut items = vec![Item::Label(format!("Today: {}", duration(s.today_secs))), Item::Label(status_line(s, now, tz)), Item::Separator];
+    let mut items = vec![Item::Label(format!("Today: {}", duration(s.today_secs))), Item::Label(status_line(s, now, tz))];
+    items.extend(s.was_off.and_then(|off| was_off(off, tz)).map(Item::Label));
+    items.push(Item::Separator);
     let projects = top_projects(&s.today_projects);
     if !projects.is_empty() {
         items.extend(projects.into_iter().map(Item::Label));
@@ -87,6 +89,11 @@ fn model_in<Tz: TimeZone>(s: &Status, now: f64, tz: &Tz) -> Vec<Item> {
     items.push(Item::Separator);
     items.push(Item::Entry(Action::Quit, "Quit Kairos".into()));
     items
+}
+
+fn was_off<Tz: TimeZone>((from, to): (f64, f64), tz: &Tz) -> Option<String> {
+    let day = |t: f64| Some(tz.timestamp_opt(t as i64, 0).single()?.naive_local().format("%b %-d").to_string());
+    Some(format!("Kairos was off from {} to {}", day(from)?, day(to)?))
 }
 
 const PROJECTS_SHOWN: usize = 3;
@@ -207,6 +214,14 @@ mod tests {
         );
         assert!(matches!(items[0], Item::Label(_)));
         assert!(matches!(items[1], Item::Label(_)));
+    }
+
+    #[test]
+    fn a_time_kairos_was_off_is_named_by_its_days() {
+        let s = Status { was_off: Some((NOW - 28.0 * 86400.0, NOW)), ..signed_in() };
+        let items = model(&s);
+        assert_eq!(labels(&items)[..4], ["Today: 2 h 14 m", "Tracking", "Kairos was off from May 4 to Jun 1", "Open dashboard"]);
+        assert!(matches!(items[2], Item::Label(_)));
     }
 
     #[test]

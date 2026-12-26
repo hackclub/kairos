@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::icon;
 use super::menu::{Action, Item};
@@ -98,8 +98,12 @@ fn route_events(ctrl: &Arc<Controller>) {
         Some(action) => ctrl.act(action),
         None => diag!("kairosd: unknown tray menu id {:?}", e.id.as_ref()),
     }));
-    // Without a handler these pile up in a channel nobody reads.
-    TrayIconEvent::set_event_handler(Some(|_| {}));
+    // Either button opens the menu, on Windows when it's let go. Without a handler these pile up in a channel nobody reads.
+    let opens = if cfg!(windows) { MouseButtonState::Up } else { MouseButtonState::Down };
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| match e {
+        TrayIconEvent::Click { button: MouseButton::Left | MouseButton::Right, button_state, .. } if button_state == opens => crate::off::opened(),
+        _ => {}
+    }));
 }
 
 #[cfg(windows)]
