@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::antigravity;
 use super::tail::real;
@@ -199,6 +199,10 @@ const ITEMS: &str = "
     LEFT JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(i.payload_json, '$.messageId')
     WHERE ?1 IS NULL OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?1";
 
+const ASKED: &str = "
+    SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests
+                   WHERE status = 'resolved' AND json_extract(payload_json, '$.nativeRequestRef.nativeId') = ?1)";
+
 // A new session's id reaches T3 Code's store a moment after Claude Code writes the first prompt down.
 const WAIT: Duration = Duration::from_millis(500);
 const TRIES: usize = 4;
@@ -288,6 +292,23 @@ impl T3Code {
         Some(true)
     }
 
+    /// Whether T3 Code asked the person to approve the tool call `call` and they answered. `None` when its store can't say.
+    pub fn asked(&self, call: &str) -> Option<bool> {
+        let known = |db: &PathBuf| -> rusqlite::Result<bool> {
+            let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            conn.busy_timeout(Duration::from_millis(250))?;
+            conn.query_row(ASKED, [call], |r| r.get(0))
+        };
+        let mut answer = None;
+        for db in self.dbs.iter().filter(|db| db.exists()) {
+            if known(db).ok()? {
+                return Some(true);
+            }
+            answer = Some(false);
+        }
+        answer
+    }
+
     fn running(&self) -> bool {
         self.dbs.iter().any(|db| {
             let wal = db.with_extension("sqlite-wal");
@@ -350,6 +371,17 @@ impl FromApp {
     /// See `T3Code::read_all`.
     pub fn read_all(&mut self) {
         self.t3.read_all();
+    }
+
+    /// The messages a prompt can still come after, for after a restart.
+    pub fn state(&self) -> Option<Value> {
+        let from = super::tail::now() - SENT_WITHIN;
+        let recent: BTreeMap<&String, f64> = self.used.iter().filter(|(_, at)| **at > from).map(|(s, at)| (s, *at)).collect();
+        (!recent.is_empty()).then(|| json!(recent))
+    }
+
+    pub fn restore(&mut self, state: &Value) {
+        self.used.extend(state.as_object().into_iter().flatten().filter_map(|(s, at)| Some((s.clone(), at.as_f64()?))));
     }
 
     /// `thread` is what T3 Code's store calls the session, when that isn't its id.
@@ -538,6 +570,14 @@ pub(crate) mod tests {
             self.conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?1, ?2)", [&message, &payload]).unwrap();
         }
 
+        pub(crate) fn request(&self, call: &str, status: &str) {
+            self.conn
+                .execute_batch("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, status TEXT NOT NULL, payload_json TEXT NOT NULL)")
+                .unwrap();
+            let payload = serde_json::json!({ "nativeRequestRef": { "driver": "claudeAgent", "nativeId": call, "strength": "strong" } }).to_string();
+            self.conn.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('request-' || ?1, ?2, ?3)", [call, status, &payload]).unwrap();
+        }
+
         fn typed(&self, session: &str, after: Option<u32>, at: u32) -> Option<bool> {
             T3Code::new(vec![self.path.clone()]).typed(session, after.map(secs), secs(at))
         }
@@ -611,6 +651,19 @@ pub(crate) mod tests {
         let mut app = FromApp::new(vec![s.path.clone()]);
         app.note(secs(201), &mut kind, None);
         assert!(matches!(kind, Kind::Prompt { via: None, sent_from: Some(SentFrom::Phone), .. }));
+
+        crate::sources::tail::CLOCK.set(Some(secs(580)));
+        let typed = || Kind::Prompt { words: 5, pasted: false, model: None, session: "ses_1".into(), shape: None, version: None, via: None, permissions: None, text_hash: None, sent: None, sent_from: None };
+        app.note(secs(521), &mut typed(), None);
+        let saved = app.state().unwrap();
+        let mut app = FromApp::new(vec![s.path.clone()]);
+        app.restore(&saved);
+        let mut kind = typed();
+        app.note(secs(580), &mut kind, None);
+        assert!(matches!(kind, Kind::Prompt { via: None, .. }), "typed in a terminal, after a restart");
+        crate::sources::tail::CLOCK.set(Some(secs(521 + 600)));
+        assert!(app.state().is_none(), "too old to matter");
+        crate::sources::tail::CLOCK.set(None);
     }
 
     #[test]

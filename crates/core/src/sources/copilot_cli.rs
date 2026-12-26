@@ -69,6 +69,8 @@ struct Sess {
     vscode: bool,
     /// Copilot started this one itself, to clean up after a session that ended.
     detached: bool,
+    /// When this session began. A fork starts with a copy of the session it came from, at the old times.
+    began: f64,
     session: String,
     cwd: Option<PathBuf>,
     model: Option<String>,
@@ -106,6 +108,9 @@ impl Sess {
 
     fn context(&mut self, e: &Value) {
         let Some(d) = e.get("data") else { return };
+        if let (Some("session.start"), Some(ts)) = (e.get("type").and_then(Value::as_str), timestamp(e)) {
+            self.began = ts;
+        }
         if let Some(id) = d.get("sessionId").and_then(Value::as_str) {
             self.session = id.to_string();
         }
@@ -186,7 +191,10 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
     let null = Value::Null;
     let d = e.get("data").unwrap_or(&null);
-    agent_work(s, ts, ty, d, out);
+    let copied = ts < s.began;
+    if !copied {
+        agent_work(s, ts, ty, d, out);
+    }
     // Subagent events carry the subagent's id on the envelope (older builds: parentToolCallId).
     if e.get("agentId").is_some_and(|a| !a.is_null()) || d.get("parentToolCallId").is_some_and(|a| !a.is_null()) {
         return;
@@ -196,6 +204,7 @@ fn feed(s: &mut Sess, e: &Value, out: &mut Vec<Found>) {
     }
     match ty {
         "session.start" | "session.resume" | "session.context_changed" => s.context(e),
+        _ if copied => {}
         "user.message" => {
             let text = d.get("content").or_else(|| d.get("message")).and_then(Value::as_str).unwrap_or("");
             if s.detached || d.get("agentMode").and_then(Value::as_str) == Some("shell") {
@@ -593,6 +602,20 @@ mod tests {
             assert_eq!(names(&run(&[START, USER, ASK, TOOL, DONE_TOOL, &from(source), FINAL])), ["prompt", "agent_start", "reply_done"], "{source}");
         }
         assert_eq!(names(&run(&[START, &from("command-review")])), ["prompt"]);
+    }
+
+    #[test]
+    fn a_fork_does_not_repeat_what_it_copied() {
+        let start = START.replace("cli-1", "cli-2").replace("09:59:00", "10:02:00");
+        let edit = complete("t1", r#""success":true,"toolTelemetry":{"restrictedProperties":{"filePaths":"[\"/w/p/a.rs\"]"},"metrics":{"linesAdded":4,"linesRemoved":1}}"#);
+        assert!(run(&[&start, MODEL, USER, ASK, TOOL, &edit, FINAL]).is_empty());
+
+        // Forked while the agent worked.
+        let next = USER.replace("10:00:00", "10:03:00");
+        let done = FINAL.replace("10:01:00", "10:04:00");
+        let out = run(&[&start, MODEL, USER, ASK, TOOL, &edit, &next, &done]);
+        assert_eq!(names(&out), ["prompt", "reply_done"]);
+        assert!(matches!(&out[0].kind, Kind::Prompt { session, model: Some(m), .. } if session == "cli-2" && m == "gpt-x"));
     }
 
     #[test]

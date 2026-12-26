@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use super::Health;
 
-const MAX_READ: u64 = 64 * 1024 * 1024;
+const MAX_READ: u64 = if cfg!(test) { 1024 * 1024 } else { 64 * 1024 * 1024 };
 // While the OS reports changes, every root is still listed this often, for anything it didn't report.
 const WALK_EVERY: f64 = 60.0;
 // A file that grew this recently is looked at every poll: Windows can hold back the report of a write while the writer
@@ -38,6 +38,49 @@ fn on_share(roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| r.to_string_lossy().starts_with(r"\\"))
 }
 
+/// Where the lines a poll reads from a file came from.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Part {
+    /// After the ones read before.
+    Rest,
+    /// A file not seen before, so all of it. It can be one that was moved.
+    New,
+    /// The file was written again, so its lines from the start: what's from before this time (the last poll) was read, or
+    /// was there before Kairos.
+    Again(f64),
+}
+
+/// Up to when each file read from its start was read before. It holds until the file is past that, as one being written
+/// again or copied can take several polls to be whole.
+#[derive(Default)]
+pub(crate) struct Cuts {
+    files: HashMap<PathBuf, (f64, bool)>,
+    begun: HashSet<PathBuf>,
+}
+
+impl Cuts {
+    /// Whether this is the first line of a file that is read from its start in this poll.
+    pub(super) fn begins(&mut self, path: &Path, part: Part) -> bool {
+        part != Part::Rest && self.begun.insert(path.to_path_buf())
+    }
+
+    pub(super) fn set(&mut self, path: &Path, to: f64) {
+        self.files.insert(path.to_path_buf(), (to, false));
+    }
+
+    /// Whether a line from `ts` was read before.
+    pub(super) fn old(&mut self, path: &Path, ts: f64) -> bool {
+        let Some((to, past)) = self.files.get_mut(path) else { return false };
+        *past |= ts > *to;
+        ts <= *to
+    }
+
+    pub(super) fn polled(&mut self) {
+        self.begun.clear();
+        self.files.retain(|_, (_, past)| !*past);
+    }
+}
+
 // Before the first poll (and with no restored state) existing content is skipped, so installing the app never imports old history.
 // Every store read this way holds one JSON value per line.
 pub struct Tail {
@@ -59,6 +102,10 @@ pub struct Tail {
     watch: Option<Watch>,
     hot: HashMap<PathBuf, f64>,
     health: Health,
+    // Files written again of which nothing was read since, and when they were last seen before that.
+    again: HashMap<PathBuf, f64>,
+    // The reader can tell the lines it already read in a file that was written again.
+    tells: bool,
 }
 
 struct Watch {
@@ -170,16 +217,90 @@ pub(crate) fn real(p: &Path) -> PathBuf {
     p.canonicalize().ok().or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))).unwrap_or_else(|| p.to_path_buf())
 }
 
+// Where the line that runs on at `from` is over.
+fn line_end(path: &Path, from: u64) -> Option<u64> {
+    let mut f = BufReader::new(File::open(path).ok()?);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut at = from;
+    loop {
+        let buf = f.fill_buf().ok().filter(|b| !b.is_empty())?;
+        if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            return Some(at + i as u64 + 1);
+        }
+        let n = buf.len();
+        at += n as u64;
+        f.consume(n);
+    }
+}
+
+// Where the last whole line of a file is over: a tool can be in the middle of writing one.
+fn last_end(path: &Path, len: u64) -> u64 {
+    let from = len.saturating_sub(MAX_READ);
+    if starts_line(path, len) {
+        return len;
+    }
+    let mut buf = Vec::new();
+    let read = File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(from))?;
+        f.take(len - from).read_to_end(&mut buf)
+    });
+    match buf.iter().rposition(|&b| b == b'\n') {
+        Some(i) if read.is_ok() => from + i as u64 + 1,
+        _ if from == 0 => 0,
+        _ => len,
+    }
+}
+
+fn starts_line(path: &Path, at: u64) -> bool {
+    let mut before = [b'\n'];
+    let read = File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(at.saturating_sub(1)))?;
+        f.read_exact(&mut before)
+    });
+    at == 0 || read.is_err() || before == [b'\n']
+}
+
+fn written(p: &Path) -> Option<f64> {
+    let at = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
+    Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs_f64())
+}
+
 fn mtime(p: &Path) -> f64 {
-    std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0.0, |d| d.as_secs_f64())
+    written(p).unwrap_or(0.0)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CLOCK: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn now() -> f64 {
+    #[cfg(test)]
+    if let Some(t) = CLOCK.get() {
+        return t;
+    }
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The line that starts at `at`, for a reader that saved where something it waits on is written instead of the text itself.
+pub(super) fn line_at(path: &Path, at: u64) -> Option<Value> {
+    let mut f = File::open(path).ok()?;
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut line = Vec::new();
+    BufReader::new(f.take(MAX_READ)).read_until(b'\n', &mut line).ok()?;
+    serde_json::from_str(&String::from_utf8_lossy(&line)).ok()
+}
+
+/// Makes a saved state start again from the lines a reader holds, given where in each file the first one is.
+pub(super) fn read_again_from<'a>(state: &mut Value, held: impl Iterator<Item = (&'a Path, u64)>) {
+    let Some(files) = state.get_mut("files").and_then(Value::as_object_mut) else { return };
+    for (path, at) in held {
+        if let Some(off) = files.get_mut(path.to_string_lossy().as_ref()) {
+            if off.as_u64().is_some_and(|cur| at < cur) {
+                *off = json!(at);
+            }
+        }
+    }
 }
 
 impl Tail {
@@ -220,7 +341,16 @@ impl Tail {
             watch: None,
             hot: HashMap::new(),
             health: Health::default(),
+            again: HashMap::new(),
+            tells: false,
         }
+    }
+
+    /// For a reader that goes by `Part::Again`. A file that was written again and is longer now is only read from its start
+    /// for one of those, as another would report all of it twice.
+    pub(crate) fn telling(mut self) -> Tail {
+        self.tells = true;
+        self
     }
 
     /// For a tail read every few minutes, where each poll lists everything anyway.
@@ -264,7 +394,7 @@ impl Tail {
     }
 
     pub fn poll(&mut self, mut each: impl FnMut(&Path, &str)) {
-        self.poll_lines(|path, line, _| each(path, line));
+        self.poll_lines_at(|path, line, _, _| each(path, line));
     }
 
     // The files to look at when the OS has reported every change since the last listing, or None to list every root.
@@ -312,13 +442,8 @@ impl Tail {
         Some(files.into_iter().collect())
     }
 
-    /// Also says whether the read began at the file's start: a new file, or one rewritten or put back since the last
-    /// poll, which can hold lines already read before the rewrite or under another name.
-    pub fn poll_lines(&mut self, mut each: impl FnMut(&Path, &str, bool)) {
-        self.poll_lines_at(|path, line, _, from_start| each(path, line, from_start));
-    }
-
-    pub(crate) fn poll_lines_at(&mut self, mut each: impl FnMut(&Path, &str, u64, bool)) {
+    /// Also says where in the file each line starts, and which part of the file is being read.
+    pub(crate) fn poll_lines_at(&mut self, mut each: impl FnMut(&Path, &str, u64, Part)) {
         let started = now();
         let changed = self.changed(started);
         self.walked = changed.is_none();
@@ -344,17 +469,28 @@ impl Tail {
             let off = match (self.offsets.get(&path), since) {
                 (Some(&o), _) => o,
                 (None, None) => {
-                    self.offsets.insert(path, len);
+                    let end = last_end(&path, len);
+                    self.offsets.insert(path, end);
                     continue;
                 }
                 (None, Some(since)) if mtime(&path) < since - 5.0 => {
                     self.skipped.push(path.clone());
-                    self.offsets.insert(path, len);
+                    let end = last_end(&path, len);
+                    self.offsets.insert(path, end);
                     continue;
                 }
                 (None, Some(_)) => 0,
             };
-            let off = if len < off { 0 } else { off };
+            let again = len < off || (self.tells && len > off && !starts_line(&path, off));
+            let off = if again { 0 } else { off };
+            if again {
+                self.again.entry(path.clone()).or_insert(self.polled.or(since).unwrap_or(started));
+            }
+            let part = match off {
+                0 if self.again.contains_key(&path) => Part::Again(self.again[&path]),
+                0 => Part::New,
+                _ => Part::Rest,
+            };
             if len == off {
                 self.offsets.insert(path, off);
                 continue;
@@ -371,9 +507,14 @@ impl Tail {
                 continue;
             }
             let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
-                self.offsets.insert(path, off);
+                // No reader needs a line this long, and what comes after it would never be read.
+                let next = if buf.len() as u64 == MAX_READ { line_end(&path, off + MAX_READ) } else { None };
+                self.health.read += u64::from(next.is_some());
+                self.health.unreadable += u64::from(next.is_some());
+                self.offsets.insert(path, next.unwrap_or(off));
                 continue;
             };
+            self.again.remove(&path);
             let mut pos = 0;
             for raw in buf[..=end].split_inclusive(|&b| b == b'\n') {
                 let at = off + pos as u64;
@@ -386,7 +527,7 @@ impl Tail {
                     if serde_json::from_str::<IgnoredAny>(line).is_err() {
                         self.health.unreadable += 1;
                     }
-                    each(&path, line, at, off == 0);
+                    each(&path, line, at, part);
                 }
             }
             self.offsets.insert(path, off + end as u64 + 1);
@@ -394,8 +535,15 @@ impl Tail {
         self.polled = Some(started);
         if self.walked {
             self.offsets.retain(|p, _| listed.contains(p) || p.exists());
+            self.again.retain(|p, _| self.offsets.contains_key(p));
             self.since = Some(started);
         }
+    }
+
+    /// When the last line read from `path` was written, if nothing came after it.
+    pub(super) fn ended(&self, path: &Path) -> Option<f64> {
+        let len = std::fs::metadata(path).ok()?.len();
+        written(path).filter(|_| self.offsets.get(path) == Some(&len))
     }
 
     pub(crate) fn take_skipped(&mut self) -> Vec<PathBuf> {
@@ -666,5 +814,38 @@ mod tests {
         for d in [first, second, later] {
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    #[test]
+    fn a_line_too_long_to_read_does_not_hide_the_ones_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.jsonl");
+        std::fs::write(&f, "1\n").unwrap();
+        let mut tail = Tail::new(vec![dir.path().to_path_buf()], "jsonl", |_| false);
+        tail.start_at(0.0);
+        let mut got = Vec::new();
+        tail.poll(|_, l| got.push(l.to_string()));
+        let long = "x".repeat(MAX_READ as usize * 2);
+        std::fs::write(&f, format!("1\n{long}")).unwrap();
+        tail.poll(|_, l| got.push(l.to_string()));
+        std::fs::write(&f, format!("1\n{long}\n2\n3\n")).unwrap();
+        tail.health();
+        tail.poll(|_, l| got.push(l.to_string()));
+        tail.poll(|_, l| got.push(l.to_string()));
+        assert_eq!(got, ["1", "2", "3"]);
+        assert_eq!((tail.health().unreadable, tail.offsets[&f]), (1, std::fs::metadata(&f).unwrap().len()));
+    }
+
+    #[test]
+    fn a_line_being_written_when_kairos_first_looks_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.jsonl");
+        std::fs::write(&f, "1\n[2, ").unwrap();
+        let mut tail = Tail::new(vec![dir.path().to_path_buf()], "jsonl", |_| false);
+        let mut got = Vec::new();
+        tail.poll(|_, l| got.push(l.to_string()));
+        std::fs::write(&f, "1\n[2, 3]\n").unwrap();
+        tail.poll(|_, l| got.push(l.to_string()));
+        assert_eq!(got, ["[2, 3]"]);
     }
 }
