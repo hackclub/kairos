@@ -541,7 +541,7 @@ fn put_back(dest: &Path, backup: Option<&Path>) {
 
 #[cfg(feature = "client")]
 pub struct Client {
-    http: reqwest::blocking::Client,
+    http: crate::http::Client,
     server: String,
     keys: Vec<VerifyingKey>,
 }
@@ -558,7 +558,7 @@ impl Client {
             .timeout(Duration::from_secs(15 * 60))
             .user_agent(concat!("kairos/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Client { http, server: server.trim_end_matches('/').to_string(), keys })
+        Ok(Client { http: http.into(), server: server.trim_end_matches('/').to_string(), keys })
     }
 
     pub fn server(&self) -> &str {

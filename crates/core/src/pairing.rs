@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::account::{self, Account, DEFAULT_SERVER};
 use crate::upload::State;
-use crate::{loopback, pkce, upload};
+use crate::{http, loopback, pkce, upload};
 
 #[derive(Debug)]
 pub struct Expired;
@@ -54,7 +54,7 @@ pub enum Poll {
 }
 
 pub struct Pairing {
-    client: Client,
+    client: http::Client,
     server: String,
     start: Start,
     interval: Duration,
@@ -84,6 +84,7 @@ impl Pairing {
     }
 
     pub fn begin_with(client: Client, server: &str) -> Result<Pairing> {
+        let client = http::Client::from(client);
         let server = server.trim_end_matches('/').to_string();
         let start: Start = client
             .post(format!("{server}/api/v1/device/start"))
@@ -181,13 +182,14 @@ pub fn give_up(acct: &Account) {
     let Ok(client) = Client::builder().timeout(Duration::from_secs(10)).user_agent(concat!("kairos/", env!("CARGO_PKG_VERSION"))).build() else {
         return;
     };
+    let client = http::Client::from(client);
     let _ = client.post(format!("{}/api/v1/device/logout", acct.server.trim_end_matches('/'))).bearer_auth(&acct.token).send();
 }
 
 /// Signing in through the browser, which comes back to this computer on 127.0.0.1 (see `loopback`) with a code that only
 /// this process can use. No code to compare and nothing to click on Kairos's side.
 pub struct Connect {
-    client: Client,
+    client: http::Client,
     server: String,
     verifier: String,
     state: String,
@@ -200,7 +202,7 @@ impl Connect {
     }
 
     pub fn with(client: Client, server: &str) -> Result<Connect> {
-        Ok(Connect { client, server: server.trim_end_matches('/').to_string(), verifier: pkce::verifier()?, state: loopback::random_state()? })
+        Ok(Connect { client: client.into(), server: server.trim_end_matches('/').to_string(), verifier: pkce::verifier()?, state: loopback::random_state()? })
     }
 
     pub fn server(&self) -> &str {

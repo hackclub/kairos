@@ -159,11 +159,12 @@ fn lock(data: &Path) -> Result<File> {
 
 fn download(platform: &str) -> Result<Vec<u8>> {
     let url = format!("{RELEASES}/{VERSION}/wakatime-cli-{platform}.zip");
-    let http = reqwest::blocking::Client::builder()
+    let http: crate::http::Client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .user_agent(concat!("kairos/", env!("CARGO_PKG_VERSION")))
         .build()
-        .context("building the http client")?;
+        .context("building the http client")?
+        .into();
     let resp = http.get(&url).send().and_then(|r| r.error_for_status()).with_context(|| format!("downloading {url}"))?;
     let mut zip = Vec::new();
     resp.take(MAX_ZIP + 1).read_to_end(&mut zip).with_context(|| format!("downloading {url}"))?;
