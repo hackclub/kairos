@@ -444,13 +444,16 @@ pub struct ProjectForm {
 
 pub async fn project(State(st): State<St>, SignedIn(s): SignedIn, Form(f): Form<ProjectForm>) -> Res<Response> {
     s.check_csrf(&f.csrf)?;
-    let c = st.pool.get().await?;
-    c.execute(
+    let mut c = st.pool.get().await?;
+    let tx = c.transaction().await?;
+    credit::lock_user(&tx, s.user.id).await?;
+    tx.execute(
         "UPDATE projects SET hidden = $3 WHERE user_id = $1
             AND (id = $2 OR id IN (SELECT alias FROM project_aliases WHERE user_id = $1 AND canonical = $2))",
         &[&s.user.id, &f.project, &(f.hidden == "1")],
     )
     .await?;
+    tx.commit().await?;
     if f.next.is_empty() {
         return Ok(done("project"));
     }
