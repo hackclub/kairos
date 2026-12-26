@@ -768,13 +768,14 @@ pub fn load_events_with(path: &Path, mut f: impl FnMut(Event)) -> std::io::Resul
     use std::io::BufRead;
     let file = fs::File::open(path)?;
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    let mut line = String::new();
+    // Bytes, as a damaged line can be anything.
+    let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        if let Ok(e) = serde_json::from_str::<Event>(line.trim_end()) {
+        if let Ok(e) = serde_json::from_slice::<Event>(&line) {
             f(e);
         }
     }
