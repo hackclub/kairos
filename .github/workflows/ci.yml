@@ -48,9 +48,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            KAIROS_TEST_DATABASE_URL=postgres://kairos:dev@127.0.0.1:5432/kairos cargo test --locked --workspace
+            KAIROS_TEST_DATABASE_URL=postgres://kairos:dev@127.0.0.1:5432/kairos cargo test --no-fail-fast --locked --workspace
           else
-            cargo test --locked --workspace --exclude kairos-server
+            cargo test --no-fail-fast --locked --workspace --exclude kairos-server
           fi
       - name: wakatime-cli reads an agent's log
         shell: bash
