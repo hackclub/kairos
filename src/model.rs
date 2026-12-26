@@ -696,7 +696,9 @@ fn read_first(tools: &[Value], id: &str, act: Act, project: &Path, answered: &[S
 }
 
 fn chat(state: &Mutex<State>, lane: Option<usize>, body: &Value, newest: &str) -> (&'static str, String, String) {
-    let tools: Vec<Value> = body["tools"].as_array().into_iter().flatten().map(|t| t["function"].clone()).collect();
+    let tools = body["tools"].as_array().into_iter().flatten().map(|t| t["function"].clone());
+    // Qwen Code's side jobs offer only this one, since 0.32.0 before each step of a turn.
+    let tools: Vec<Value> = tools.filter(|t| t["name"] != "respond_in_schema").collect();
     let answered: Vec<String> = body["messages"]
         .as_array()
         .into_iter()
