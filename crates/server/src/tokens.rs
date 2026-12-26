@@ -120,11 +120,13 @@ pub async fn upload(State(st): State<St>, Uploader(dev): Uploader, Json(up): Jso
         read.push(n.cache_read);
         write.push(n.cache_write);
     }
+    // In one order, or a resend that crosses the first try would deadlock with it.
     c.execute(
         "INSERT INTO token_hours (user_id, device_id, hour, harness, model, project, input, output, cache_read, cache_write)
          SELECT $1, $2, to_timestamp(h), ha, m, p, i, o, r, w
          FROM unnest($3::float8[], $4::text[], $5::text[], $6::text[], $7::int8[], $8::int8[], $9::int8[], $10::int8[])
               AS t(h, ha, m, p, i, o, r, w)
+         ORDER BY h, ha, m, p
          ON CONFLICT (user_id, hour, device_id, harness, model, project) DO UPDATE SET
             input = GREATEST(token_hours.input, EXCLUDED.input), output = GREATEST(token_hours.output, EXCLUDED.output),
             cache_read = GREATEST(token_hours.cache_read, EXCLUDED.cache_read),
