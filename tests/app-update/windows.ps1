@@ -69,6 +69,8 @@ try {
   & "$dir\kairos.exe" doctor | Select-String '^kairos'
   Get-Content "$data\kairosd.log" | Where-Object { $_ -notmatch 'wakatime-cli' } | Select-Object -Last 60 | Set-Content "$Out\kairosd.log"
 
+  # The kairosd before an update watches the new one for up to 100 seconds, and its file can't go while it does.
+  for ($i = 0; $i -lt 110 -and (Get-Process 'kairosd.old*' -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
   Start-Process $link; Start-Sleep 3
   & "$dir\kairos.exe" uninstall; Start-Sleep 14
   Is 'uninstall closes the window' (Windows).Count 0
