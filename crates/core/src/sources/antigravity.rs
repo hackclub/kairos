@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -28,6 +28,9 @@ const STALE_WAKE: f64 = 300.0;
 // Set on a line that showed up while the reader was already watching its file, to when it was read.
 const SEEN: &str = "_kairos_seen";
 const OFFSET: &str = "_kairos_offset";
+// Antigravity leaves the middle out of a long text in the transcript. The file next to it has the same steps whole.
+const CUT: &str = "<truncated ";
+const WHOLE: &str = "transcript_full.jsonl";
 
 // The 1.x IDE's encrypted .pb conversations are skipped; it only gets transcripts once it moves to the 2.0 format.
 pub fn default_roots() -> Vec<PathBuf> {
@@ -53,6 +56,31 @@ pub(crate) fn ts(e: &Value) -> Option<f64> {
     let s = e.get("created_at")?.as_str()?;
     let d = chrono::DateTime::parse_from_rfc3339(s).ok()?;
     Some(d.timestamp_millis() as f64 / 1000.0)
+}
+
+fn fill_in(transcript: &Path, mut cut: Vec<&mut Value>) {
+    if cut.is_empty() {
+        return;
+    }
+    let Ok(f) = fs::File::open(transcript.with_file_name(WHOLE)) else { return };
+    for line in BufReader::new(f).split(b'\n').map_while(Result::ok) {
+        let Ok(whole) = serde_json::from_slice::<Value>(&line) else { continue };
+        let same = |e: &&mut Value| ["step_index", "created_at", "type", "status"].iter().all(|k| e.get(k) == whole.get(k));
+        let Some(i) = cut.iter().position(same) else { continue };
+        let e = cut.remove(i);
+        for k in ["content", "tool_calls"] {
+            if let Some(v) = whole.get(k) {
+                e[k] = v.clone();
+            }
+        }
+        if cut.is_empty() {
+            return;
+        }
+    }
+}
+
+fn is_cut(e: &Value) -> bool {
+    e.to_string().contains(CUT)
 }
 
 fn request(content: &str) -> &str {
@@ -257,7 +285,7 @@ pub(crate) fn workspace(root: &Path, id: &str) -> Option<PathBuf> {
 fn same_text(req: &str, line: &str) -> bool {
     let clean = |s: &str| s.replace('\u{feff}', " ").split_whitespace().collect::<Vec<_>>().join(" ");
     let line = clean(line);
-    clean(req) == line || req.split_once("\n<truncated ").is_some_and(|(head, _)| !head.trim().is_empty() && line.starts_with(&clean(head)))
+    clean(req) == line || req.split_once(&format!("\n{CUT}")).is_some_and(|(head, _)| !head.trim().is_empty() && line.starts_with(&clean(head)))
 }
 
 // `agy -p` runs never reach the CLI's prompt history; prompts typed into the TUI land there within a second or two. One
@@ -385,7 +413,8 @@ impl Conv {
         };
         let asked_at = v.get("asked_at").and_then(Value::as_u64).unwrap_or(0);
         let left = v.get("commands").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let asked = if left > 0 { tail::line_at(path, asked_at) } else { None };
+        let mut asked = if left > 0 { tail::line_at(path, asked_at) } else { None };
+        fill_in(path, asked.iter_mut().filter(|e| is_cut(e)).collect());
         let mut commands: VecDeque<String> = asked.iter().flat_map(tool_calls).filter_map(command_line).collect();
         commands.drain(..commands.len().saturating_sub(left));
         Conv {
@@ -483,7 +512,8 @@ const DIFF_FOR: &str = "The following changes were made by the ";
 
 // A tool call's argument. The 2.x app and the 1.5 CLI write each one as JSON, so a string arrives quoted.
 fn arg(call: &Value, k: &str) -> Option<String> {
-    let raw = call.get("args")?.get(k)?.as_str()?;
+    let v = call.get("args")?.get(k)?;
+    let Some(raw) = v.as_str() else { return Some(v.to_string()) };
     Some(if raw.starts_with('"') { serde_json::from_str(raw).unwrap_or_else(|_| raw.to_string()) } else { raw.to_string() })
 }
 
@@ -864,7 +894,8 @@ impl Antigravity {
                 let Some(later) = c.pending[..n].iter().position(|e| offset(e).is_some_and(|at| at > held)) else { break };
                 n = later;
             }
-            let steps: Vec<Value> = c.pending.drain(..n).collect();
+            let mut steps: Vec<Value> = c.pending.drain(..n).collect();
+            fill_in(path, steps.iter_mut().filter(|e| is_cut(e)).collect());
             for e in &steps {
                 c.read_to = ts(e).map_or(c.read_to, |t| t.max(c.read_to));
                 feed(c, e, t3.as_mut(), wsl, &mut self.firsts, &mut out);

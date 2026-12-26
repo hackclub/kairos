@@ -654,3 +654,50 @@ fn history_from_before_kairos_stays_unread_when_its_log_is_written_again() {
         assert!(r.poll(start + 230.0).is_empty(), "{tool:?}: after it was empty");
     }
 }
+
+#[test]
+fn what_antigravity_left_out_of_its_transcript_is_read_from_the_whole_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join(".gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl");
+    let words = |n: usize| vec!["word"; n].join(" ");
+    let steps = |ask: &str, cmd: Value, say: &str| {
+        vec![
+            agy(0, 0.0, "USER_EXPLICIT", "USER_INPUT", json!({ "content": format!("<USER_REQUEST>{ask}</USER_REQUEST>") })),
+            agy(1, 5.0, "MODEL", "PLANNER_RESPONSE", json!({ "tool_calls": [{ "name": "run_command", "args": { "CommandLine": cmd } }] })),
+            agy(2, 50.0, "MODEL", "GENERIC", json!({ "content": "Command exited with code 0.\n\nCommand output:\n[main abc1234] x\n" })),
+            agy(3, 60.0, "MODEL", "PLANNER_RESPONSE", json!({ "content": say })),
+        ]
+    };
+    let cut = steps(
+        &format!("{}\n<truncated 1000 bytes>\n{}", words(100), words(100)),
+        json!("\"cat > a.rs\\n<truncated 5000 bytes>\\nEOF\""),
+        &format!("{}\n<truncated 500 bytes>\n{}", words(50), words(50)),
+    );
+    let whole = steps(&words(400), json!("cat > a.rs <<EOF\nfn a() {}\nEOF\ngit commit -am x"), &words(200));
+    put(&log, &cut.iter().collect::<Vec<_>>());
+    put(&log.with_file_name("transcript_full.jsonl"), &whole.iter().collect::<Vec<_>>());
+    let start = timestamp(&json!({ "timestamp": at(0.0) })).unwrap();
+    let counts = |found: &[Found]| {
+        found
+            .iter()
+            .map(|f| match &f.kind {
+                Kind::Prompt { words, .. } => ("prompt", *words),
+                Kind::ReplyDone { reply_words, .. } => ("reply_done", *reply_words),
+                k => (k.name(), 0),
+            })
+            .collect::<Vec<_>>()
+    };
+    let read = |now: f64, saved: &str| {
+        let mut r = Reader::from(Tool::Antigravity, dir.path(), saved);
+        (r.poll(start + now), r.saved())
+    };
+    assert_eq!(counts(&read(100.0, NEW).0), [("prompt", 400), ("agent_start", 0), ("agent_commit", 0), ("reply_done", 200)]);
+    // Stopped while the command ran.
+    put(&log, &cut[..2].iter().collect::<Vec<_>>());
+    let (_, saved) = read(20.0, NEW);
+    put(&log, &cut.iter().collect::<Vec<_>>());
+    assert_eq!(counts(&read(100.0, &saved).0), [("agent_commit", 0), ("reply_done", 200)]);
+    // No whole one: what's there is what counts.
+    fs::remove_file(log.with_file_name("transcript_full.jsonl")).unwrap();
+    assert_eq!(counts(&read(100.0, NEW).0)[0], ("prompt", 203));
+}
