@@ -10,7 +10,7 @@ use crate::install;
 /// Matches what is in the menu to whether the app is there. kairosd runs this (`kairos menu-entry`) when it adds the app.
 pub fn sync() -> Result<()> {
     let dir = install::install_dir()?;
-    let app = update::current_target().map(|t| dir.join(update::app_binary(t)));
+    let app = update::current_target().map(|t| update::app_exe(&dir, t));
     match app.filter(|a| a.is_file()) {
         Some(app) => os::add(&app),
         None => os::remove(),

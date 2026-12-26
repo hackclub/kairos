@@ -29,6 +29,7 @@ pub fn update(args: &[String]) -> Result<()> {
     let Some(version) = latest.newer_than(&installed)?.map(|v| v.to_string()) else {
         if !check_only && install::here().desktop {
             if let Some(_lock) = release::lock(&data)? {
+                release::forget_refusal(&dir);
                 match client.add_app(&latest, target, &dir, &installed) {
                     Ok(release::App::Added) => {
                         println!("Added the Kairos app.");

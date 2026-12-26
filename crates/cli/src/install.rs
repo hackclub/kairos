@@ -67,10 +67,22 @@ fn place(from: &Path, to: &Path) -> Result<()> {
 
 /// Without one to place, an app from an earlier install goes away, so it never runs beside a newer kairosd. Kairosd gets
 /// an app that is missing here by itself, so nothing that goes wrong with it holds up the install.
-fn place_app(from: &Path, to: &Path, desktop: bool) {
-    let wanted = from.is_file() && (desktop || to.exists());
-    if !(wanted && place(from, to).is_ok()) && !remove(to) {
-        let _ = fs::rename(to, to.with_extension("old"));
+fn place_app(me: &Path, dir: &Path, target: &str, desktop: bool) {
+    // The installed kairos has no app to bring: a Mac's is not next to it.
+    if same_file(me, &dir.join(exe("kairos"))) {
+        return;
+    }
+    let (from, to) = (me.with_file_name(update::app_file(target)), update::app_exe(dir, target));
+    let placed = from.is_file()
+        && (desktop || to.exists())
+        && if cfg!(target_os = "macos") {
+            update::install_bundle(&from, dir, target, env!("CARGO_PKG_VERSION")).is_ok()
+        } else {
+            place(&from, &to).is_ok()
+        };
+    // Where macOS wouldn't let the old one go, it would only refuse again, and say so again.
+    if !placed && !(cfg!(target_os = "macos") && from.is_file()) {
+        update::remove_app(dir, target);
     }
 }
 
@@ -1214,7 +1226,9 @@ pub fn install(args: &[String]) -> Result<()> {
     place(&me, &dir.join(exe("kairos")))?;
     let daemon = dir.join(exe("kairosd"));
     place(&daemon_src, &daemon)?;
-    place_app(&me.with_file_name(exe("kairos-app")), &dir.join(exe("kairos-app")), env.desktop);
+    if let Some(target) = update::current_target() {
+        place_app(&me, &dir, target, env.desktop);
+    }
     if let Err(e) = crate::menu::sync() {
         println!("Note: {e:#}");
     }
@@ -1372,6 +1386,10 @@ pub fn uninstall(args: &[String]) -> Result<()> {
         if !remove(&path) {
             busy.push(path);
         }
+    }
+    update::forget_refusal(&dir);
+    if cfg!(target_os = "macos") && !update::current_target().is_none_or(|t| update::remove_app(&dir, t)) {
+        println!("Could not remove Kairos from your Applications folder.");
     }
     // Asked once the rest is done, so closing the window here leaves only the plugin (and Windows' kairos.exe), but
     // before remove_later, whose retries would run out while someone reads.

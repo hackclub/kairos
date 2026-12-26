@@ -43,7 +43,7 @@ fn sign(dist: &Path, version: &str, key: &update::SigningKey, published_at: Stri
             ensure!(update::plain_name(&file), "{name}/{file} has a name that cannot be served");
             files.insert(file.clone(), file_info(&dir.join(&file))?);
         }
-        for bin in update::binaries(&name).into_iter().chain([update::app_binary(&name)]) {
+        for bin in update::binaries(&name).into_iter().chain([update::app_file(&name)]) {
             ensure!(files.contains_key(&bin), "{name} is missing {bin}");
         }
         fs::write(dir.join(SUMS), update::sums_file(&files))?;
@@ -214,7 +214,7 @@ mod tests {
         let d = signed("two");
         let mut m = check(&d).unwrap();
         for (target, t) in &mut m.targets {
-            let app = update::app_binary(target);
+            let app = update::app_file(target);
             t.files.remove(&app).unwrap();
             fs::remove_file(d.join(target).join(app)).unwrap();
             fs::write(d.join(target).join(SUMS), update::sums_file(&t.files)).unwrap();

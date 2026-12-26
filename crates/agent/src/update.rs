@@ -154,7 +154,7 @@ pub fn watch() {
         drop(instance);
         diag!("kairosd: the updated kairosd is not running, put the previous version back");
         let names = update::binaries(target);
-        if !install_dir.join(update::app_binary(target)).exists() {
+        if !update::app_exe(&install_dir, target).exists() {
             menu_entry(&install_dir, target);
         }
         if cfg!(windows) {
@@ -191,7 +191,7 @@ pub fn start_again(dir: &Path, why: &str) {
 
 fn restart(dir: &Path, install_dir: &Path, target: &str, why: &str) {
     let names = update::binaries(target);
-    if !install_dir.join(update::app_binary(target)).exists() {
+    if !update::app_exe(install_dir, target).exists() {
         menu_entry(install_dir, target);
     }
     if cfg!(windows) {

@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use kairos_core::update;
+
 use super::menu::Action;
 use super::Controller;
 use crate::diag::diag;
@@ -30,8 +32,10 @@ enum Tried {
 static TRIED: Mutex<Option<(SystemTime, Tried)>> = Mutex::new(None);
 
 fn path() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "kairos-app.exe" } else { "kairos-app" };
-    Some(std::env::current_exe().ok()?.with_file_name(name)).filter(|p| p.is_file())
+    let me = std::env::current_exe().ok()?;
+    // Next to kairosd, also on macOS while developing. Installed there, it is in its bundle.
+    let beside = me.with_file_name(if cfg!(windows) { "kairos-app.exe" } else { "kairos-app" });
+    [beside, update::app_exe(me.parent()?, update::current_target()?)].into_iter().find(|p| p.is_file())
 }
 
 fn written(app: &Path) -> Option<SystemTime> {

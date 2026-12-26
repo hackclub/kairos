@@ -211,7 +211,7 @@ pub fn doctor() -> Result<()> {
             None => "not installed".into(),
         },
     );
-    row("kairos-app", dir.as_ref().map_or_else(|| "not installed".into(), |d| app_line(&d.join(install::exe("kairos-app")))));
+    row("kairos-app", dir.as_ref().zip(target).map_or_else(|| "not installed".into(), |(d, t)| app_line(&update::app_exe(d, t))));
     row(
         "latest release",
         match update::Client::new(&server).and_then(|c| c.latest()) {

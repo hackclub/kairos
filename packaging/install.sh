@@ -81,7 +81,8 @@ entry_cli="$(manifest "$tmp/manifest.json" "$target" "kairos")"
 entry_daemon="$(manifest "$tmp/manifest.json" "$target" "kairosd")"
 [ -n "$entry_daemon" ] || fail "Kairos $version has no kairosd for $target."
 
-entry_app="$(manifest "$tmp/manifest.json" "$target" "kairos-app")"
+case "$target" in macos-*) app="Kairos.app.tar" ;; *) app="kairos-app" ;; esac
+entry_app="$(manifest "$tmp/manifest.json" "$target" "$app")"
 # A Linux device with no desktop has no use for the app. The same test as has_local_desktop in crates/cli.
 if [ -z "${WAYLAND_DISPLAY:-}" ]; then
     case "$target-${DISPLAY:-}" in
@@ -95,7 +96,7 @@ pid_cli=$!
 fetch "$server/download/$version/$target/kairosd" "$tmp/kairosd" &
 pid_daemon=$!
 if [ -n "$entry_app" ]; then
-    fetch "$server/download/$version/$target/kairos-app" "$tmp/kairos-app" 2>/dev/null &
+    fetch "$server/download/$version/$target/$app" "$tmp/$app" 2>/dev/null &
     pid_app=$!
 fi
 wait "$pid_cli" || fail "kairos could not be downloaded. Try again in a few minutes."
@@ -112,10 +113,10 @@ done
 
 # Kairos installs without the app if it didn't come whole, and gets it later by itself.
 if [ -n "$entry_app" ]; then
-    if wait "$pid_app" && [ "$(sha256 "$tmp/kairos-app")" = "${entry_app% *}" ]; then
-        chmod +x "$tmp/kairos-app"
+    if wait "$pid_app" && [ "$(sha256 "$tmp/$app")" = "${entry_app% *}" ]; then
+        chmod +x "$tmp/$app"
     else
-        rm -f "$tmp/kairos-app"
+        rm -f "$tmp/$app"
     fi
 fi
 

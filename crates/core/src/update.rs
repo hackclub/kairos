@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{account, paths};
 
+mod app;
+pub use app::{add_app, app_exe, app_file, forget_refusal, install_bundle, remove_app, App, Blocked};
+
 /// Release signing keys, newest first. Add the next key here one release before signing with it.
 pub const TRUSTED_KEYS: &[&str] = &["L0WyV4HaTE6v2Ey0dGMbi2J/yBB0vH2HE4/tb5CZhhg="];
 
@@ -95,11 +98,6 @@ pub fn current_target() -> Option<&'static str> {
 pub fn binaries(target: &str) -> [String; 2] {
     let ext = if target.starts_with("windows-") { ".exe" } else { "" };
     [format!("kairos{ext}"), format!("kairosd{ext}")]
-}
-
-/// The desktop app beside those two. A release from before it has none, and nothing about it may hold up the other two.
-pub fn app_binary(target: &str) -> String {
-    if target.starts_with("windows-") { "kairos-app.exe".into() } else { "kairos-app".into() }
 }
 
 pub fn plain_name(name: &str) -> bool {
@@ -299,12 +297,15 @@ pub fn was_quit(install_dir: &Path) {
 /// Puts back the binaries the last update set aside and marks its version to be skipped. False when there is nothing
 /// to put back.
 pub fn roll_back(install_dir: &Path, data_dir: &Path) -> bool {
+    current_target().is_some_and(|target| roll_back_for(install_dir, data_dir, target))
+}
+
+fn roll_back_for(install_dir: &Path, data_dir: &Path, target: &str) -> bool {
     let Some(t) = trial(install_dir) else { return false };
     let _ = fs::remove_file(trial_path(install_dir));
-    let app = format!("kairos-app{}", std::env::consts::EXE_SUFFIX);
-    let (apps, backups): (Vec<_>, Vec<_>) = t.backups.into_iter().partition(|(name, _)| *name == app);
+    let (apps, backups): (Vec<_>, Vec<_>) = t.backups.into_iter().partition(|(name, _)| app::is_app(name, target));
     let plain = |n: &str| !n.is_empty() && !n.contains(['/', '\\']) && n != "." && n != "..";
-    let there = |old: &str| plain(old) && install_dir.join(old).is_file();
+    let there = |old: &str| plain(old) && install_dir.join(old).exists();
     if backups.is_empty() || !backups.iter().all(|(name, old)| plain(name) && there(old)) {
         return false;
     }
@@ -323,20 +324,10 @@ pub fn roll_back(install_dir: &Path, data_dir: &Path) -> bool {
             }
         }
     }
-    // An app that has no version to go back to goes away: it must not be newer than kairosd.
-    let old_app = apps.first().filter(|(_, old)| there(old));
-    if !old_app.is_some_and(|(_, old)| restore(&install_dir.join(&app), &install_dir.join(old)).is_ok()) {
-        discard(&install_dir.join(&app));
-    }
+    let old_app = apps.first().filter(|(_, old)| there(old)).map(|(_, old)| install_dir.join(old));
+    app::roll_back(old_app.as_deref(), install_dir, target);
     let _ = fs::write(skip_path(data_dir), &t.version);
     true
-}
-
-/// A running exe can't be deleted on Windows, but it can be renamed. Cleanup removes it later.
-fn discard(app: &Path) {
-    if fs::remove_file(app).is_err() {
-        let _ = fs::rename(app, app.with_file_name(format!("kairos-app.old-bad-{}.exe", std::process::id())));
-    }
 }
 
 #[cfg(not(windows))]
@@ -369,7 +360,7 @@ pub fn cleanup(install_dir: &Path) {
     for e in fs::read_dir(install_dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if ["kairos.old", "kairosd.old", "kairos-app.old"].iter().any(|old| name.starts_with(old)) {
-            let _ = fs::remove_file(e.path());
+            app::remove(&e.path());
         }
     }
 }
@@ -384,66 +375,11 @@ pub fn install(release: &Release, target: &str, install_dir: &Path, fetch: &mut 
     let result = stage(&staging, release, target, fetch)
         .and_then(|()| smoke_test(&staging.join(&names[1]), &release.version))
         .and_then(|()| {
-            let app = app_binary(target);
-            let staged = install_dir.join(&app).is_file() && stage_file(&staging, release, target, &app, fetch).is_ok();
-            swap(&staging, install_dir, &names, (&app, staged), &release.version.to_string())
+            let app = app::is_installed(install_dir, target).then(|| app::stage(&staging, release, target, fetch).ok()).flatten();
+            swap(&staging, install_dir, target, app.as_deref(), &release.version.to_string())
         });
     let _ = fs::remove_dir_all(&staging);
     result
-}
-
-#[derive(Debug, PartialEq)]
-pub enum App {
-    Added,
-    Current,
-    /// This release has none for the kairosd that runs, or that kairosd is still on trial.
-    NotNow,
-}
-
-/// The app came whole but could not be put in place, as when an antivirus takes it. Fetching it again soon would end the same.
-#[derive(Debug)]
-pub struct Blocked;
-
-impl std::fmt::Display for Blocked {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("kairos-app could not be put in place")
-    }
-}
-
-/// Gets the app that belongs to the installed kairosd, `running`, when it is missing or another version: an updater from
-/// before the app leaves it out, and so does `install` when it can't be fetched. The caller holds the update lock.
-pub fn add_app(release: &Release, target: &str, install_dir: &Path, running: &str, fetch: &mut Fetch) -> Result<App> {
-    let name = app_binary(target);
-    let listed = release.manifest.targets.get(target).and_then(|t| t.files.get(&name));
-    let Some(want) = listed.filter(|_| release.manifest.version == running && !trial_path(install_dir).exists()) else {
-        return Ok(App::NotNow);
-    };
-    let dest = install_dir.join(&name);
-    if dest.is_file() && app_is(&dest, running, want) {
-        return Ok(App::Current);
-    }
-    let staging = staging_dir(install_dir);
-    let result = clear(&staging).and_then(|()| stage_file(&staging, release, target, &name, fetch)).and_then(|()| {
-        let backup = set_aside(&dest).context(Blocked)?;
-        if let Err(e) = fs::rename(staging.join(&name), &dest) {
-            put_back(&dest, backup.as_deref());
-            return Err(e).context(Blocked);
-        }
-        if let Some(b) = backup {
-            let _ = fs::remove_file(b);
-        }
-        Ok(App::Added)
-    });
-    let _ = fs::remove_dir_all(&staging);
-    result
-}
-
-/// One that can't start here has no version to tell, so its bytes do.
-fn app_is(app: &Path, version: &str, want: &FileInfo) -> bool {
-    match binary_version(app) {
-        Ok(said) => said == format!("kairos-app {version}"),
-        Err(_) => fs::read(app).is_ok_and(|b| sha256_hex(&b) == want.sha256),
-    }
 }
 
 fn clear(staging: &Path) -> Result<()> {
@@ -554,10 +490,9 @@ fn smoke_test(daemon: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
-/// `app` is its name and whether it is in `staging`.
-fn swap(staging: &Path, install_dir: &Path, names: &[String], app: (&str, bool), version: &str) -> Result<()> {
+fn swap(staging: &Path, install_dir: &Path, target: &str, app: Option<&Path>, version: &str) -> Result<()> {
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    for name in names {
+    for name in &binaries(target) {
         let dest = install_dir.join(name);
         let step = set_aside(&dest).and_then(|backup| match fs::rename(staging.join(name), &dest) {
             Ok(()) => Ok(backup),
@@ -576,15 +511,9 @@ fn swap(staging: &Path, install_dir: &Path, names: &[String], app: (&str, bool),
             }
         }
     }
-    let dest = install_dir.join(app.0);
-    if let Ok(Some(backup)) = set_aside(&dest) {
-        if !(app.1 && fs::rename(staging.join(app.0), &dest).is_ok()) {
-            let _ = fs::remove_file(&dest);
-        }
-        done.push((dest, Some(backup)));
-    }
     let file = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
-    let backups = done.iter().filter_map(|(dest, backup)| Some((file(dest)?, file(backup.as_deref()?)?))).collect();
+    let mut backups: Vec<_> = done.iter().filter_map(|(dest, backup)| Some((file(dest)?, file(backup.as_deref()?)?))).collect();
+    backups.extend(app::swap(app, install_dir, target, version));
     let trial = Trial { version: version.to_string(), starts: 0, backups };
     let _ = fs::write(trial_path(install_dir), serde_json::to_string(&trial).unwrap_or_default());
     Ok(())
@@ -763,8 +692,8 @@ mod tests {
         }
         assert_eq!(binaries("windows-x86_64"), ["kairos.exe", "kairosd.exe"]);
         assert_eq!(binaries("macos-aarch64"), ["kairos", "kairosd"]);
-        assert_eq!(app_binary("windows-x86_64"), "kairos-app.exe");
-        assert_eq!(app_binary("linux-aarch64"), "kairos-app");
+        assert_eq!(["windows-x86_64", "linux-aarch64", "macos-x86_64"].map(app_file), ["kairos-app.exe", "kairos-app", "Kairos.app.tar"]);
+        assert!(plain_name(&app_file("macos-aarch64")));
     }
 
     #[test]
@@ -963,10 +892,15 @@ mod tests {
         let mut files = vec![("kairos", format!("cli {version}").into_bytes()), ("kairosd", script(version))];
         files.extend(with_app.then(|| ("kairos-app", app(version))));
         for (name, bytes) in files {
-            fs::write(bin.join(name), bytes).unwrap();
-            fs::set_permissions(bin.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            program(&bin.join(name), &bytes);
         }
         (bin, data)
+    }
+
+    #[cfg(unix)]
+    fn program(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     }
 
     /// A release with all three, and what the server hands out for it.
@@ -992,6 +926,7 @@ mod tests {
         cleanup(bin);
     }
 
+    #[cfg(unix)]
     const LINUX: &str = "linux-x86_64";
 
     #[cfg(unix)]
@@ -1117,6 +1052,172 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const MAC: &str = "macos-aarch64";
+
+    /// The app's archive, as packaging/macos-app.sh writes it.
+    #[cfg(unix)]
+    fn bundle(version: &str, id: &str) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let info = format!("<dict><key>CFBundleIdentifier</key><string>{id}</string><key>CFBundleVersion</key><string>{version}</string></dict>");
+        for (path, body, mode) in [("Info.plist", info.into_bytes(), 0o644), ("MacOS/kairos-app", app(version), 0o755)] {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(body.len() as u64);
+            h.set_mode(mode);
+            tar.append_data(&mut h, format!("Kairos.app/Contents/{path}"), &body[..]).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    /// A Mac home with that version and its app, and what the server hands out for the one after it.
+    #[cfg(unix)]
+    fn mac(name: &str) -> (PathBuf, PathBuf, Release, Vec<(String, Vec<u8>)>) {
+        let home = temp(name);
+        let bin = home.join("Library/Application Support/Kairos/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("kairos"), "cli 1.0.0").unwrap();
+        program(&bin.join("kairosd"), &script("1.0.0"));
+        fs::write(home.join("first.tar"), bundle("1.0.0", "dev.obayy.kairos.app")).unwrap();
+        install_bundle(&home.join("first.tar"), &bin, MAC, "1.0.0").unwrap();
+        let files = [("kairos", b"cli 2.0.0".to_vec()), ("kairosd", script("2.0.0")), ("Kairos.app.tar", bundle("2.0.0", "dev.obayy.kairos.app"))];
+        let listed: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, &b[..])).collect();
+        let mut m = manifest("2.0.0", &listed);
+        let t = m.targets.remove(LINUX).unwrap();
+        m.targets.insert(MAC.into(), t);
+        (home, bin, release(&m), files.iter().map(|(n, b)| (format!("2.0.0/{MAC}/{n}"), b.clone())).collect())
+    }
+
+    #[cfg(unix)]
+    fn mac_versions(bin: &Path) -> [String; 2] {
+        [bin.join("kairosd"), app_exe(bin, MAC)].map(|p| binary_version(&p).ok().and_then(|v| Some(v.split_once(' ')?.1.to_string())).unwrap_or_default())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_macos_the_whole_bundle_is_replaced_and_put_back() {
+        let (home, bin, r, files) = mac("bundle");
+        assert!(home.join("Applications/Kairos.app/Contents/Info.plist").is_file());
+        for _ in 0..2 {
+            install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
+            assert_eq!(mac_versions(&bin), ["2.0.0"; 2]);
+            assert!(roll_back_for(&bin, &home, MAC));
+            assert_eq!(mac_versions(&bin), ["1.0.0"; 2]);
+        }
+        // Nothing before it to go back to.
+        install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
+        fs::remove_dir_all(bin.join("kairos-app.old")).unwrap();
+        assert!(roll_back_for(&bin, &home, MAC));
+        assert_eq!(mac_versions(&bin), ["1.0.0", ""]);
+        assert!(!home.join("Applications/Kairos.app").exists());
+
+        install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
+        cleanup(&bin);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(files)).unwrap(), App::Added);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current);
+        assert!(remove_app(&bin, MAC));
+        let mut left: Vec<_> = fs::read_dir(&bin).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["kairos", "kairosd"]);
+        assert_eq!(fs::read_dir(home.join("Applications")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    /// kairosd was ended after the old bundle went aside and before the new one was there.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_finished_bundle_swap_is_made_good_after_the_next_start() {
+        let (home, bin, r, files) = mac("half");
+        install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
+        cleanup(&bin);
+        fs::rename(home.join("Applications/Kairos.app"), bin.join("kairos-app.old")).unwrap();
+        fs::create_dir_all(staging_dir(&bin).join("Kairos.app/Contents")).unwrap();
+        assert!(!begin(&bin, &home, "2.0.0"));
+        cleanup(&bin);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(files)).unwrap(), App::Added);
+        assert_eq!(mac_versions(&bin), ["2.0.0"; 2]);
+        assert!(!staging_dir(&bin).exists() && !bin.join("kairos-app.old").exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn someone_elses_kairos_app_is_never_touched() {
+        let (home, bin, r, files) = mac("theirs");
+        assert!(remove_app(&bin, MAC));
+        let theirs = home.join("Applications/Kairos.app/Contents");
+        fs::create_dir_all(theirs.join("MacOS")).unwrap();
+        fs::write(theirs.join("Info.plist"), "<string>com.example.kairos</string><string>2.0.0</string>").unwrap();
+        program(&theirs.join("MacOS/kairos-app"), &app("7.7.7"));
+        install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
+        assert!(roll_back_for(&bin, &home, MAC));
+        install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
+        cleanup(&bin);
+        let e = add_app(&r, MAC, &bin, "2.0.0", &mut serve(files)).unwrap_err();
+        assert!(e.is::<Blocked>() && format!("{e:#}").contains("another app"), "{e:#}");
+        assert!(remove_app(&bin, MAC));
+        assert_eq!(mac_versions(&bin), ["2.0.0", "7.7.7"]);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    /// The folder is made read-only, which gives the same error as macOS's App Management.
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_macos_wont_let_go_of_is_asked_for_once_a_version() {
+        let (home, bin, r, files) = mac("refused");
+        let apps = home.join("Applications");
+        let lock = |mode| fs::set_permissions(&apps, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        lock(0o555);
+        if fs::write(apps.join("x"), "").is_ok() {
+            return; // root writes anywhere
+        }
+        install(&r, MAC, &bin, &mut serve(files.clone())).unwrap();
+        assert_eq!(mac_versions(&bin), ["2.0.0", "1.0.0"], "the other two are not held up");
+        cleanup(&bin);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current);
+        forget_refusal(&bin);
+        assert!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(files.clone())).unwrap_err().is::<Blocked>());
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(vec![])).unwrap(), App::Current);
+        lock(0o755);
+        forget_refusal(&bin);
+        assert_eq!(add_app(&r, MAC, &bin, "2.0.0", &mut serve(files)).unwrap(), App::Added);
+        assert_eq!(mac_versions(&bin), ["2.0.0"; 2]);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_that_leads_out_of_the_bundle_is_refused() {
+        let (home, bin, _, _) = mac("archive");
+        let build = |path: &str, kind: tar::EntryType| {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_ustar();
+            h.as_ustar_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+            h.set_entry_type(kind);
+            h.set_size(0);
+            h.set_mode(0o755);
+            if kind.is_symlink() || kind.is_hard_link() {
+                h.set_link_name("/etc/passwd").unwrap();
+            }
+            h.set_cksum();
+            tar.append(&h, &b""[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        use tar::EntryType::{Link, Regular, Symlink};
+        for (path, kind) in [
+            ("Kairos.app/../../evil", Regular),
+            ("/Kairos.app/evil", Regular),
+            ("evil", Regular),
+            ("Kairos.app/Contents/MacOS/kairos-app", Symlink),
+            ("Kairos.app/Contents/x", Link),
+            ("Kairos.app/Contents/x", Regular),
+        ] {
+            fs::write(home.join("bad.tar"), build(path, kind)).unwrap();
+            assert!(install_bundle(&home.join("bad.tar"), &bin, MAC, "2.0.0").unwrap_err().is::<Blocked>(), "{path}");
+            assert_eq!(mac_versions(&bin), ["1.0.0"; 2], "{path}");
+        }
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn failed_smoke_test_leaves_the_old_binaries() {
         let dir = temp("smoke");
@@ -1173,8 +1274,7 @@ mod tests {
         fs::write(bin.join("kairos"), b"old cli").unwrap();
         fs::write(bin.join("kairosd"), b"old daemon").unwrap();
         fs::write(staging.join("kairos"), b"new cli").unwrap();
-        let names = binaries("linux-x86_64");
-        assert!(swap(&staging, &bin, &names, ("kairos-app", false), "2.0.0").is_err());
+        assert!(swap(&staging, &bin, "linux-x86_64", None, "2.0.0").is_err());
         assert_eq!(fs::read(bin.join("kairos")).unwrap(), b"old cli");
         assert_eq!(fs::read(bin.join("kairosd")).unwrap(), b"old daemon");
         let _ = fs::remove_dir_all(&dir);
