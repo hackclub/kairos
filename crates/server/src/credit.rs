@@ -82,7 +82,11 @@ fn split(start: f64, end: f64) -> impl Iterator<Item = (f64, f64)> {
 
 /// Runs inside the upload transaction, which holds the device row lock.
 pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64) -> Result<()> {
-    recompute_device_inner(tx, device_id, user_id, from, to, true).await?;
+    recompute_with_viewers(tx, device_id, user_id, from, to, true).await
+}
+
+async fn recompute_with_viewers(tx: &Transaction<'_>, device_id: i64, user_id: i64, from: f64, to: f64, update_days: bool) -> Result<()> {
+    recompute_device_inner(tx, device_id, user_id, from, to, update_days).await?;
     // What an agent did here can count on the device the person typed to it from (credit_v17).
     let viewers = t3_viewers(tx, device_id, user_id, from).await?;
     if viewers.is_empty() {
@@ -90,7 +94,7 @@ pub async fn recompute_device(tx: &Transaction<'_>, device_id: i64, user_id: i64
     }
     let from = from.min(unsettled(tx, device_id, from).await?.0);
     for (id, clock) in viewers {
-        recompute_device_inner(tx, id, user_id, clock.shift(from), clock.shift(to), true).await?;
+        recompute_device_inner(tx, id, user_id, clock.shift(from), clock.shift(to), update_days).await?;
     }
     Ok(())
 }
@@ -460,6 +464,30 @@ pub async fn rebuild_stale(pool: &deadpool_postgres::Pool) -> Result<usize> {
             Err(e) => tracing::warn!(user_id = after, error = format!("{e:#}"), "credit rebuild failed"),
         }
     }
+}
+
+/// Moves the stored credit of a person whose `ids` go by other names now (`aliases::refresh`).
+pub async fn rebuild_renamed(tx: &Transaction<'_>, user_id: i64, tz: Tz, ids: &[String]) -> Result<()> {
+    // Spans keep the id they were recorded with. Only a turn that names no project can be named differently: by a session
+    // whose edits name several ids, which are one project or stop being one.
+    let devices = tx
+        .query(
+            "SELECT device_id, min(at) FROM (
+                SELECT e.device_id, min(e.ts) FILTER (WHERE e.kind = 'agent_edit') AS at
+                FROM events e JOIN devices d ON d.id = e.device_id
+                WHERE d.user_id = $1 AND e.kind IN ('agent_edit', 'prompt', 'agent_start', 'reply_done', 'answered')
+                GROUP BY e.device_id, e.body->>'session'
+                HAVING bool_or(e.kind = 'agent_edit' AND e.project = ANY($2)) AND bool_or(e.kind <> 'agent_edit' AND e.project IS NULL)
+                    AND count(DISTINCT e.project) FILTER (WHERE e.kind = 'agent_edit') > 1) s
+             GROUP BY device_id ORDER BY device_id",
+            &[&user_id, &ids],
+        )
+        .await?;
+    for r in &devices {
+        let from: f64 = r.get(1);
+        recompute_with_viewers(tx, r.get(0), user_id, from, from, false).await?;
+    }
+    rebuild_all(tx, user_id, tz).await
 }
 
 pub async fn rebuild_all(tx: &Transaction<'_>, user_id: i64, tz: Tz) -> Result<()> {

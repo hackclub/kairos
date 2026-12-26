@@ -133,6 +133,34 @@ async fn a_later_alias_names_the_turn_and_moves_no_second() {
     app.finish().await;
 }
 
+// Both ids already on the turn's edits, and the alias (or the merge) comes long after the turn's credit was stored.
+#[tokio::test]
+async fn an_alias_or_a_merge_the_next_day_names_the_turn_and_an_unmerge_takes_the_name_back() {
+    let app = TestApp::new().await;
+    let mut b = app.browser();
+    let (token, uid) = ada(&app, &mut b).await;
+    let t = now() - 40.0 * 3600.0;
+    let mut chain = renamed_mid_turn(t);
+    chain.editing("snake", t + 30.0 * 3600.0, t + 30.5 * 3600.0);
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    let secs = span_secs(&app, uid, "spans", None).await;
+    let before = day_seconds(&app, uid).await;
+    assert!(secs > 0.0);
+
+    let csrf = b.csrf().await;
+    let merged = b.post("/settings/projects/merge", &[("csrf", &csrf), ("from", "snake"), ("into", "ada/snake")]).await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.body);
+    assert_eq!((span_secs(&app, uid, "spans", None).await, by_project(&app, uid).await.len()), (0.0, 1));
+    b.post("/settings/projects/unmerge", &[("csrf", &csrf), ("alias", "snake")]).await;
+    assert_eq!((span_secs(&app, uid, "spans", None).await, day_seconds(&app, uid).await), (secs, before));
+
+    chain.push(now() + 30.0, Some("ada/snake"), alias("snake"));
+    assert_eq!(upload(&app, &token, chain.take()).await.status, StatusCode::OK);
+    let all = span_secs(&app, uid, "spans", Some("snake")).await;
+    named_snake_throughout(&app, uid, all).await;
+    app.finish().await;
+}
+
 #[tokio::test]
 async fn a_later_rename_moves_everything_again() {
     let app = TestApp::new().await;
